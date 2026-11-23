@@ -409,11 +409,52 @@ def test_web_ui_template_a_real_chain_end_to_end(
                 "[gemini-4-neon-xhigh|turn=1] echo: [TOOL] analyze workspace"
             )
 
-            # Expand thinking & tool call disclosures to verify streamed trace content
+            # Thinking is expanded by default; 1st click collapses, 2nd click re-expands
             thinking_btn = turn_block.locator("[data-toggle-thinking]").first
+            thinking_body = turn_block.locator(".trace-thinking-prose").first
             expect(thinking_btn).to_contain_text("思考过程")
+            expect(thinking_btn).to_have_attribute("aria-expanded", "true")
+            expect(thinking_body).to_be_visible()
+            expect(thinking_body).to_contain_text("Thinking about: [TOOL] analyze workspace")
+
             thinking_btn.click()
-            expect(turn_block).to_contain_text("Thinking about: [TOOL] analyze workspace")
+            expect(thinking_btn).to_have_attribute("aria-expanded", "false")
+            expect(turn_block.locator(".trace-thinking-prose")).to_have_count(0)
+
+            thinking_btn.click()
+            expect(thinking_btn).to_have_attribute("aria-expanded", "true")
+            expect(thinking_body).to_contain_text("Thinking about: [TOOL] analyze workspace")
+
+            # GFM table renders inside .md-table-wrap as table.md-table with header & body cells
+            md_table = turn_block.locator(".assistant-prose .md-table-wrap table.md-table")
+            expect(md_table).to_be_visible()
+            expect(md_table.locator("thead th")).to_have_count(3)
+            expect(md_table.locator("thead th").nth(0)).to_have_text("Module")
+            expect(md_table.locator("thead th").nth(1)).to_have_text("Status")
+            expect(md_table.locator("thead th").nth(2)).to_have_text("Notes")
+            expect(md_table.locator("tbody tr")).to_have_count(2)
+            expect(md_table.locator("tbody tr").nth(0).locator("td").nth(1)).to_contain_text("ok")
+            expect(md_table.locator("tbody tr").nth(1).locator("td").nth(0)).to_have_text("sandbox")
+
+            # Fenced ```html renders in sandboxed iframe[sandbox=""] (scripts stripped) + details
+            html_card = turn_block.locator(".assistant-prose .md-html-card")
+            expect(html_card).to_be_visible()
+            html_frame = html_card.locator('iframe.md-html-frame[sandbox=""]')
+            expect(html_frame).to_be_visible()
+            srcdoc = html_frame.get_attribute("srcdoc") or ""
+            assert "HTML Preview OK" in srcdoc
+            assert "<script" not in srcdoc.lower()
+
+            html_details = html_card.locator("details.md-html-source")
+            expect(html_details).to_be_visible()
+            assert html_details.get_attribute("open") is None
+            html_details.locator("summary").click()
+            assert html_details.get_attribute("open") is not None
+            expect(html_details.locator("code")).to_contain_text("HTML Preview OK")
+
+            # Parent-page XSS safety: zero script execution and zero <script> inside prose
+            assert page.evaluate("() => window.__xss === undefined") is True
+            expect(turn_block.locator(".assistant-prose script")).to_have_count(0)
 
             tool_btn = turn_block.locator("[data-toggle-tool]").first
             expect(tool_btn).to_contain_text("read_file")

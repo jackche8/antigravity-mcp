@@ -14,6 +14,8 @@ import {
 } from './icons.js';
 import { esc, renderMarkdown } from './markdown.js';
 
+export const DEFAULT_THINKING_EXPANDED = true;
+
 const mountedCtx = new WeakMap();
 
 export function computeTokenMeter(usage) {
@@ -269,7 +271,7 @@ function renderTurnHtml(agent, turn, state) {
   const thinkingHtml = thinkingList
     .map((th) => {
       const traceKey = `th:${turn.turn_id}:${th.id}`;
-      const expanded = isTraceExpanded(state, traceKey, Boolean(th.streaming));
+      const expanded = isTraceExpanded(state, traceKey, DEFAULT_THINKING_EXPANDED);
       return `
         <div class="trace-item ${th.streaming ? 'running' : ''}">
           <button
@@ -285,7 +287,7 @@ function renderTurnHtml(agent, turn, state) {
             </span>
             <span class="mono trace-duration">${esc(formatDurationMs(th.duration_ms))}</span>
           </button>
-          ${expanded ? `<div class="trace-body"><pre>${esc(th.content || '')}</pre></div>` : ''}
+          ${expanded ? `<div class="trace-body trace-thinking-prose">${renderMarkdown(th.content || '')}</div>` : ''}
         </div>
       `;
     })

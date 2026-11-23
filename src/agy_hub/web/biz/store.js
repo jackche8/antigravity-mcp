@@ -4,6 +4,8 @@
  * Never recomputes backend business rules.
  */
 
+import { DEFAULT_THINKING_EXPANDED } from '../ui/workspace.js';
+
 function mergeProjects(existingProjects, agents, knownProjects) {
   const seen = new Set();
   const ordered = [];
@@ -335,14 +337,11 @@ export function createStore() {
 
     toggleThinking(turnId, thinkingId) {
       const key = `th:${turnId}:${thinkingId}`;
-      const turn = state.selectedAgentDetail?.turns?.find((t) => t.turn_id === turnId);
-      const block = turn?.thinking?.find((b) => b.id === thinkingId);
-      const defaultOpen = Boolean(block?.streaming);
       const currentlyOpen = state.expandedTraceIds.has(key)
         ? true
         : state.collapsedTraceIds.has(key)
           ? false
-          : defaultOpen;
+          : DEFAULT_THINKING_EXPANDED;
 
       if (currentlyOpen) {
         state.expandedTraceIds.delete(key);

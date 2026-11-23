@@ -294,6 +294,18 @@ class FakeAcpServer:
                 )
 
             reply_text = f"[{model}|turn={turn_no}] echo: {prompt_text}"
+            if "[TOOL]" in prompt_text:
+                reply_text += (
+                    "\n\n| Module | Status | Notes |\n"
+                    "| :--- | :---: | ---: |\n"
+                    "| markdown | ~~old~~ **ok** | 100% |\n"
+                    "| sandbox | safe | 0 xss |\n\n"
+                    "```html\n"
+                    '<section class="preview-card"><h3>HTML Preview OK</h3>'
+                    "<script>window.__xss=2</script></section>\n"
+                    "```\n\n"
+                    "<script>window.__xss=1</script>"
+                )
             self._notify_update(
                 sid,
                 {
