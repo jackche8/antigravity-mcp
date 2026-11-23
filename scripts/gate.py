@@ -238,7 +238,7 @@ def main(argv: list[str] | None = None) -> int:
         "timestamp": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
         "tree_head": tree_head,
         "dirty": dirty,
-        "phase": "phase2_live" if args.live_agy else "phase2",
+        "phase": "v2_live" if args.live_agy else "v2",
         "steps": steps,
         "counts": {
             "tests_passed": total_passed,

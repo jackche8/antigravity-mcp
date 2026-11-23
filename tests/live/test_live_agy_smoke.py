@@ -6,9 +6,12 @@ import json
 import shutil
 from pathlib import Path
 
+import httpx
 import pytest
 
+from agy_hub.api.app import create_app
 from agy_hub.biz.agent_service import AgentService
+from agy_hub.config import HubConfig
 from agy_hub.logic.event_bus import EventBus
 from agy_hub.logic.models import (
     CreateAgentRequest,
@@ -21,6 +24,7 @@ from agy_hub.logic.models import (
 from agy_hub.logic.sqlite_store import SQLiteStore
 from agy_sdk.catalog import DEFAULT_MODEL
 from agy_sdk.profile_store import ProfileStore
+from agy_sdk.usage import UsageClient
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -170,3 +174,60 @@ async def test_live_agy_isolated_multiturn_resume_and_zero_pollution(tmp_path: P
     assert _snapshot_dir(global_gemini / "config") == global_cfg_before
     if ws_mcp_before is not None:
         assert ws_mcp_path.read_bytes() == ws_mcp_before
+
+
+async def test_live_agy_usage_sdk_and_daemon_api(tmp_path: Path) -> None:
+    """Verify real `agy -p "/usage"` via standalone agy_sdk.UsageClient and Daemon /api/usage."""
+    agy_bin = shutil.which("agy")
+    if agy_bin is None:
+        pytest.skip("agy CLI not found on PATH")
+
+    # 1. Direct standalone SDK UsageClient (0 model quota consumed)
+    sdk_client = UsageClient(agy_bin=agy_bin, command_timeout_sec=45.0)
+    report = sdk_client.get_usage()
+    assert report.cached is False
+    assert len(report.buckets) >= 1, f"Expected >=1 usage bucket, raw={report.raw_lines}"
+    for bucket in report.buckets:
+        assert bucket.group.strip() != ""
+        windows = [w for w in (bucket.window_5h, bucket.window_weekly) if w is not None]
+        assert len(windows) >= 1, f"Bucket '{bucket.group}' has no parsed percentage window"
+        for w in windows:
+            assert 0 <= w.remaining_pct <= 100
+
+    # Immediate repeat hits 60s TTL cache without spawning agy again
+    cached_report = sdk_client.get_usage()
+    assert cached_report.cached is True
+    assert len(cached_report.buckets) == len(report.buckets)
+
+    # 2. Live Daemon GET /api/usage (same real agy binary)
+    cfg = HubConfig(
+        data_dir=tmp_path / "usage_hub_data",
+        global_gemini_dir=Path.home() / ".gemini",
+        agy_bin=agy_bin,
+    )
+    app = create_app(cfg)
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url="http://127.0.0.1",
+            timeout=httpx.Timeout(60.0),
+        ) as http:
+            resp = await http.get("/api/usage")
+            assert resp.status_code == 200, resp.text
+            data = resp.json()
+            assert data["cached"] is False
+            assert len(data["buckets"]) >= 1
+            for bucket in data["buckets"]:
+                assert bucket["group"].strip() != ""
+                win_pcts = [
+                    w["remaining_pct"]
+                    for w in (bucket["window_5h"], bucket["window_weekly"])
+                    if w is not None
+                ]
+                assert len(win_pcts) >= 1
+                assert all(isinstance(p, int) and 0 <= p <= 100 for p in win_pcts)
+
+            resp2 = await http.get("/api/usage")
+            assert resp2.status_code == 200
+            assert resp2.json()["cached"] is True

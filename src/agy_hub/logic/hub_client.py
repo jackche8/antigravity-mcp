@@ -13,14 +13,23 @@ from agy_hub.logic.models import (
     CancelAgentResponse,
     DeleteAgentResponse,
     DeletePresetResponse,
+    DeleteProjectResponse,
+    DeleteSessionResponse,
+    EnsureProjectResponse,
     HealthResponse,
     HubError,
     McpCatalogResponse,
     MessagesResponse,
     MetaResponse,
+    ModelsResponse,
     Preset,
     PresetListResponse,
+    Project,
+    ProjectListResponse,
     SendMessageResponse,
+    SessionListResponse,
+    SessionSummary,
+    UsageResponse,
     WaitTurnResponse,
 )
 
@@ -142,6 +151,49 @@ class HubClient:
             await self._request_json("GET", "/api/mcp-catalog", params={"cwd": cwd})
         )
 
+    async def get_usage(self, *, refresh: bool = False) -> UsageResponse:
+        # Live `agy -p "/usage"` can take ~22-45s on the daemon; use a 60s read timeout.
+        return UsageResponse.model_validate(
+            await self._request_json(
+                "GET",
+                "/api/usage",
+                params={"refresh": refresh},
+                read_timeout_sec=60.0,
+            )
+        )
+
+    async def get_models(self, *, refresh: bool = False) -> ModelsResponse:
+        return ModelsResponse.model_validate(
+            await self._request_json("GET", "/api/models", params={"refresh": refresh})
+        )
+
+    # ------------------------------------------------------------------
+    # Projects
+    # ------------------------------------------------------------------
+
+    async def list_projects(self) -> ProjectListResponse:
+        return ProjectListResponse.model_validate(await self._request_json("GET", "/api/projects"))
+
+    async def ensure_project(
+        self, cwd: str, *, name: str | None = None
+    ) -> EnsureProjectResponse:
+        body: dict[str, Any] = {"cwd": cwd}
+        if name is not None:
+            body["name"] = name
+        return EnsureProjectResponse.model_validate(
+            await self._request_json("POST", "/api/projects", json_body=body)
+        )
+
+    async def update_project(self, project_id: str, payload: dict[str, Any]) -> Project:
+        return Project.model_validate(
+            await self._request_json("PATCH", f"/api/projects/{project_id}", json_body=payload)
+        )
+
+    async def delete_project(self, project_id: str) -> DeleteProjectResponse:
+        return DeleteProjectResponse.model_validate(
+            await self._request_json("DELETE", f"/api/projects/{project_id}")
+        )
+
     # ------------------------------------------------------------------
     # Presets
     # ------------------------------------------------------------------
@@ -176,6 +228,7 @@ class HubClient:
     async def list_agents(
         self,
         *,
+        project_id: str | None = None,
         cwd: str | None = None,
         status: str | None = None,
         created_by: str | None = None,
@@ -185,7 +238,13 @@ class HubClient:
             await self._request_json(
                 "GET",
                 "/api/agents",
-                params={"cwd": cwd, "status": status, "created_by": created_by, "q": q},
+                params={
+                    "project_id": project_id,
+                    "cwd": cwd,
+                    "status": status,
+                    "created_by": created_by,
+                    "q": q,
+                },
             )
         )
 
@@ -267,6 +326,7 @@ class HubClient:
         self,
         agent_id: str,
         *,
+        session_id: str | None = None,
         turn_id: str | None = None,
         limit: int = 20,
         offset: int = 0,
@@ -277,6 +337,7 @@ class HubClient:
                 "GET",
                 f"/api/agents/{agent_id}/messages",
                 params={
+                    "session_id": session_id,
                     "turn_id": turn_id,
                     "limit": limit,
                     "offset": offset,
@@ -298,5 +359,48 @@ class HubClient:
                 f"/api/agents/{agent_id}/wait",
                 params={"turn_id": turn_id, "timeout_sec": timeout_sec},
                 read_timeout_sec=timeout_sec + 30.0,
+            )
+        )
+
+    # ------------------------------------------------------------------
+    # Multi-Session Management
+    # ------------------------------------------------------------------
+
+    async def list_sessions(
+        self, agent_id: str, *, q: str | None = None
+    ) -> SessionListResponse:
+        return SessionListResponse.model_validate(
+            await self._request_json(
+                "GET",
+                f"/api/agents/{agent_id}/sessions",
+                params={"q": q},
+            )
+        )
+
+    async def create_session(
+        self, agent_id: str, *, title: str | None = None
+    ) -> SessionSummary:
+        body: dict[str, Any] = {"title": title} if title is not None else {}
+        return SessionSummary.model_validate(
+            await self._request_json(
+                "POST",
+                f"/api/agents/{agent_id}/sessions",
+                json_body=body,
+            )
+        )
+
+    async def activate_session(self, agent_id: str, session_id: str) -> AgentDetail:
+        return AgentDetail.model_validate(
+            await self._request_json(
+                "POST",
+                f"/api/agents/{agent_id}/sessions/{session_id}/activate",
+            )
+        )
+
+    async def delete_session(self, agent_id: str, session_id: str) -> DeleteSessionResponse:
+        return DeleteSessionResponse.model_validate(
+            await self._request_json(
+                "DELETE",
+                f"/api/agents/{agent_id}/sessions/{session_id}",
             )
         )

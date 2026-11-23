@@ -28,6 +28,7 @@ import uvicorn
 from agy_hub.api.app import create_app
 from agy_hub.config import HubConfig
 from agy_sdk.catalog import ModelCatalog
+from agy_sdk.usage import UsageClient
 
 port = int(sys.argv[1])
 data_dir = Path(sys.argv[2])
@@ -47,7 +48,23 @@ def _runner(cmd, _timeout):
     return subprocess.CompletedProcess(
         list(cmd),
         0,
-        stdout="gemini-4-neon-xhigh            Gemini 4 Neon (XHigh)\\n",
+        stdout=(
+            "gemini-4-neon-xhigh            Gemini 4 Neon (XHigh)\\n"
+            "claude-opus-5-5-high           Claude Opus 5.5 (High)\\n"
+        ),
+        stderr="",
+    )
+
+def _usage_runner(cmd, _timeout):
+    import subprocess
+    return subprocess.CompletedProcess(
+        list(cmd),
+        0,
+        stdout=(
+            "Gemini 3 Pro  Five Hour Limit Remaining 82% Resets in 3h 10m\\n"
+            "Gemini 3 Pro  Weekly Limit Remaining 71% Resets Mon 00:00\\n"
+            "Claude / GPT  Five Hour Limit Remaining 64% Resets in 2h 05m\\n"
+        ),
         stderr="",
     )
 
@@ -63,6 +80,7 @@ app = create_app(
     cfg,
     acp_command_override=[sys.executable, "-u", fake_acp],
     model_catalog=ModelCatalog("agy", runner=_runner),
+    usage_client=UsageClient("agy", runner=_usage_runner),
 )
 server = _ReadyServer(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
 asyncio.run(server.serve())
@@ -135,7 +153,7 @@ def _tool_json(result: Any) -> dict[str, Any]:
     return parsed
 
 
-async def test_mcp_bridge_all_11_tools_cjk_cwd_and_cli_wait_exit_codes(tmp_path: Path) -> None:
+async def test_mcp_bridge_all_20_tools_cjk_cwd_and_cli_real_chain(tmp_path: Path) -> None:
     # Verify CJK file:// URI decoding directly
     assert (
         file_uri_to_path("file:///home/spp/%E6%A1%8C%E9%9D%A2/antigravity-mcp")
@@ -158,16 +176,19 @@ async def test_mcp_bridge_all_11_tools_cjk_cwd_and_cli_wait_exit_codes(tmp_path:
     )
     other_proj = tmp_path / "other_proj"
     other_proj.mkdir()
+    cli_proj = tmp_path / "cli_proj"
+    cli_proj.mkdir()
 
     data_dir = tmp_path / "data"
     port = _free_port()
     hub_url = f"http://127.0.0.1:{port}"
 
     # Verify unreachable daemon fails loudly with HUB_UNREACHABLE + agy-agent daemon hint
-    down = _run_cli(["hub", "status"], hub_url=hub_url)
-    assert down.returncode == 1
-    assert "HUB_UNREACHABLE" in down.stderr
-    assert "agy-agent daemon" in down.stderr
+    for down_args in (["hub", "status"], ["usage"], ["projects", "list"]):
+        down = _run_cli(down_args, hub_url=hub_url)
+        assert down.returncode == 1
+        assert "HUB_UNREACHABLE" in down.stderr
+        assert "agy-agent daemon" in down.stderr
 
     async with _spawn_daemon(port=port, data_dir=data_dir, gemini_dir=gemini_dir) as daemon1:
         up = _run_cli(["hub", "status", "--json"], hub_url=hub_url)
@@ -195,20 +216,75 @@ async def test_mcp_bridge_all_11_tools_cjk_cwd_and_cli_wait_exit_codes(tmp_path:
                 "preset_create",
                 "agent_create",
                 "agent_list",
+                "agent_update",
                 "agent_send",
                 "agent_get_messages",
                 "agent_cancel",
                 "agent_close",
                 "agent_reopen",
                 "agent_delete",
+                "usage_get",
+                "models_list",
+                "project_list",
+                "project_create",
+                "project_rename",
+                "agent_session_list",
+                "agent_session_create",
+                "agent_session_switch",
             }
+            # Destructive project/session deletes intentionally stay REST/Web/CLI only
+            assert "project_delete" not in tool_names
+            assert "agent_session_delete" not in tool_names
 
             # 1. mcp_list_available without cwd auto-captures CJK project directory!
             cat = _tool_json(await session.call_tool("mcp_list_available", {}))
             assert cat["cwd"] == str(cjk_proj.resolve())
             assert {i["name"] for i in cat["items"]} == {"codegraph", "ppwiki"}
 
-            # 2. preset_create + preset_list tagged created_by='mcp'
+            # 2. usage_get & models_list (cache + refresh parity)
+            u1 = _tool_json(await session.call_tool("usage_get", {}))
+            assert u1["cached"] is False
+            assert len(u1["buckets"]) == 2
+            assert u1["buckets"][0]["window_5h"]["remaining_pct"] == 82
+            u2 = _tool_json(await session.call_tool("usage_get", {}))
+            assert u2["cached"] is True
+            u3 = _tool_json(await session.call_tool("usage_get", {"refresh": True}))
+            assert u3["cached"] is False
+
+            m1 = _tool_json(await session.call_tool("models_list", {"refresh": True}))
+            assert m1["default_model"] == "gemini-4-neon-xhigh"
+            assert {m["id"] for m in m1["models"]} == {
+                "gemini-4-neon-xhigh",
+                "claude-opus-5-5-high",
+            }
+
+            # 3. project_create (auto caller cwd & explicit cwd), project_list, project_rename
+            p_auto = _tool_json(await session.call_tool("project_create", {}))
+            assert p_auto["created"] is True
+            assert p_auto["project"]["cwd"] == str(cjk_proj.resolve())
+            p_auto_id = p_auto["project"]["project_id"]
+
+            p_other = _tool_json(
+                await session.call_tool(
+                    "project_create", {"cwd": str(other_proj), "name": "Other Workspace"}
+                )
+            )
+            assert p_other["created"] is True
+            p_other_id = p_other["project"]["project_id"]
+
+            p_renamed = _tool_json(
+                await session.call_tool(
+                    "project_rename", {"project_id": p_auto_id, "name": "中文重命名项目"}
+                )
+            )
+            assert p_renamed["name"] == "中文重命名项目"
+            assert p_renamed["cwd"] == str(cjk_proj.resolve())
+
+            p_list = _tool_json(await session.call_tool("project_list", {}))
+            assert p_list["total"] == 2
+            assert {p["project_id"] for p in p_list["items"]} == {p_auto_id, p_other_id}
+
+            # 4. preset_create + preset_list tagged created_by='mcp'
             preset = _tool_json(
                 await session.call_tool(
                     "preset_create",
@@ -223,7 +299,7 @@ async def test_mcp_bridge_all_11_tools_cjk_cwd_and_cli_wait_exit_codes(tmp_path:
             plist = _tool_json(await session.call_tool("preset_list", {"created_by": "mcp"}))
             assert plist["total"] == 1
 
-            # 3. agent_create without cwd -> auto-lands in CJK dir; explicit cwd overrides!
+            # 5. agent_create (auto cwd vs project_id without cwd) + agent_update + agent_list
             ag_auto = _tool_json(
                 await session.call_tool(
                     "agent_create",
@@ -233,19 +309,37 @@ async def test_mcp_bridge_all_11_tools_cjk_cwd_and_cli_wait_exit_codes(tmp_path:
             assert ag_auto["cwd"] == str(cjk_proj.resolve())
             assert ag_auto["created_by"] == "mcp"
             agent_id = ag_auto["agent_id"]
+            ses1_id = ag_auto["active_session_id"]
+            assert ses1_id
 
             ag_other = _tool_json(
                 await session.call_tool(
                     "agent_create",
-                    {"name": "Override Dir", "cwd": str(other_proj)},
+                    {"name": "Project Bound Agent", "project_id": p_other_id},
                 )
             )
             assert ag_other["cwd"] == str(other_proj.resolve())
+            assert ag_other["project_id"] == p_other_id
+
+            updated = _tool_json(
+                await session.call_tool(
+                    "agent_update",
+                    {
+                        "agent_id": agent_id,
+                        "name": "中文项目代理_已更新",
+                        "model": "claude-opus-5-5-high",
+                    },
+                )
+            )
+            assert updated["name"] == "中文项目代理_已更新"
+            assert updated["model"] == "claude-opus-5-5-high"
+            # Partial update MUST preserve untouched tools from preset
+            assert updated["tools"] == ["read_file"]
 
             alist = _tool_json(await session.call_tool("agent_list", {"created_by": "mcp"}))
             assert alist["total"] == 2
 
-            # 4. agent_send (async default) + CLI `agy-agent wait` exit 0 + clean stdout/stderr
+            # 6. agent_send (async default) + CLI `agy-agent wait` exit 0 + clean stdout/stderr
             sent = _tool_json(
                 await session.call_tool(
                     "agent_send",
@@ -262,7 +356,124 @@ async def test_mcp_bridge_all_11_tools_cjk_cwd_and_cli_wait_exit_codes(tmp_path:
             assert "echo: [TOOL] hello e2e" in w_ok.stdout
             assert w_ok.stderr == ""
 
-            # 5. CLI wait timeout -> exit 124 without killing running turn; cancel -> exit 2
+            # 7. Multi-session MCP tools: list, create, send in S2, get_messages(session_id), switch
+            s_list1 = _tool_json(
+                await session.call_tool("agent_session_list", {"agent_id": agent_id})
+            )
+            assert s_list1["total"] == 1
+            assert s_list1["active_session_id"] == ses1_id
+
+            ses2 = _tool_json(
+                await session.call_tool(
+                    "agent_session_create", {"agent_id": agent_id, "title": "第二会话_MCP"}
+                )
+            )
+            ses2_id = ses2["session_id"]
+            assert ses2_id != ses1_id
+            assert ses2["is_active"] is True
+
+            sent_s2 = _tool_json(
+                await session.call_tool(
+                    "agent_send",
+                    {"agent_id": agent_id, "prompt": "session two mcp probe"},
+                )
+            )
+            w_s2 = _run_cli(
+                ["wait", agent_id, "--turn", sent_s2["turn_id"], "--timeout", "10"],
+                hub_url=hub_url,
+            )
+            assert w_s2.returncode == 0
+
+            # Query Session 1 messages explicitly while Session 2 is active
+            s1_msgs = _tool_json(
+                await session.call_tool(
+                    "agent_get_messages", {"agent_id": agent_id, "session_id": ses1_id}
+                )
+            )
+            assert s1_msgs["session_id"] == ses1_id
+            assert any("hello e2e" in t["user_prompt"] for t in s1_msgs["turns"])
+            assert all("session two mcp probe" not in t["user_prompt"] for t in s1_msgs["turns"])
+
+            s_filtered = _tool_json(
+                await session.call_tool(
+                    "agent_session_list", {"agent_id": agent_id, "q": "第二会话"}
+                )
+            )
+            assert s_filtered["total"] == 1
+            assert s_filtered["items"][0]["session_id"] == ses2_id
+
+            switched = _tool_json(
+                await session.call_tool(
+                    "agent_session_switch", {"agent_id": agent_id, "session_id": ses1_id}
+                )
+            )
+            assert switched["active_session_id"] == ses1_id
+            assert any("hello e2e" in t["user_prompt"] for t in switched["turns"])
+
+            # 8. CLI v2 parity: usage, models, projects {list,add,rename,delete}, sessions {...}
+            cli_usage = _run_cli(
+                ["--hub-url", hub_url, "usage", "--refresh", "--json"], hub_url=hub_url
+            )
+            assert cli_usage.returncode == 0, cli_usage.stderr
+            assert json.loads(cli_usage.stdout)["buckets"][0]["window_5h"]["remaining_pct"] == 82
+            cli_usage_txt = _run_cli(["usage"], hub_url=hub_url)
+            assert cli_usage_txt.returncode == 0
+            assert "Gemini 3 Pro" in cli_usage_txt.stdout
+
+            cli_models = _run_cli(["models", "--refresh", "--json"], hub_url=hub_url)
+            assert cli_models.returncode == 0, cli_models.stderr
+            assert json.loads(cli_models.stdout)["default_model"] == "gemini-4-neon-xhigh"
+            cli_models_txt = _run_cli(["models"], hub_url=hub_url)
+            assert cli_models_txt.returncode == 0
+            assert "claude-opus-5-5-high" in cli_models_txt.stdout
+
+            cli_p_add = _run_cli(
+                ["projects", "add", str(cli_proj), "--name", "CLI Proj", "--json"],
+                hub_url=hub_url,
+            )
+            assert cli_p_add.returncode == 0, cli_p_add.stderr
+            cli_pid = json.loads(cli_p_add.stdout)["project"]["project_id"]
+
+            cli_p_ren = _run_cli(
+                ["projects", "rename", cli_pid, "CLI Proj Renamed", "--json"], hub_url=hub_url
+            )
+            assert cli_p_ren.returncode == 0, cli_p_ren.stderr
+            assert json.loads(cli_p_ren.stdout)["name"] == "CLI Proj Renamed"
+
+            cli_p_list = _run_cli(["projects", "list", "--json"], hub_url=hub_url)
+            assert cli_p_list.returncode == 0
+            assert json.loads(cli_p_list.stdout)["total"] == 3
+
+            cli_p_del = _run_cli(["projects", "delete", cli_pid, "--json"], hub_url=hub_url)
+            assert cli_p_del.returncode == 0, cli_p_del.stderr
+            assert json.loads(cli_p_del.stdout)["deleted"] is True
+
+            cli_s_new = _run_cli(
+                ["sessions", "new", agent_id, "--title", "CLI Session", "--json"],
+                hub_url=hub_url,
+            )
+            assert cli_s_new.returncode == 0, cli_s_new.stderr
+            cli_sid = json.loads(cli_s_new.stdout)["session_id"]
+
+            cli_s_list = _run_cli(
+                ["sessions", "list", agent_id, "-q", "CLI Session", "--json"], hub_url=hub_url
+            )
+            assert cli_s_list.returncode == 0
+            assert json.loads(cli_s_list.stdout)["total"] == 1
+
+            cli_s_sw = _run_cli(
+                ["sessions", "switch", agent_id, ses1_id, "--json"], hub_url=hub_url
+            )
+            assert cli_s_sw.returncode == 0, cli_s_sw.stderr
+            assert json.loads(cli_s_sw.stdout)["active_session_id"] == ses1_id
+
+            cli_s_del = _run_cli(
+                ["sessions", "delete", agent_id, cli_sid, "--json"], hub_url=hub_url
+            )
+            assert cli_s_del.returncode == 0, cli_s_del.stderr
+            assert json.loads(cli_s_del.stdout)["deleted"] is True
+
+            # 9. CLI wait timeout -> exit 124 without killing running turn; cancel -> exit 2
             held = _tool_json(
                 await session.call_tool(
                     "agent_send",
@@ -296,7 +507,7 @@ async def test_mcp_bridge_all_11_tools_cjk_cwd_and_cli_wait_exit_codes(tmp_path:
             assert w_can.returncode == 2
             assert "cancelled" in w_can.stderr.lower()
 
-            # 6. Subprocess crash -> CLI wait exits 1 with error on stderr
+            # 10. Subprocess crash -> CLI wait exits 1 with error on stderr
             crashed = _tool_json(
                 await session.call_tool(
                     "agent_send",
@@ -310,7 +521,7 @@ async def test_mcp_bridge_all_11_tools_cjk_cwd_and_cli_wait_exit_codes(tmp_path:
             assert w_err.returncode == 1
             assert "ACP_PROCESS_EXITED" in w_err.stderr
 
-            # 7. close / reopen / delete via MCP
+            # 11. close / reopen / delete via MCP
             closed = _tool_json(await session.call_tool("agent_close", {"agent_id": agent_id}))
             assert closed["status"] == "closed"
             reopened = _tool_json(await session.call_tool("agent_reopen", {"agent_id": agent_id}))
@@ -320,7 +531,7 @@ async def test_mcp_bridge_all_11_tools_cjk_cwd_and_cli_wait_exit_codes(tmp_path:
             )
             assert deleted["deleted"] is True
 
-            # 8. Start a held turn, verify it is running, then SIGKILL Daemon #1 to simulate crash
+            # 12. Start a held turn, verify it is running, then SIGKILL Daemon #1 to simulate crash
             #    (test also confirms graceful SIGTERM shutdown in the finally block of Daemon #2).
             orphan = _tool_json(
                 await session.call_tool(

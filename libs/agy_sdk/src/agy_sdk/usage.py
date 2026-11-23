@@ -13,7 +13,7 @@ from agy_sdk.errors import AgySdkError
 from agy_sdk.types import UsageBucket, UsageReport, UsageWindow, utc_now_iso
 
 _USAGE_LINE_RE = re.compile(
-    r"^(.+?)\s{2,}(Five\s+Hour|Weekly)\s+Limit\s+Remaining\s+(\d{1,3})%\s*(.*)$",
+    r"^(.+?)(?:\t+|\s{2,})(Five\s+Hour|Weekly)\s+Limit\s+Remaining\s+(\d{1,3})%\s*(.*)$",
     re.IGNORECASE,
 )
 

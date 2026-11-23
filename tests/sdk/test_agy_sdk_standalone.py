@@ -229,6 +229,24 @@ def test_usage_parser_ttl_single_flight_and_fail_loud() -> None:
     assert buckets[1].window_5h is not None and buckets[1].window_5h.remaining_pct == 0
     assert buckets[1].window_5h.depleted is True
 
+    # Non-TTY piped `agy 1.5.14 -p "/usage"` separates columns with single `\t` TSV tabs
+    tsv_output = (
+        "Gemini Models\tWeekly Limit Remaining\t60%\t2026-11-29T12:08:29Z\n"
+        "Gemini Models\tFive Hour Limit Remaining\t84%\t2026-11-23T19:21:21Z\n"
+        "Claude and GPT models\tWeekly Limit Remaining\t48%\t2026-11-30T05:19:15Z\n"
+        "Claude and GPT models\tFive Hour Limit Remaining\t100%\t2026-11-23T21:42:43Z\n"
+    )
+    tsv_buckets, tsv_lines = parse_agy_usage_output(tsv_output)
+    assert len(tsv_lines) == 4
+    assert len(tsv_buckets) == 2
+    assert tsv_buckets[0].group == "Gemini Models"
+    assert tsv_buckets[0].window_weekly is not None
+    assert tsv_buckets[0].window_weekly.remaining_pct == 60
+    assert tsv_buckets[0].window_weekly.resets_at == "2026-11-29T12:08:29Z"
+    assert tsv_buckets[0].window_5h is not None and tsv_buckets[0].window_5h.remaining_pct == 84
+    assert tsv_buckets[1].group == "Claude and GPT models"
+    assert tsv_buckets[1].window_5h is not None and tsv_buckets[1].window_5h.remaining_pct == 100
+
     # Single-flight + TTL cache test (zero sleeps; controlled via threading.Event + virtual clock)
     now_box = [100.0]
     calls = 0

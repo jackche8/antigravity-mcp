@@ -1,4 +1,4 @@
-"""Shell CLI (`agy-agent`) for Daemon management, MCP bridge, wait, list, and send."""
+"""Shell CLI (`agy-agent`) for Daemon, MCP bridge, agents, projects, sessions, models & usage."""
 
 from __future__ import annotations
 
@@ -170,11 +170,155 @@ async def _cmd_send(
     return EXIT_COMPLETED
 
 
+async def _cmd_usage(hub_url: str, *, refresh: bool, as_json: bool) -> int:
+    try:
+        async with HubClient(hub_url) as client:
+            resp = await client.get_usage(refresh=refresh)
+    except HubError as exc:
+        return _print_error(exc, as_json=as_json)
+
+    if as_json:
+        sys.stdout.write(resp.model_dump_json() + "\n")
+    else:
+        for b in resp.buckets:
+            w5 = f"{b.window_5h.remaining_pct}%" if b.window_5h is not None else "-"
+            ww = f"{b.window_weekly.remaining_pct}%" if b.window_weekly is not None else "-"
+            sys.stdout.write(f"{b.group}\t5h={w5}\tweekly={ww}\n")
+    return EXIT_COMPLETED
+
+
+async def _cmd_models(hub_url: str, *, refresh: bool, as_json: bool) -> int:
+    try:
+        async with HubClient(hub_url) as client:
+            resp = await client.get_models(refresh=refresh)
+    except HubError as exc:
+        return _print_error(exc, as_json=as_json)
+
+    if as_json:
+        sys.stdout.write(resp.model_dump_json() + "\n")
+    else:
+        for m in resp.models:
+            mark = "*" if m.id == resp.default_model else "-"
+            sys.stdout.write(f"{mark}\t{m.id}\t{m.label}\n")
+    return EXIT_COMPLETED
+
+
+async def _cmd_projects(
+    hub_url: str,
+    *,
+    action: str,
+    cwd: str | None = None,
+    name: str | None = None,
+    project_id: str | None = None,
+    as_json: bool,
+) -> int:
+    try:
+        async with HubClient(hub_url) as client:
+            if action == "list":
+                listed = await client.list_projects()
+                if as_json:
+                    sys.stdout.write(listed.model_dump_json() + "\n")
+                else:
+                    for p in listed.items:
+                        sys.stdout.write(
+                            f"{p.project_id}\t{p.name}\t{p.agent_count}\t{p.running_count}\t{p.cwd}\n"
+                        )
+                return EXIT_COMPLETED
+            if action == "add":
+                assert cwd is not None
+                ensured = await client.ensure_project(cwd, name=name)
+                if as_json:
+                    sys.stdout.write(ensured.model_dump_json() + "\n")
+                else:
+                    state = "created" if ensured.created else "existing"
+                    proj = ensured.project
+                    sys.stdout.write(f"{proj.project_id}\t{state}\t{proj.name}\t{proj.cwd}\n")
+                return EXIT_COMPLETED
+            if action == "rename":
+                assert project_id is not None and name is not None
+                updated = await client.update_project(project_id, {"name": name})
+                if as_json:
+                    sys.stdout.write(updated.model_dump_json() + "\n")
+                else:
+                    sys.stdout.write(f"{updated.project_id}\t{updated.name}\t{updated.cwd}\n")
+                return EXIT_COMPLETED
+            if action == "delete":
+                assert project_id is not None
+                deleted = await client.delete_project(project_id)
+                if as_json:
+                    sys.stdout.write(deleted.model_dump_json() + "\n")
+                else:
+                    sys.stdout.write(f"deleted\t{deleted.project_id}\n")
+                return EXIT_COMPLETED
+    except HubError as exc:
+        return _print_error(exc, as_json=as_json)
+    return EXIT_ERROR
+
+
+async def _cmd_sessions(
+    hub_url: str,
+    *,
+    action: str,
+    agent_id: str,
+    q: str | None = None,
+    title: str | None = None,
+    session_id: str | None = None,
+    as_json: bool,
+) -> int:
+    try:
+        async with HubClient(hub_url) as client:
+            if action == "list":
+                listed = await client.list_sessions(agent_id, q=q)
+                if as_json:
+                    sys.stdout.write(listed.model_dump_json() + "\n")
+                else:
+                    for s in listed.items:
+                        mark = "*" if s.is_active else "-"
+                        sys.stdout.write(f"{mark}\t{s.session_id}\t{s.turn_count}\t{s.title}\n")
+                return EXIT_COMPLETED
+            if action == "new":
+                created = await client.create_session(agent_id, title=title)
+                if as_json:
+                    sys.stdout.write(created.model_dump_json() + "\n")
+                else:
+                    sys.stdout.write(f"{created.session_id}\t{created.title}\n")
+                return EXIT_COMPLETED
+            if action == "switch":
+                assert session_id is not None
+                detail = await client.activate_session(agent_id, session_id)
+                if as_json:
+                    sys.stdout.write(detail.model_dump_json() + "\n")
+                else:
+                    active_sid = detail.active_session_id or ""
+                    sys.stdout.write(f"{detail.agent_id}\t{active_sid}\t{len(detail.turns)}\n")
+                return EXIT_COMPLETED
+            if action == "delete":
+                assert session_id is not None
+                deleted = await client.delete_session(agent_id, session_id)
+                if as_json:
+                    sys.stdout.write(deleted.model_dump_json() + "\n")
+                else:
+                    sys.stdout.write(f"deleted\t{deleted.session_id}\n")
+                return EXIT_COMPLETED
+    except HubError as exc:
+        return _print_error(exc, as_json=as_json)
+    return EXIT_ERROR
+
+
+def _add_leaf_hub_flags(p: argparse.ArgumentParser, *, inherit_json: bool = False) -> None:
+    p.add_argument("--hub-url", default=argparse.SUPPRESS)
+    if inherit_json:
+        p.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
+    else:
+        p.add_argument("--json", action="store_true", dest="as_json")
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="agy-agent",
         description="CLI for Antigravity Persistent Agent Hub",
     )
+    parser.add_argument("--hub-url", default=None, help="Daemon HTTP URL")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_daemon = sub.add_parser("daemon", help="Run the persistent Agent Hub HTTP/SSE daemon")
@@ -187,26 +331,23 @@ def _build_parser() -> argparse.ArgumentParser:
     p_hub = sub.add_parser("hub", help="Inspect local Hub daemon")
     hub_sub = p_hub.add_subparsers(dest="hub_cmd", required=True)
     p_status = hub_sub.add_parser("status", help="Check local Hub health")
-    p_status.add_argument("--hub-url", default=None)
-    p_status.add_argument("--json", action="store_true", dest="as_json")
+    _add_leaf_hub_flags(p_status)
 
     p_mcp = sub.add_parser("mcp", help="Run cross-project stdio MCP bridge")
     p_mcp.add_argument("--cwd", type=Path, default=None)
-    p_mcp.add_argument("--hub-url", default=None)
+    p_mcp.add_argument("--hub-url", default=argparse.SUPPRESS)
 
     p_wait = sub.add_parser("wait", help="Block until an Agent turn reaches terminal state")
     p_wait.add_argument("agent_id")
     p_wait.add_argument("--turn", dest="turn_id", default=None)
     p_wait.add_argument("--timeout", type=float, default=300.0)
-    p_wait.add_argument("--json", action="store_true", dest="as_json")
-    p_wait.add_argument("--hub-url", default=None)
+    _add_leaf_hub_flags(p_wait)
 
     p_list = sub.add_parser("list", help="List persistent Agents")
     p_list.add_argument("--cwd", default=None)
     p_list.add_argument("--origin", choices=["mcp", "human", "cli"], default=None)
     p_list.add_argument("--status", default=None)
-    p_list.add_argument("--json", action="store_true", dest="as_json")
-    p_list.add_argument("--hub-url", default=None)
+    _add_leaf_hub_flags(p_list)
 
     p_send = sub.add_parser("send", help="Send a prompt to a persistent Agent")
     p_send.add_argument("agent_id")
@@ -214,8 +355,54 @@ def _build_parser() -> argparse.ArgumentParser:
     p_send.add_argument("--no-interrupt", action="store_true")
     p_send.add_argument("--wait", action="store_true")
     p_send.add_argument("--timeout", type=float, default=120.0)
-    p_send.add_argument("--json", action="store_true", dest="as_json")
-    p_send.add_argument("--hub-url", default=None)
+    _add_leaf_hub_flags(p_send)
+
+    p_usage = sub.add_parser("usage", help="Query real-time Antigravity quota usage")
+    p_usage.add_argument("--refresh", action="store_true")
+    _add_leaf_hub_flags(p_usage)
+
+    p_models = sub.add_parser("models", help="List available Antigravity models")
+    p_models.add_argument("--refresh", action="store_true")
+    _add_leaf_hub_flags(p_models)
+
+    p_projects = sub.add_parser("projects", help="Manage registered workspace Projects")
+    p_projects.add_argument("--hub-url", default=argparse.SUPPRESS)
+    p_projects.add_argument("--json", action="store_true", dest="as_json", default=False)
+    proj_sub = p_projects.add_subparsers(dest="projects_cmd", required=True)
+    p_proj_list = proj_sub.add_parser("list", help="List workspace projects")
+    _add_leaf_hub_flags(p_proj_list, inherit_json=True)
+    p_proj_add = proj_sub.add_parser("add", help="Ensure a workspace project exists for cwd")
+    p_proj_add.add_argument("cwd")
+    p_proj_add.add_argument("--name", default=None)
+    _add_leaf_hub_flags(p_proj_add, inherit_json=True)
+    p_proj_rename = proj_sub.add_parser("rename", help="Rename a project display name")
+    p_proj_rename.add_argument("project_id")
+    p_proj_rename.add_argument("name")
+    _add_leaf_hub_flags(p_proj_rename, inherit_json=True)
+    p_proj_del = proj_sub.add_parser("delete", help="Delete an empty workspace project")
+    p_proj_del.add_argument("project_id")
+    _add_leaf_hub_flags(p_proj_del, inherit_json=True)
+
+    p_sessions = sub.add_parser("sessions", help="Manage per-Agent conversation sessions")
+    p_sessions.add_argument("--hub-url", default=argparse.SUPPRESS)
+    p_sessions.add_argument("--json", action="store_true", dest="as_json", default=False)
+    ses_sub = p_sessions.add_subparsers(dest="sessions_cmd", required=True)
+    p_ses_list = ses_sub.add_parser("list", help="List an Agent's sessions")
+    p_ses_list.add_argument("agent_id")
+    p_ses_list.add_argument("-q", "--query", dest="q", default=None)
+    _add_leaf_hub_flags(p_ses_list, inherit_json=True)
+    p_ses_new = ses_sub.add_parser("new", help="Create and activate a new session")
+    p_ses_new.add_argument("agent_id")
+    p_ses_new.add_argument("--title", default=None)
+    _add_leaf_hub_flags(p_ses_new, inherit_json=True)
+    p_ses_switch = ses_sub.add_parser("switch", help="Switch an Agent's active session")
+    p_ses_switch.add_argument("agent_id")
+    p_ses_switch.add_argument("session_id")
+    _add_leaf_hub_flags(p_ses_switch, inherit_json=True)
+    p_ses_del = ses_sub.add_parser("delete", help="Delete an inactive session")
+    p_ses_del.add_argument("agent_id")
+    p_ses_del.add_argument("session_id")
+    _add_leaf_hub_flags(p_ses_del, inherit_json=True)
 
     return parser
 
@@ -277,6 +464,37 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 interrupt=not args.no_interrupt,
                 wait=args.wait,
                 timeout_sec=args.timeout,
+                as_json=args.as_json,
+            )
+        )
+    if args.command == "usage":
+        return asyncio.run(
+            _cmd_usage(cfg.hub_url, refresh=args.refresh, as_json=args.as_json)
+        )
+    if args.command == "models":
+        return asyncio.run(
+            _cmd_models(cfg.hub_url, refresh=args.refresh, as_json=args.as_json)
+        )
+    if args.command == "projects":
+        return asyncio.run(
+            _cmd_projects(
+                cfg.hub_url,
+                action=args.projects_cmd,
+                cwd=getattr(args, "cwd", None),
+                name=getattr(args, "name", None),
+                project_id=getattr(args, "project_id", None),
+                as_json=args.as_json,
+            )
+        )
+    if args.command == "sessions":
+        return asyncio.run(
+            _cmd_sessions(
+                cfg.hub_url,
+                action=args.sessions_cmd,
+                agent_id=args.agent_id,
+                q=getattr(args, "q", None),
+                title=getattr(args, "title", None),
+                session_id=getattr(args, "session_id", None),
                 as_json=args.as_json,
             )
         )

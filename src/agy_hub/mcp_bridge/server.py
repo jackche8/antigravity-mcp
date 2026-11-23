@@ -1,4 +1,4 @@
-"""stdio MCP server exposing 11 tools backed solely by the local Daemon HTTP API."""
+"""stdio MCP server exposing 20 tools backed solely by the local Daemon HTTP API."""
 
 from __future__ import annotations
 
@@ -65,7 +65,7 @@ def build_mcp_server(
     cli_cwd: Path | None = None,
     startup_cwd: Path | None = None,
 ) -> MCPServer:
-    """Construct the stdio MCP bridge server (11 tools, stamps origin='mcp')."""
+    """Construct the stdio MCP bridge server (20 tools, stamps origin='mcp')."""
     base_cwd = (startup_cwd or Path.cwd()).resolve()
     resolved_cli_cwd = cli_cwd.expanduser().resolve() if cli_cwd is not None else None
     mcp = MCPServer(
@@ -137,10 +137,16 @@ def build_mcp_server(
         except HubError as exc:
             raise _format_hub_error(exc) from exc
 
-    @mcp.tool(description="Create a persistent Agent (defaults to caller cwd, tagged 'mcp').")
+    @mcp.tool(
+        description=(
+            "Create a persistent Agent (defaults to caller cwd or resolves cwd from project_id, "
+            "tagged 'mcp')."
+        )
+    )
     async def agent_create(
         name: str | None = None,
         cwd: str | None = None,
+        project_id: str | None = None,
         preset_id: str | None = None,
         model: str | None = None,
         system_prompt: str | None = None,
@@ -152,12 +158,10 @@ def build_mcp_server(
         mcp_server_names: list[str] | None = None,
         ctx: Context[Any, Any] | None = None,
     ) -> dict[str, Any]:
-        target_cwd = await resolve_caller_cwd(
-            explicit_cwd=cwd, cli_cwd=resolved_cli_cwd, ctx=ctx, startup_cwd=base_cwd
-        )
+        has_explicit_cwd = bool(cwd and cwd.strip())
+        has_project_id = bool(project_id and project_id.strip())
         body: dict[str, Any] = {
             "name": name,
-            "cwd": target_cwd,
             "preset_id": preset_id,
             "model": model,
             "system_prompt": system_prompt,
@@ -169,6 +173,12 @@ def build_mcp_server(
             "mcp_server_names": mcp_server_names,
             "created_by": Origin.MCP.value,
         }
+        if project_id is not None:
+            body["project_id"] = project_id
+        if has_explicit_cwd or not has_project_id:
+            body["cwd"] = await resolve_caller_cwd(
+                explicit_cwd=cwd, cli_cwd=resolved_cli_cwd, ctx=ctx, startup_cwd=base_cwd
+            )
         try:
             async with HubClient(hub_url) as client:
                 return (await client.create_agent(body)).model_dump(mode="json")
@@ -212,9 +222,15 @@ def build_mcp_server(
         except HubError as exc:
             raise _format_hub_error(exc) from exc
 
-    @mcp.tool(description="Retrieve turn history and assistant messages for an Agent.")
+    @mcp.tool(
+        description=(
+            "Retrieve turn history and assistant messages for an Agent "
+            "(optional session_id selects a specific Hub session)."
+        )
+    )
     async def agent_get_messages(
         agent_id: str,
+        session_id: str | None = None,
         turn_id: str | None = None,
         limit: int = 20,
         include_trace: bool = True,
@@ -223,7 +239,11 @@ def build_mcp_server(
             async with HubClient(hub_url) as client:
                 return (
                     await client.get_messages(
-                        agent_id, turn_id=turn_id, limit=limit, include_trace=include_trace
+                        agent_id,
+                        session_id=session_id,
+                        turn_id=turn_id,
+                        limit=limit,
+                        include_trace=include_trace,
                     )
                 ).model_dump(mode="json")
         except HubError as exc:
@@ -258,6 +278,126 @@ def build_mcp_server(
         try:
             async with HubClient(hub_url) as client:
                 return (await client.delete_agent(agent_id)).model_dump(mode="json")
+        except HubError as exc:
+            raise _format_hub_error(exc) from exc
+
+    @mcp.tool(
+        description=(
+            "Update an idle Agent's configuration (name, model, system_prompt, tools, or MCP)."
+        )
+    )
+    async def agent_update(
+        agent_id: str,
+        name: str | None = None,
+        model: str | None = None,
+        system_prompt: str | None = None,
+        exclude_default_components: bool | None = None,
+        tools: list[str] | None = None,
+        inherit_mcp: bool | None = None,
+        catalog_refs: list[dict[str, Any]] | None = None,
+        mcp_servers: list[dict[str, Any]] | None = None,
+        mcp_server_names: list[str] | None = None,
+    ) -> dict[str, Any]:
+        fields: dict[str, Any] = {
+            "name": name,
+            "model": model,
+            "system_prompt": system_prompt,
+            "exclude_default_components": exclude_default_components,
+            "tools": tools,
+            "inherit_mcp": inherit_mcp,
+            "catalog_refs": catalog_refs,
+            "mcp_servers": mcp_servers,
+            "mcp_server_names": mcp_server_names,
+        }
+        body = {k: v for k, v in fields.items() if v is not None}
+        try:
+            async with HubClient(hub_url) as client:
+                return (await client.update_agent(agent_id, body)).model_dump(mode="json")
+        except HubError as exc:
+            raise _format_hub_error(exc) from exc
+
+    @mcp.tool(description="Query real-time Antigravity quota usage (5h & Weekly remaining %).")
+    async def usage_get(refresh: bool = False) -> dict[str, Any]:
+        try:
+            async with HubClient(hub_url) as client:
+                return (await client.get_usage(refresh=refresh)).model_dump(mode="json")
+        except HubError as exc:
+            raise _format_hub_error(exc) from exc
+
+    @mcp.tool(description="List available Antigravity models and the configured default model.")
+    async def models_list(refresh: bool = False) -> dict[str, Any]:
+        try:
+            async with HubClient(hub_url) as client:
+                return (await client.get_models(refresh=refresh)).model_dump(mode="json")
+        except HubError as exc:
+            raise _format_hub_error(exc) from exc
+
+    @mcp.tool(description="List all registered workspace Projects with agent and running counts.")
+    async def project_list() -> dict[str, Any]:
+        try:
+            async with HubClient(hub_url) as client:
+                return (await client.list_projects()).model_dump(mode="json")
+        except HubError as exc:
+            raise _format_hub_error(exc) from exc
+
+    @mcp.tool(
+        description=(
+            "Ensure a workspace Project exists for cwd (defaults to caller cwd; idempotent)."
+        )
+    )
+    async def project_create(
+        cwd: str | None = None,
+        name: str | None = None,
+        ctx: Context[Any, Any] | None = None,
+    ) -> dict[str, Any]:
+        target_cwd = await resolve_caller_cwd(
+            explicit_cwd=cwd, cli_cwd=resolved_cli_cwd, ctx=ctx, startup_cwd=base_cwd
+        )
+        try:
+            async with HubClient(hub_url) as client:
+                return (await client.ensure_project(target_cwd, name=name)).model_dump(mode="json")
+        except HubError as exc:
+            raise _format_hub_error(exc) from exc
+
+    @mcp.tool(description="Rename a workspace Project display name (cwd stays immutable).")
+    async def project_rename(project_id: str, name: str) -> dict[str, Any]:
+        try:
+            async with HubClient(hub_url) as client:
+                return (await client.update_project(project_id, {"name": name})).model_dump(
+                    mode="json"
+                )
+        except HubError as exc:
+            raise _format_hub_error(exc) from exc
+
+    @mcp.tool(description="List an Agent's Hub-scoped conversation sessions (optional keyword q).")
+    async def agent_session_list(
+        agent_id: str,
+        q: str | None = None,
+    ) -> dict[str, Any]:
+        try:
+            async with HubClient(hub_url) as client:
+                return (await client.list_sessions(agent_id, q=q)).model_dump(mode="json")
+        except HubError as exc:
+            raise _format_hub_error(exc) from exc
+
+    @mcp.tool(description="Create and activate a new blank conversation session for an idle Agent.")
+    async def agent_session_create(
+        agent_id: str,
+        title: str | None = None,
+    ) -> dict[str, Any]:
+        try:
+            async with HubClient(hub_url) as client:
+                return (await client.create_session(agent_id, title=title)).model_dump(mode="json")
+        except HubError as exc:
+            raise _format_hub_error(exc) from exc
+
+    @mcp.tool(
+        description="Switch an idle Agent's active conversation session and return AgentDetail."
+    )
+    async def agent_session_switch(agent_id: str, session_id: str) -> dict[str, Any]:
+        try:
+            async with HubClient(hub_url) as client:
+                return (await client.activate_session(agent_id, session_id)).model_dump(mode="json")
         except HubError as exc:
             raise _format_hub_error(exc) from exc
 
