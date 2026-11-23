@@ -1,22 +1,19 @@
-"""Authoritative agy 1.5.14 model & built-in tool catalog with TTL caching."""
+"""Authoritative agy built-in tool catalog, tool profiles, and cached model discovery."""
 
 from __future__ import annotations
 
 import re
 import subprocess
+import threading
 import time
 from collections.abc import Callable, Sequence
 
-from agy_hub.logic.models import (
-    BuiltinToolOption,
-    HubError,
-    ModelOption,
-    ToolProfileOption,
-)
+from agy_sdk.errors import AgyValidationError
+from agy_sdk.types import BuiltinToolOption, ModelOption, ToolProfileOption
 
 DEFAULT_MODEL = "gemini-4-neon-xhigh"
 
-# Verified against agy 1.5.14 binary (oneharness/internal/tools/*.go) & ppagy.md
+# Verified against local `agy` binary (oneharness/internal/tools/*.go)
 BUILTIN_TOOLS: tuple[BuiltinToolOption, ...] = (
     BuiltinToolOption(id="read_file", desc="读取文件内容与媒体"),
     BuiltinToolOption(id="edit_file", desc="精确编辑文件"),
@@ -37,24 +34,24 @@ BUILTIN_TOOLS: tuple[BuiltinToolOption, ...] = (
 BUILTIN_TOOL_IDS: frozenset[str] = frozenset(tool.id for tool in BUILTIN_TOOLS)
 
 TOOL_PROFILES: dict[str, ToolProfileOption] = {
-    "pure_chat": ToolProfileOption(label="纯对话 (0 工具)", tools=[]),
-    "read_only": ToolProfileOption(label="只读分析", tools=["read_file", "search_web"]),
+    "pure_chat": ToolProfileOption(label="纯对话 (0 工具)", tools=()),
+    "read_only": ToolProfileOption(label="只读分析", tools=("read_file", "search_web")),
     "full_coder": ToolProfileOption(
         label="全权编码",
-        tools=[
+        tools=(
             "read_file",
             "edit_file",
             "write_file",
             "run_command",
             "manage_task",
             "search_web",
-        ],
+        ),
     ),
 }
 
-DEFAULT_AGENT_TOOLS: tuple[str, ...] = tuple(TOOL_PROFILES["read_only"].tools)
+DEFAULT_AGENT_TOOLS: tuple[str, ...] = TOOL_PROFILES["read_only"].tools
 
-# Verified against live `agy models` on agy 1.5.14
+# Verified against live `agy models`
 FALLBACK_MODELS: tuple[ModelOption, ...] = (
     ModelOption(id="gemini-4-neon-xhigh", label="Gemini 4 Neon (XHigh)", is_default=True),
     ModelOption(id="gemini-4-neon-high", label="Gemini 4 Neon (High)"),
@@ -85,12 +82,28 @@ FALLBACK_MODELS: tuple[ModelOption, ...] = (
     ModelOption(id="gpt-oss-120b-medium", label="GPT-OSS 120B (Medium)"),
 )
 
-_ANSI_ESCAPE_RE = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
+ANSI_ESCAPE_RE = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
 _MODEL_LINE_RE = re.compile(r"^([a-zA-Z0-9][a-zA-Z0-9._-]*)\s{2,}(.+)$")
+
+CommandRunner = Callable[[Sequence[str], float], subprocess.CompletedProcess[str]]
+
+
+def default_command_runner(
+    cmd: Sequence[str], timeout_sec: float
+) -> subprocess.CompletedProcess[str]:
+    """Run a bounded CLI command with DEVNULL stdin (immune to PTY SIGTTIN)."""
+    return subprocess.run(
+        list(cmd),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=timeout_sec,
+        check=False,
+    )
 
 
 def validate_builtin_tools(tools: Sequence[str]) -> list[str]:
-    """Validate and deduplicate built-in tool IDs against agy 1.5.14 canonical catalog."""
+    """Validate and deduplicate built-in tool IDs against the canonical agy catalog."""
     deduped: list[str] = []
     invalid: list[str] = []
     seen: set[str] = set()
@@ -107,11 +120,10 @@ def validate_builtin_tools(tools: Sequence[str]) -> list[str]:
             deduped.append(tool_id)
 
     if invalid:
-        raise HubError(
+        raise AgyValidationError(
             "INVALID_TOOL",
             f"Unknown agy built-in tool(s): {', '.join(invalid)}. "
             f"Allowed tools: {', '.join(sorted(BUILTIN_TOOL_IDS))}",
-            status_code=400,
             details={"invalid_tools": invalid, "allowed_tools": sorted(BUILTIN_TOOL_IDS)},
         )
     return deduped
@@ -119,7 +131,7 @@ def validate_builtin_tools(tools: Sequence[str]) -> list[str]:
 
 def parse_agy_models_output(raw: str) -> list[ModelOption]:
     """Strip ANSI escape codes and CR spinner frames from `agy models`, default first."""
-    cleaned = _ANSI_ESCAPE_RE.sub("", raw)
+    cleaned = ANSI_ESCAPE_RE.sub("", raw)
     parsed: list[ModelOption] = []
     seen: set[str] = set()
 
@@ -150,21 +162,8 @@ def parse_agy_models_output(raw: str) -> list[ModelOption]:
     return [*default_items, *other_items]
 
 
-CommandRunner = Callable[[Sequence[str], float], subprocess.CompletedProcess[str]]
-
-
-def _default_runner(cmd: Sequence[str], timeout_sec: float) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        list(cmd),
-        capture_output=True,
-        text=True,
-        timeout=timeout_sec,
-        check=False,
-    )
-
-
 class ModelCatalog:
-    """Cached reader for `agy models` and `agy --version` with explicit fallback."""
+    """Thread-safe TTL-cached reader for `agy models` and `agy --version`."""
 
     def __init__(
         self,
@@ -173,47 +172,57 @@ class ModelCatalog:
         cache_ttl_sec: float = 300.0,
         command_timeout_sec: float = 15.0,
         clock: Callable[[], float] = time.monotonic,
-        runner: CommandRunner = _default_runner,
+        runner: CommandRunner = default_command_runner,
     ) -> None:
         self._agy_bin = agy_bin
         self._cache_ttl_sec = cache_ttl_sec
         self._command_timeout_sec = command_timeout_sec
         self._clock = clock
         self._runner = runner
+        self._lock = threading.Lock()
         self._cached_models: list[ModelOption] | None = None
         self._cached_error: str | None = None
         self._cached_at: float | None = None
         self._cached_version: str | None = None
         self._version_loaded = False
 
-    def get_models(self, *, force_refresh: bool = False) -> tuple[list[ModelOption], str | None]:
-        now = self._clock()
-        if (
-            not force_refresh
-            and self._cached_models is not None
-            and self._cached_at is not None
-            and (now - self._cached_at) < self._cache_ttl_sec
-        ):
-            return list(self._cached_models), self._cached_error
+    def get_models_with_status(
+        self, *, force_refresh: bool = False
+    ) -> tuple[list[ModelOption], str | None, bool]:
+        """Return (models, error, cached) with single-flight TTL protection."""
+        with self._lock:
+            now = self._clock()
+            if (
+                not force_refresh
+                and self._cached_models is not None
+                and self._cached_at is not None
+                and (now - self._cached_at) < self._cache_ttl_sec
+            ):
+                return list(self._cached_models), self._cached_error, True
 
-        models, error = self._fetch_models()
-        self._cached_models = models
-        self._cached_error = error
-        self._cached_at = now
-        return list(models), error
+            models, error = self._fetch_models()
+            self._cached_models = models
+            self._cached_error = error
+            self._cached_at = self._clock()
+            return list(models), error, False
+
+    def get_models(self, *, force_refresh: bool = False) -> tuple[list[ModelOption], str | None]:
+        models, error, _cached = self.get_models_with_status(force_refresh=force_refresh)
+        return models, error
 
     def get_agy_version(self) -> str | None:
-        if self._version_loaded:
+        with self._lock:
+            if self._version_loaded:
+                return self._cached_version
+            self._version_loaded = True
+            try:
+                proc = self._runner([self._agy_bin, "--version"], self._command_timeout_sec)
+                if proc.returncode == 0:
+                    cleaned = ANSI_ESCAPE_RE.sub("", proc.stdout).strip()
+                    self._cached_version = cleaned.splitlines()[0].strip() if cleaned else None
+            except (OSError, subprocess.SubprocessError):
+                self._cached_version = None
             return self._cached_version
-        self._version_loaded = True
-        try:
-            proc = self._runner([self._agy_bin, "--version"], self._command_timeout_sec)
-            if proc.returncode == 0:
-                cleaned = _ANSI_ESCAPE_RE.sub("", proc.stdout).strip()
-                self._cached_version = cleaned.splitlines()[0].strip() if cleaned else None
-        except (OSError, subprocess.SubprocessError):
-            self._cached_version = None
-        return self._cached_version
 
     def _fetch_models(self) -> tuple[list[ModelOption], str | None]:
         try:
@@ -235,3 +244,15 @@ class ModelCatalog:
                 f"'{self._agy_bin} models' returned no parseable model entries; using fallback.",
             )
         return parsed, None
+
+
+def list_models(
+    agy_bin: str = "agy",
+    *,
+    timeout_sec: float = 15.0,
+    runner: CommandRunner = default_command_runner,
+) -> tuple[list[ModelOption], str | None]:
+    """One-shot convenience wrapper around ModelCatalog.get_models()."""
+    return ModelCatalog(agy_bin, command_timeout_sec=timeout_sec, runner=runner).get_models(
+        force_refresh=True
+    )

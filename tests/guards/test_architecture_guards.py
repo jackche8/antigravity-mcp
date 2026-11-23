@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import inspect
 import re
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -15,6 +16,7 @@ from agy_hub.api.app import create_app
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SRC_ROOT = REPO_ROOT / "src" / "agy_hub"
+SDK_ROOT = REPO_ROOT / "libs" / "agy_sdk" / "src" / "agy_sdk"
 
 
 def _imported_modules(py_file: Path) -> set[str]:
@@ -44,14 +46,14 @@ def _uses_os_environ(py_file: Path) -> bool:
     for node in ast.walk(tree):
         if (
             isinstance(node, ast.Attribute)
-            and node.attr in ("environ", "getenv")
+            and node.attr in ("environ", "getenv", "environb")
             and isinstance(node.value, ast.Name)
             and node.value.id == "os"
         ):
             return True
         if isinstance(node, ast.ImportFrom) and node.module == "os":
             for alias in node.names:
-                if alias.name in ("environ", "getenv"):
+                if alias.name in ("environ", "getenv", "environb"):
                     return True
     return False
 
@@ -77,7 +79,7 @@ def test_layer_import_direction_and_single_source_daemon() -> None:
     cli_file = SRC_ROOT / "cli.py"
 
     # Non-vacuous scan guard
-    assert len(logic_files) >= 8
+    assert len(logic_files) >= 6
     assert len(biz_files) >= 2
     assert len(mcp_files) >= 1
     assert cli_file.is_file()
@@ -114,10 +116,11 @@ def test_layer_import_direction_and_single_source_daemon() -> None:
         hits = _matches_forbidden(_imported_modules(py_file), biz_forbidden)
         assert not hits, f"{py_file.name} imports forbidden entry modules: {hits}"
 
-    # 3. Single-source Daemon rule: mcp_bridge & cli NEVER access sqlite3, ACP, or ProfileStore;
-    #    both MUST go through shared HubClient!
+    # 3. Single-source Daemon rule: mcp_bridge & cli NEVER access sqlite3, agy_sdk, ACP, or
+    #    ProfileStore directly; both MUST go through shared HubClient!
     bypass_forbidden = (
         "sqlite3",
+        "agy_sdk",
         "agy_hub.logic.sqlite_store",
         "agy_hub.logic.acp_client",
         "agy_hub.logic.profile_store",
@@ -129,6 +132,41 @@ def test_layer_import_direction_and_single_source_daemon() -> None:
 
     assert "agy_hub.logic.hub_client" in _imported_modules(SRC_ROOT / "mcp_bridge" / "server.py")
     assert "agy_hub.logic.hub_client" in _imported_modules(cli_file)
+
+
+def test_agy_sdk_zero_external_deps() -> None:
+    """libs/agy_sdk MUST stay 100% pure Python stdlib with zero os.environ reads."""
+    sdk_files = sorted(SDK_ROOT.glob("*.py"))
+    assert len(sdk_files) >= 10, f"Expected >=10 SDK modules under {SDK_ROOT}, got {len(sdk_files)}"
+
+    allowed_top_level = sys.stdlib_module_names | {"agy_sdk", "__future__"}
+    for py_file in sdk_files:
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top = alias.name.split(".")[0]
+                    assert top in allowed_top_level, (
+                        f"SDK {py_file.name}:{node.lineno} imports non-stdlib module '{alias.name}'"
+                    )
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                top = node.module.split(".")[0]
+                assert top in allowed_top_level, (
+                    f"SDK {py_file.name}:{node.lineno} imports non-stdlib module '{node.module}'"
+                )
+        assert not _uses_os_environ(py_file), (
+            f"SDK {py_file.name} reads os.environ/getenv; accept explicit paths instead"
+        )
+
+
+def test_no_duplicate_sdk_modules_in_hub() -> None:
+    """Single-source rule: the 4 migrated SDK modules must NEVER be recreated in agy_hub/logic."""
+    deleted_duplicates = ("acp_client.py", "profile_store.py", "mcp_catalog.py", "catalog.py")
+    for filename in deleted_duplicates:
+        dup_path = SRC_ROOT / "logic" / filename
+        assert not dup_path.exists(), (
+            f"Duplicate SDK module recreated in agy_hub/logic: {dup_path}; import from agy_sdk"
+        )
 
 
 def test_all_router_modules_mounted_with_concrete_signatures() -> None:

@@ -10,14 +10,14 @@ from typing import Any
 import httpx
 import pytest
 
-from agy_hub.logic.acp_client import (
-    AcpClient,
+from agy_hub.logic.hub_client import HubClient
+from agy_hub.logic.models import HubError
+from agy_sdk.acp_client import AcpClient
+from agy_sdk.errors import (
     AcpProcessExitedError,
     AcpRpcError,
     AcpTimeoutError,
 )
-from agy_hub.logic.hub_client import HubClient
-from agy_hub.logic.models import HubError
 
 FAKE_ACP_SCRIPT = Path(__file__).resolve().parents[1] / "helpers" / "fake_acp.py"
 
@@ -116,7 +116,8 @@ async def test_acp_client_full_lifecycle_streaming_cancel_and_resume(tmp_path: P
         await client3.initialize()
         with pytest.raises(AcpRpcError) as rpc_exc:
             await client3.session_resume(session_id=sid, cwd=str(tmp_path))
-        assert rpc_exc.value.code == -32001
+        assert rpc_exc.value.rpc_code == -32001
+        assert rpc_exc.value.code == "ACP_RPC_ERROR"
     finally:
         await client3.close()
 

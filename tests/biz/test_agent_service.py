@@ -15,8 +15,6 @@ import pytest
 
 from agy_hub.biz.agent_service import AgentService
 from agy_hub.biz.preset_service import PresetService
-from agy_hub.logic.acp_client import AcpClient
-from agy_hub.logic.catalog import DEFAULT_MODEL
 from agy_hub.logic.event_bus import EventBus
 from agy_hub.logic.models import (
     AgentStatus,
@@ -32,8 +30,10 @@ from agy_hub.logic.models import (
     TurnStatus,
     UpdateAgentRequest,
 )
-from agy_hub.logic.profile_store import ProfileStore
 from agy_hub.logic.sqlite_store import SQLiteStore
+from agy_sdk.acp_client import AcpClient
+from agy_sdk.catalog import DEFAULT_MODEL
+from agy_sdk.profile_store import ProfileStore
 
 FAKE_ACP_SCRIPT = Path(__file__).resolve().parents[1] / "helpers" / "fake_acp.py"
 

@@ -8,13 +8,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from agy_hub.logic.models import (
-    HubError,
-    McpCatalogItem,
+from agy_sdk.errors import AgyValidationError
+from agy_sdk.types import (
+    McpCatalogEntry,
     McpCatalogRef,
-    McpCatalogResponse,
+    McpCatalogResult,
     McpCatalogSource,
-    McpServerStored,
+    McpServerConfig,
     McpTransport,
 )
 
@@ -27,41 +27,40 @@ SOURCE_PRECEDENCE: tuple[McpCatalogSource, ...] = (
 
 
 @dataclass(frozen=True)
-class ResolvedCatalogEntry:
+class InternalCatalogEntry:
     """Internal catalog entry holding raw env/headers for runtime profile generation only."""
 
     source: McpCatalogSource
     source_path: str
-    server: McpServerStored
+    server: McpServerConfig
 
-    def to_public(self) -> McpCatalogItem:
-        pub = self.server.to_public()
-        return McpCatalogItem(
-            name=pub.name,
+    def to_public(self) -> McpCatalogEntry:
+        return McpCatalogEntry(
+            name=self.server.name,
             source=self.source,
             source_path=self.source_path,
-            transport=pub.transport,
-            command=pub.command,
-            args=pub.args,
-            cwd=pub.cwd,
-            url=pub.url,
-            enabled=pub.enabled,
-            env_keys=pub.env_keys,
-            header_keys=pub.header_keys,
+            transport=self.server.transport,
+            command=self.server.command,
+            args=self.server.args,
+            cwd=self.server.cwd,
+            url=self.server.url,
+            enabled=self.server.enabled,
+            env_keys=self.server.env_keys,
+            header_keys=self.server.header_keys,
         )
 
 
 @dataclass(frozen=True)
 class InternalCatalogResult:
     cwd: str | None
-    entries: list[ResolvedCatalogEntry]
-    warnings: list[str]
+    entries: tuple[InternalCatalogEntry, ...]
+    warnings: tuple[str, ...]
 
-    def to_public(self) -> McpCatalogResponse:
-        return McpCatalogResponse(
+    def to_public(self) -> McpCatalogResult:
+        return McpCatalogResult(
             cwd=self.cwd,
-            items=[entry.to_public() for entry in self.entries],
-            warnings=list(self.warnings),
+            items=tuple(entry.to_public() for entry in self.entries),
+            warnings=self.warnings,
         )
 
 
@@ -168,7 +167,7 @@ def _normalize_server_entry(
     *,
     path: Path,
     warnings: list[str],
-) -> McpServerStored | None:
+) -> McpServerConfig | None:
     if not isinstance(raw, dict):
         warnings.append(f"Skipped server '{name}' in {path}: definition must be an object")
         return None
@@ -188,7 +187,7 @@ def _normalize_server_entry(
             if isinstance(raw_headers, dict)
             else {}
         )
-        return McpServerStored(
+        return McpServerConfig(
             name=name,
             transport=McpTransport.HTTP,
             url=url_str,
@@ -202,13 +201,13 @@ def _normalize_server_entry(
         return None
 
     raw_args = raw.get("args")
-    args = [str(a) for a in raw_args] if isinstance(raw_args, list) else []
+    args = tuple(str(a) for a in raw_args) if isinstance(raw_args, list) else ()
     raw_env = raw.get("env")
     env = {str(k): str(v) for k, v in raw_env.items()} if isinstance(raw_env, dict) else {}
     raw_cwd = raw.get("cwd")
     srv_cwd = str(raw_cwd).strip() if isinstance(raw_cwd, str) and raw_cwd.strip() else None
 
-    return McpServerStored(
+    return McpServerConfig(
         name=name,
         transport=McpTransport.STDIO,
         command=command,
@@ -226,7 +225,7 @@ def _load_mcp_config_file(
     allow_flat: bool,
     allow_jsonc: bool,
     warnings: list[str],
-) -> list[ResolvedCatalogEntry]:
+) -> list[InternalCatalogEntry]:
     if not path.is_file():
         return []
     try:
@@ -238,7 +237,7 @@ def _load_mcp_config_file(
         return []
 
     server_map = _extract_server_map(parsed, allow_flat=allow_flat, path=path, warnings=warnings)
-    entries: list[ResolvedCatalogEntry] = []
+    entries: list[InternalCatalogEntry] = []
     for name, raw_def in server_map.items():
         clean_name = name.strip()
         if not clean_name:
@@ -246,7 +245,7 @@ def _load_mcp_config_file(
         spec = _normalize_server_entry(clean_name, raw_def, path=path, warnings=warnings)
         if spec is not None:
             entries.append(
-                ResolvedCatalogEntry(source=source, source_path=str(path), server=spec)
+                InternalCatalogEntry(source=source, source_path=str(path), server=spec)
             )
     return entries
 
@@ -260,18 +259,17 @@ def discover_mcp_catalog_internal(
     if cwd is not None:
         resolved_cwd = cwd.expanduser().resolve()
         if not resolved_cwd.is_dir():
-            raise HubError(
+            raise AgyValidationError(
                 "INVALID_CWD",
                 f"Project directory does not exist or is not a directory: {cwd}",
-                status_code=400,
                 details={"cwd": str(cwd)},
             )
 
     warnings: list[str] = []
-    entries: list[ResolvedCatalogEntry] = []
+    entries: list[InternalCatalogEntry] = []
     seen_keys: set[tuple[McpCatalogSource, str]] = set()
 
-    def _add(items: list[ResolvedCatalogEntry]) -> None:
+    def _add(items: list[InternalCatalogEntry]) -> None:
         for item in items:
             key = (item.source, item.server.name)
             if key not in seen_keys:
@@ -311,15 +309,15 @@ def discover_mcp_catalog_internal(
 
     return InternalCatalogResult(
         cwd=str(resolved_cwd) if resolved_cwd is not None else None,
-        entries=entries,
-        warnings=warnings,
+        entries=tuple(entries),
+        warnings=tuple(warnings),
     )
 
 
 def discover_mcp_catalog(
     global_gemini_dir: Path,
     cwd: Path | None = None,
-) -> McpCatalogResponse:
+) -> McpCatalogResult:
     """Public redacted MCP catalog response (secrets NEVER exposed)."""
     return discover_mcp_catalog_internal(global_gemini_dir, cwd).to_public()
 
@@ -331,7 +329,7 @@ def resolve_mcp_server_names(
 ) -> list[McpCatalogRef]:
     """Resolve short MCP names with precedence project_agy > project_mcp > global."""
     catalog = discover_mcp_catalog_internal(global_gemini_dir, cwd)
-    by_name_and_source: dict[tuple[str, McpCatalogSource], ResolvedCatalogEntry] = {
+    by_name_and_source: dict[tuple[str, McpCatalogSource], InternalCatalogEntry] = {
         (entry.server.name, entry.source): entry for entry in catalog.entries
     }
 
@@ -359,11 +357,10 @@ def resolve_mcp_server_names(
             {"name": e.server.name, "source": e.source.value} for e in catalog.entries
         ]
         avail_str = ", ".join(f"{e.server.name}({e.source.value})" for e in catalog.entries)
-        raise HubError(
+        raise AgyValidationError(
             "UNKNOWN_MCP_SERVER",
             f"Unknown MCP server name(s): {', '.join(unknown)}. "
             f"Available: {avail_str or 'none'}",
-            status_code=400,
             details={"unknown_names": unknown, "available_servers": available},
         )
     return refs
@@ -373,14 +370,14 @@ def resolve_catalog_refs_for_profile(
     refs: Sequence[McpCatalogRef],
     global_gemini_dir: Path,
     cwd: Path,
-) -> list[McpServerStored]:
+) -> list[McpServerConfig]:
     """Resolve persisted catalog refs directly from disk (with live env/headers) or fail-closed."""
     if not refs:
         return []
     catalog = discover_mcp_catalog_internal(global_gemini_dir, cwd)
     lookup = {(entry.server.name, entry.source): entry.server for entry in catalog.entries}
 
-    resolved: list[McpServerStored] = []
+    resolved: list[McpServerConfig] = []
     missing: list[dict[str, str]] = []
     for ref in refs:
         spec = lookup.get((ref.name, ref.source))
@@ -391,10 +388,9 @@ def resolve_catalog_refs_for_profile(
 
     if missing:
         missing_desc = ", ".join(f"{m['name']}({m['source']})" for m in missing)
-        raise HubError(
+        raise AgyValidationError(
             "MCP_CATALOG_MISSING",
             f"Referenced catalog MCP server(s) missing on disk for cwd '{cwd}': {missing_desc}",
-            status_code=400,
             details={"missing_refs": missing, "cwd": str(cwd)},
         )
     return resolved

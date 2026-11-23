@@ -184,12 +184,17 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     steps: list[dict[str, Any]] = []
-    steps.append(_run_step("ruff", ["uv", "run", "ruff", "check", "src", "tests", "scripts"]))
-    steps.append(_run_step("mypy", ["uv", "run", "mypy", "src"]))
+    steps.append(
+        _run_step(
+            "ruff", ["uv", "run", "ruff", "check", "src", "libs/agy_sdk/src", "tests", "scripts"]
+        )
+    )
+    steps.append(_run_step("mypy", ["uv", "run", "mypy", "src", "libs/agy_sdk/src"]))
     node_step = run_node_check(WEB_DIR)
     steps.append(node_step)
 
     pytest_targets = [
+        "tests/sdk",
         "tests/guards",
         "tests/logic",
         "tests/biz",

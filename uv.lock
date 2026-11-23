@@ -13,10 +13,12 @@ name = "agy-hub"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "agy-sdk" },
     { name = "fastapi" },
     { name = "httpx" },
     { name = "mcp" },
     { name = "pydantic" },
+    { name = "python-multipart" },
     { name = "uvicorn", extra = ["standard"] },
 ]
 
@@ -31,10 +33,12 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "agy-sdk", editable = "libs/agy_sdk" },
     { name = "fastapi", specifier = ">=0.115.0" },
     { name = "httpx", specifier = ">=0.27.0" },
     { name = "mcp", specifier = ">=1.2.0" },
     { name = "pydantic", specifier = ">=2.9.0" },
+    { name = "python-multipart", specifier = ">=0.0.9" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.32.0" },
 ]
 
@@ -46,6 +50,11 @@ dev = [
     { name = "pytest-asyncio", specifier = ">=0.24.0" },
     { name = "ruff", specifier = ">=0.8.0" },
 ]
+
+[[package]]
+name = "agy-sdk"
+version = "0.2.0"
+source = { editable = "libs/agy_sdk" }
 
 [[package]]
 name = "annotated-doc"

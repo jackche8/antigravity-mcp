@@ -12,7 +12,20 @@ import pytest
 from pydantic import ValidationError
 
 from agy_hub.config import HubConfig
-from agy_hub.logic.catalog import (
+from agy_hub.logic.models import (
+    McpServerInput,
+    McpServerStored,
+    McpTransport,
+    Origin,
+    build_wait_command,
+    merge_custom_mcp_secrets,
+)
+from agy_hub.logic.sdk_adapter import (
+    SDK_ERROR_STATUS_MAP,
+    sdk_catalog_result_to_hub,
+    sdk_error_to_hub_error,
+)
+from agy_sdk.catalog import (
     BUILTIN_TOOL_IDS,
     BUILTIN_TOOLS,
     DEFAULT_MODEL,
@@ -21,25 +34,24 @@ from agy_hub.logic.catalog import (
     parse_agy_models_output,
     validate_builtin_tools,
 )
-from agy_hub.logic.mcp_catalog import (
+from agy_sdk.errors import AgySdkError, AgyValidationError
+from agy_sdk.mcp_catalog import (
     discover_mcp_catalog,
     find_project_agy_mcp_configs,
     resolve_catalog_refs_for_profile,
     resolve_mcp_server_names,
     strip_jsonc_comments,
 )
-from agy_hub.logic.models import (
-    HubError,
-    McpCatalogRef,
-    McpCatalogSource,
-    McpServerInput,
-    McpServerStored,
-    McpTransport,
-    Origin,
-    build_wait_command,
-    merge_custom_mcp_secrets,
+from agy_sdk.profile_store import ProfileStore
+from agy_sdk.types import (
+    McpCatalogRef as SdkMcpCatalogRef,
 )
-from agy_hub.logic.profile_store import ProfileStore
+from agy_sdk.types import (
+    McpCatalogSource as SdkMcpCatalogSource,
+)
+from agy_sdk.types import (
+    McpTransport as SdkMcpTransport,
+)
 
 
 def _make_fake_gemini(tmp_path: Path) -> Path:
@@ -196,8 +208,8 @@ def test_models_enums_wait_command_and_secret_merge() -> None:
 def test_builtin_tools_catalog_and_validation() -> None:
     assert DEFAULT_MODEL == "gemini-4-neon-xhigh"
     assert len(BUILTIN_TOOLS) == 14
-    assert TOOL_PROFILES["pure_chat"].tools == []
-    assert TOOL_PROFILES["read_only"].tools == ["read_file", "search_web"]
+    assert list(TOOL_PROFILES["pure_chat"].tools) == []
+    assert list(TOOL_PROFILES["read_only"].tools) == ["read_file", "search_web"]
     assert set(TOOL_PROFILES["full_coder"].tools) <= BUILTIN_TOOL_IDS
 
     # Deduplication preserves order
@@ -207,11 +219,16 @@ def test_builtin_tools_catalog_and_validation() -> None:
     ]
     # Legacy IDE-only tools not present in agy 1.5.14 must fail-closed
     for bogus in ("grep_search", "find_by_name", "list_dir"):
-        with pytest.raises(HubError) as exc_info:
+        with pytest.raises(AgyValidationError) as exc_info:
             validate_builtin_tools([bogus])
         assert exc_info.value.code == "INVALID_TOOL"
-        assert exc_info.value.status_code == 400
+        assert sdk_error_to_hub_error(exc_info.value).status_code == 400
         assert "read_file" in exc_info.value.details["allowed_tools"]
+
+    # SDK error adapter maps known codes deterministically and fails loud (500) on unknown codes
+    assert SDK_ERROR_STATUS_MAP["AGENT_BUSY"] == 409
+    assert SDK_ERROR_STATUS_MAP["USAGE_QUERY_TIMEOUT"] == 504
+    assert sdk_error_to_hub_error(AgySdkError("UNKNOWN_FUTURE_CODE", "boom")).status_code == 500
 
 
 def test_parse_agy_models_strips_ansi_cr_and_ttl_caches() -> None:
@@ -288,32 +305,36 @@ def test_mcp_catalog_three_sources_precedence_and_redaction(tmp_path: Path) -> N
     assert json.loads(stripped) == {"url": "https://a.b/c"}
 
     resp = discover_mcp_catalog(gemini, nested_cwd)
-    assert resp.warnings == []
-    dumped = resp.model_dump_json()
+    assert resp.warnings == ()
+    dumped = sdk_catalog_result_to_hub(resp).model_dump_json()
     assert "super-secret-global" not in dumped
     assert "secret-project-token" not in dumped
 
     by_key = {(i.name, i.source): i for i in resp.items}
-    assert by_key[("codegraph", McpCatalogSource.GLOBAL)].env_keys == ["CG_API_SECRET"]
-    assert by_key[("ppwiki", McpCatalogSource.PROJECT_AGY)].command == "/usr/bin/ppwiki"
-    assert by_key[("legacy_ws", McpCatalogSource.PROJECT_AGY)].command == "legacy-bin"
-    assert by_key[("remote_api", McpCatalogSource.PROJECT_MCP)].transport == McpTransport.HTTP
-    assert by_key[("remote_api", McpCatalogSource.PROJECT_MCP)].url == "https://example.local/mcp"
-    assert by_key[("remote_api", McpCatalogSource.PROJECT_MCP)].header_keys == ["Authorization"]
+    assert by_key[("codegraph", SdkMcpCatalogSource.GLOBAL)].env_keys == ("CG_API_SECRET",)
+    assert by_key[("ppwiki", SdkMcpCatalogSource.PROJECT_AGY)].command == "/usr/bin/ppwiki"
+    assert by_key[("legacy_ws", SdkMcpCatalogSource.PROJECT_AGY)].command == "legacy-bin"
+    assert (
+        by_key[("remote_api", SdkMcpCatalogSource.PROJECT_MCP)].transport == SdkMcpTransport.HTTP
+    )
+    assert (
+        by_key[("remote_api", SdkMcpCatalogSource.PROJECT_MCP)].url == "https://example.local/mcp"
+    )
+    assert by_key[("remote_api", SdkMcpCatalogSource.PROJECT_MCP)].header_keys == ("Authorization",)
 
     # Deterministic precedence: project_agy > project_mcp > global
     refs = resolve_mcp_server_names(["shared_name", "remote_api", "codegraph"], gemini, nested_cwd)
     assert [(r.name, r.source) for r in refs] == [
-        ("shared_name", McpCatalogSource.PROJECT_AGY),
-        ("remote_api", McpCatalogSource.PROJECT_MCP),
-        ("codegraph", McpCatalogSource.GLOBAL),
+        ("shared_name", SdkMcpCatalogSource.PROJECT_AGY),
+        ("remote_api", SdkMcpCatalogSource.PROJECT_MCP),
+        ("codegraph", SdkMcpCatalogSource.GLOBAL),
     ]
 
     # Unknown name fails closed
-    with pytest.raises(HubError) as exc_info:
+    with pytest.raises(AgyValidationError) as exc_info:
         resolve_mcp_server_names(["does_not_exist"], gemini, nested_cwd)
     assert exc_info.value.code == "UNKNOWN_MCP_SERVER"
-    assert exc_info.value.status_code == 400
+    assert sdk_error_to_hub_error(exc_info.value).status_code == 400
 
     # Corrupt .mcp.json emits warning without breaking healthy global/project_agy sources
     (nested_cwd / ".mcp.json").write_text("{broken json", encoding="utf-8")
@@ -323,14 +344,14 @@ def test_mcp_catalog_three_sources_precedence_and_redaction(tmp_path: Path) -> N
     assert any(i.name == "ppwiki" for i in resp_warn.items)
 
     # Vanished catalog ref fails closed with MCP_CATALOG_MISSING
-    with pytest.raises(HubError) as missing_exc:
+    with pytest.raises(AgyValidationError) as missing_exc:
         resolve_catalog_refs_for_profile(
-            [McpCatalogRef(name="remote_api", source=McpCatalogSource.PROJECT_MCP)],
+            [SdkMcpCatalogRef(name="remote_api", source=SdkMcpCatalogSource.PROJECT_MCP)],
             gemini,
             nested_cwd,
         )
     assert missing_exc.value.code == "MCP_CATALOG_MISSING"
-    assert missing_exc.value.status_code == 400
+    assert sdk_error_to_hub_error(missing_exc.value).status_code == 400
 
 
 # ---------------------------------------------------------------------------
@@ -383,7 +404,7 @@ def test_profile_store_zero_mcp_and_shadow_disable_isolation(tmp_path: Path) -> 
         exclude_default_components=True,
         tools=["read_file"],
         inherit_mcp=False,
-        catalog_refs=[McpCatalogRef(name="codegraph", source=McpCatalogSource.GLOBAL)],
+        catalog_refs=[SdkMcpCatalogRef(name="codegraph", source=SdkMcpCatalogSource.GLOBAL)],
         mcp_servers=[],
     )
     iso_md = (prof_iso / "config" / "agents" / "agt_iso.md").read_text(encoding="utf-8")
@@ -408,7 +429,7 @@ def test_profile_store_zero_mcp_and_shadow_disable_isolation(tmp_path: Path) -> 
         exclude_default_components=False,
         tools=["read_file"],
         inherit_mcp=False,
-        catalog_refs=[McpCatalogRef(name="ppwiki", source=McpCatalogSource.PROJECT_AGY)],
+        catalog_refs=[SdkMcpCatalogRef(name="ppwiki", source=SdkMcpCatalogSource.PROJECT_AGY)],
         mcp_servers=[],
     )
     ws_mcp = json.loads((prof_ws / "config" / "mcp_config.json").read_text(encoding="utf-8"))[
@@ -448,7 +469,9 @@ def test_profile_store_zero_mcp_and_shadow_disable_isolation(tmp_path: Path) -> 
         exclude_default_components=True,
         tools=["read_file"],
         inherit_mcp=False,
-        catalog_refs=[McpCatalogRef(name="disabled_global", source=McpCatalogSource.GLOBAL)],
+        catalog_refs=[
+            SdkMcpCatalogRef(name="disabled_global", source=SdkMcpCatalogSource.GLOBAL)
+        ],
         mcp_servers=[],
     )
     optin_md = (prof_optin / "config" / "agents" / "agt_optin.md").read_text(encoding="utf-8")
@@ -471,7 +494,7 @@ def test_profile_store_zero_mcp_and_shadow_disable_isolation(tmp_path: Path) -> 
     assert (gemini / "config" / "config.json").is_file()
 
     # Invalid cwd & unsafe agent_id fail closed
-    with pytest.raises(HubError) as bad_cwd:
+    with pytest.raises(AgyValidationError) as bad_cwd:
         store.build_profile(
             agent_id="agt_badcwd",
             name="Bad",
@@ -485,6 +508,6 @@ def test_profile_store_zero_mcp_and_shadow_disable_isolation(tmp_path: Path) -> 
         )
     assert bad_cwd.value.code == "INVALID_CWD"
 
-    with pytest.raises(HubError) as bad_id:
+    with pytest.raises(AgyValidationError) as bad_id:
         store.profile_dir("../escape")
     assert bad_id.value.code == "INVALID_AGENT_ID"

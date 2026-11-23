@@ -1,4 +1,4 @@
-"""Pure asyncio stdio JSON-RPC 2.0 client for `agy acp` subprocesses."""
+"""Pure asyncio stdio JSON-RPC 2.0 ACP client & single-source `session/update` parser."""
 
 from __future__ import annotations
 
@@ -10,45 +10,126 @@ import signal
 from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import suppress
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from agy_sdk.errors import (
+    AcpError,
+    AcpProcessExitedError,
+    AcpRpcError,
+    AcpTimeoutError,
+)
+from agy_sdk.types import AcpPromptResult, AcpUpdateEvent
 
 UpdateCallback = Callable[[dict[str, Any]], Awaitable[None] | None]
 
 
-class AcpError(Exception):
-    """Base error for ACP JSON-RPC and subprocess failures."""
+def extract_text_chunk(update: dict[str, Any]) -> str:
+    """Extract streaming text delta from an ACP thought/message chunk payload."""
+    content = update.get("content")
+    if isinstance(content, dict) and isinstance(content.get("text"), str):
+        return str(content["text"])
+    if isinstance(content, list):
+        return "".join(str(item.get("text", "")) for item in content if isinstance(item, dict))
+    text = update.get("text")
+    return text if isinstance(text, str) else ""
 
 
-class AcpRpcError(AcpError):
-    """Structured JSON-RPC error returned by `agy acp`."""
-
-    def __init__(self, code: int, message: str, data: Any = None) -> None:
-        super().__init__(f"ACP JSON-RPC error {code}: {message}")
-        self.code = code
-        self.rpc_message = message
-        self.data = data
+def format_tool_payload(value: Any) -> str:
+    """Format raw tool input/output into a deterministic display string."""
+    if value is None:
+        return ""
+    return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, indent=2)
 
 
-class AcpTimeoutError(AcpError):
-    """Raised when a bounded control RPC exceeds its timeout."""
+def map_acp_tool_status(raw_status: Any) -> str:
+    """Map ACP tool status strings onto canonical `running|ok|error|cancelled`."""
+    norm = str(raw_status or "").strip().lower()
+    if norm in ("completed", "ok", "succeeded", "success"):
+        return "ok"
+    if norm in ("failed", "error"):
+        return "error"
+    if norm in ("cancelled", "canceled"):
+        return "cancelled"
+    return "running"
 
 
-class AcpProcessExitedError(AcpError):
-    """Raised when the `agy acp` subprocess closes stdout or exits unexpectedly."""
+def parse_acp_update(params: dict[str, Any]) -> AcpUpdateEvent | None:
+    """Single authoritative parser for ACP `session/update` notifications.
 
-    def __init__(self, returncode: int | None, stderr_tail: str = "") -> None:
-        detail = f" (stderr: {stderr_tail})" if stderr_tail else ""
-        super().__init__(f"agy acp process exited with code {returncode}{detail}")
-        self.returncode = returncode
-        self.stderr_tail = stderr_tail
+    Shared by both standalone `AgyAgent` and `agy_hub.biz.agent_service.AgentService`.
+    Returns None for unrecognized update kinds or empty text deltas.
+    """
+    update = params.get("update")
+    if not isinstance(update, dict):
+        update = params
+    kind = str(update.get("sessionUpdate") or update.get("type") or "")
 
+    if kind == "agent_thought_chunk":
+        delta = extract_text_chunk(update)
+        if not delta:
+            return None
+        return AcpUpdateEvent(kind="thought_delta", text=delta, raw=update)
 
-@dataclass(frozen=True)
-class AcpPromptResult:
-    stop_reason: str
-    raw_result: dict[str, Any]
+    if kind == "agent_message_chunk":
+        delta = extract_text_chunk(update)
+        if not delta:
+            return None
+        return AcpUpdateEvent(kind="message_delta", text=delta, raw=update)
+
+    if kind == "tool_call":
+        tc_id = str(update.get("toolCallId") or "")
+        name = str(update.get("title") or update.get("toolName") or update.get("kind") or "tool")
+        return AcpUpdateEvent(
+            kind="tool_call",
+            tool_call_id=tc_id,
+            tool_name=name,
+            tool_status=map_acp_tool_status(update.get("status")),
+            tool_args=format_tool_payload(update.get("rawInput")),
+            tool_output=format_tool_payload(update.get("rawOutput")),
+            raw=update,
+        )
+
+    if kind == "tool_call_update":
+        tc_id = str(update.get("toolCallId") or "")
+        name = str(update.get("title") or update.get("toolName") or "")
+        has_status = "status" in update and update.get("status") is not None
+        has_args = "rawInput" in update and update.get("rawInput") is not None
+        if update.get("rawOutput") is not None:
+            tool_output = format_tool_payload(update.get("rawOutput"))
+        elif update.get("content") is not None:
+            tool_output = extract_text_chunk(update)
+        else:
+            tool_output = ""
+        return AcpUpdateEvent(
+            kind="tool_call_update",
+            tool_call_id=tc_id,
+            tool_name=name,
+            tool_status=map_acp_tool_status(update.get("status")) if has_status else "",
+            tool_args=format_tool_payload(update.get("rawInput")) if has_args else "",
+            tool_output=tool_output,
+            raw=update,
+        )
+
+    if kind == "usage_update":
+        in_tok = int(update.get("inputTokens") or 0)
+        out_tok = int(update.get("outputTokens") or 0)
+        th_tok = int(update.get("thoughtTokens") or update.get("thinkingTokens") or 0)
+        used_total = int(update.get("used") or 0)
+        if in_tok == 0 and out_tok == 0 and th_tok == 0 and used_total > 0:
+            in_tok = used_total
+        limit = int(update.get("size") or 0)
+        return AcpUpdateEvent(
+            kind="usage_update",
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            thinking_tokens=th_tok,
+            used_tokens=used_total,
+            token_limit=limit,
+            raw=update,
+        )
+
+    return None
 
 
 class AcpClient:
@@ -115,14 +196,22 @@ class AcpClient:
             return
         self._closed = False
         argv = self.build_argv()
-        self._proc = await asyncio.create_subprocess_exec(
-            *argv,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            start_new_session=True,
-            limit=4 * 1024 * 1024,
-        )
+        try:
+            self._proc = await asyncio.create_subprocess_exec(
+                *argv,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                start_new_session=True,
+                limit=4 * 1024 * 1024,
+            )
+        except OSError as exc:
+            raise AcpError(
+                f"Failed to start ACP process ({argv[0]}): {exc}",
+                code="ACP_START_FAILED",
+                details={"argv": argv, "cause": str(exc)},
+            ) from exc
+
         with suppress(ProcessLookupError, OSError):
             self._pgid = os.getpgid(self._proc.pid)
         self._stdout_task = asyncio.create_task(
@@ -137,7 +226,7 @@ class AcpClient:
             "initialize",
             {
                 "protocolVersion": 1,
-                "clientInfo": {"name": "agy-hub", "version": "0.1.0"},
+                "clientInfo": {"name": "agy-sdk", "version": "0.2.0"},
             },
             timeout_sec=self._control_rpc_timeout_sec,
         )
@@ -298,7 +387,8 @@ class AcpClient:
         except TimeoutError as exc:
             self._pending.pop(req_id, None)
             raise AcpTimeoutError(
-                f"ACP RPC '{method}' timed out after {timeout_sec}s"
+                f"ACP RPC '{method}' timed out after {timeout_sec}s",
+                details={"method": method, "timeout_sec": timeout_sec},
             ) from exc
         finally:
             self._pending.pop(req_id, None)
@@ -355,7 +445,6 @@ class AcpClient:
         has_id = "id" in msg and msg["id"] is not None
         has_method = isinstance(msg.get("method"), str)
 
-        # Response to a client request
         if has_id and not has_method:
             raw_id = msg["id"]
             if isinstance(raw_id, int):
@@ -376,7 +465,6 @@ class AcpClient:
                         fut.set_result(result if isinstance(result, dict) else {"value": result})
             return
 
-        # Notification from server (e.g. session/update)
         if has_method and not has_id:
             method = str(msg["method"])
             params = msg.get("params")
@@ -386,7 +474,6 @@ class AcpClient:
                     await maybe_coro
             return
 
-        # Server-initiated JSON-RPC request (defensive permission handler)
         if has_method and has_id:
             await self._handle_server_request(msg["id"], str(msg["method"]), msg.get("params"))
 

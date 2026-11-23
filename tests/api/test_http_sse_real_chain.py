@@ -21,9 +21,9 @@ from fastapi.routing import APIRoute
 
 from agy_hub.api.app import create_app
 from agy_hub.config import HubConfig
-from agy_hub.logic.catalog import DEFAULT_MODEL, ModelCatalog
 from agy_hub.logic.hub_client import HubClient
 from agy_hub.logic.models import HubEvent
+from agy_sdk.catalog import DEFAULT_MODEL, ModelCatalog
 
 FAKE_ACP_SCRIPT = Path(__file__).resolve().parents[1] / "helpers" / "fake_acp.py"
 
@@ -217,6 +217,15 @@ async def test_phase1_static_guard_and_unified_error_envelope(tmp_path: Path) ->
         assert r_422.status_code == 422
         assert "detail" not in r_422.json()
         assert r_422.json()["error"]["code"] == "VALIDATION_ERROR"
+
+        # AgySdkError (AgyValidationError) mapped via @app.exception_handler(AgySdkError)
+        r_sdk_400 = await client.post(
+            "/api/agents",
+            json={"cwd": str(_proj), "tools": ["nonexistent_tool"]},
+        )
+        assert r_sdk_400.status_code == 400
+        assert "detail" not in r_sdk_400.json()
+        assert r_sdk_400.json()["error"]["code"] == "INVALID_TOOL"
 
     # 2. Existing web_dir -> / returns HTML, /static/*.js returns text/javascript
     web_dir = tmp_path / "web_assets"

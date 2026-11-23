@@ -9,7 +9,6 @@ from pathlib import Path
 import pytest
 
 from agy_hub.biz.agent_service import AgentService
-from agy_hub.logic.catalog import DEFAULT_MODEL
 from agy_hub.logic.event_bus import EventBus
 from agy_hub.logic.models import (
     CreateAgentRequest,
@@ -19,8 +18,9 @@ from agy_hub.logic.models import (
     SendMessageRequest,
     TurnStatus,
 )
-from agy_hub.logic.profile_store import ProfileStore
 from agy_hub.logic.sqlite_store import SQLiteStore
+from agy_sdk.catalog import DEFAULT_MODEL
+from agy_sdk.profile_store import ProfileStore
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 

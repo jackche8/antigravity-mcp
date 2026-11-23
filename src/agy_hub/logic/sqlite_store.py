@@ -12,7 +12,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from agy_hub.logic.catalog import DEFAULT_MODEL, TOOL_PROFILES
 from agy_hub.logic.models import (
     AgentStatus,
     AgentSummary,
@@ -32,6 +31,7 @@ from agy_hub.logic.models import (
     TurnStatus,
     utc_now_iso,
 )
+from agy_sdk.catalog import DEFAULT_MODEL, TOOL_PROFILES
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS meta_flags (
@@ -266,7 +266,7 @@ class SQLiteStore:
                 DEFAULT_MODEL,
                 1,
                 "你是资深软件架构审查员。只读取代码并给出基于 file:line 的具体缺陷与改进建议。",
-                TOOL_PROFILES["read_only"].tools,
+                list(TOOL_PROFILES["read_only"].tools),
             ),
             (
                 "preset-coder",
@@ -275,7 +275,7 @@ class SQLiteStore:
                 DEFAULT_MODEL,
                 1,
                 "你是严谨的工程开发者。先读调用链与测试，再做最小化根因修复，每次改动后执行验证。",
-                TOOL_PROFILES["full_coder"].tools,
+                list(TOOL_PROFILES["full_coder"].tools),
             ),
             (
                 "preset-pure-chat",
@@ -284,7 +284,7 @@ class SQLiteStore:
                 DEFAULT_MODEL,
                 1,
                 "你是直接、犀利的技术决策顾问。直奔问题本质与权衡，不寒暄，不编造事实。",
-                TOOL_PROFILES["pure_chat"].tools,
+                list(TOOL_PROFILES["pure_chat"].tools),
             ),
         ]
         created: list[Preset] = []

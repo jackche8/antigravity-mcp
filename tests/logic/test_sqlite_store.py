@@ -7,7 +7,6 @@ from pathlib import Path
 
 import pytest
 
-from agy_hub.logic.catalog import DEFAULT_MODEL
 from agy_hub.logic.event_bus import EventBus
 from agy_hub.logic.models import (
     AgentStatus,
@@ -25,6 +24,7 @@ from agy_hub.logic.models import (
     utc_now_iso,
 )
 from agy_hub.logic.sqlite_store import SQLiteStore
+from agy_sdk.catalog import DEFAULT_MODEL
 
 
 def test_sqlite_store_fk_cascades_unique_presets_and_seed_once(tmp_path: Path) -> None:

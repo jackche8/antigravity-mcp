@@ -27,7 +27,7 @@ from pathlib import Path
 import uvicorn
 from agy_hub.api.app import create_app
 from agy_hub.config import HubConfig
-from agy_hub.logic.catalog import ModelCatalog
+from agy_sdk.catalog import ModelCatalog
 
 port = int(sys.argv[1])
 data_dir = Path(sys.argv[2])

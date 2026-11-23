@@ -16,11 +16,13 @@ from agy_hub.api import routes_agents, routes_meta, routes_presets
 from agy_hub.biz.agent_service import AgentService
 from agy_hub.biz.preset_service import PresetService
 from agy_hub.config import HubConfig
-from agy_hub.logic.catalog import ModelCatalog
 from agy_hub.logic.event_bus import EventBus
 from agy_hub.logic.models import ErrorBody, ErrorEnvelope, HubError, utc_now_iso
-from agy_hub.logic.profile_store import ProfileStore
+from agy_hub.logic.sdk_adapter import sdk_error_to_hub_error
 from agy_hub.logic.sqlite_store import SQLiteStore
+from agy_sdk.catalog import ModelCatalog
+from agy_sdk.errors import AgySdkError
+from agy_sdk.profile_store import ProfileStore
 
 _STATIC_MEDIA_TYPES: dict[str, str] = {
     ".js": "text/javascript; charset=utf-8",
@@ -122,6 +124,13 @@ def create_app(
     async def _handle_hub_error(_request: Request, exc: HubError) -> JSONResponse:
         return JSONResponse(
             status_code=exc.status_code, content=exc.to_envelope().model_dump(mode="json")
+        )
+
+    @app.exception_handler(AgySdkError)
+    async def _handle_sdk_error(_request: Request, exc: AgySdkError) -> JSONResponse:
+        hub_err = sdk_error_to_hub_error(exc)
+        return JSONResponse(
+            status_code=hub_err.status_code, content=hub_err.to_envelope().model_dump(mode="json")
         )
 
     @app.exception_handler(RequestValidationError)

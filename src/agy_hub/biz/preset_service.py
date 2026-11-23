@@ -4,9 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from agy_hub.logic.catalog import DEFAULT_AGENT_TOOLS, DEFAULT_MODEL, validate_builtin_tools
 from agy_hub.logic.event_bus import EventBus
-from agy_hub.logic.mcp_catalog import dedupe_catalog_refs, resolve_mcp_server_names
 from agy_hub.logic.models import (
     CreatePresetRequest,
     DeletePresetResponse,
@@ -19,7 +17,10 @@ from agy_hub.logic.models import (
     merge_custom_mcp_secrets,
     new_id,
 )
+from agy_hub.logic.sdk_adapter import hub_catalog_ref_to_sdk, sdk_catalog_ref_to_hub
 from agy_hub.logic.sqlite_store import SQLiteStore
+from agy_sdk.catalog import DEFAULT_AGENT_TOOLS, DEFAULT_MODEL, validate_builtin_tools
+from agy_sdk.mcp_catalog import dedupe_catalog_refs, resolve_mcp_server_names
 
 
 class PresetService:
@@ -59,13 +60,13 @@ class PresetService:
         tools = validate_builtin_tools(
             req.tools if req.tools is not None else list(DEFAULT_AGENT_TOOLS)
         )
-        refs = list(req.catalog_refs)
+        sdk_refs = [hub_catalog_ref_to_sdk(r) for r in req.catalog_refs]
         if req.mcp_server_names:
             cwd_path = Path(req.cwd) if req.cwd else None
-            refs.extend(
+            sdk_refs.extend(
                 resolve_mcp_server_names(req.mcp_server_names, self._global_gemini_dir, cwd_path)
             )
-        refs = dedupe_catalog_refs(refs)
+        refs = [sdk_catalog_ref_to_hub(r) for r in dedupe_catalog_refs(sdk_refs)]
         stored_mcps = merge_custom_mcp_secrets(req.mcp_servers, [])
 
         preset = self._store.create_preset(
@@ -113,13 +114,16 @@ class PresetService:
         tools = validate_builtin_tools(req.tools) if req.tools is not None else list(cur.tools)
         inherit_mcp = req.inherit_mcp if req.inherit_mcp is not None else cur.inherit_mcp
 
-        refs = list(req.catalog_refs) if req.catalog_refs is not None else list(cur.catalog_refs)
+        raw_refs = (
+            list(req.catalog_refs) if req.catalog_refs is not None else list(cur.catalog_refs)
+        )
+        sdk_refs = [hub_catalog_ref_to_sdk(r) for r in raw_refs]
         if req.mcp_server_names is not None:
             cwd_path = Path(req.cwd) if req.cwd else None
-            refs.extend(
+            sdk_refs.extend(
                 resolve_mcp_server_names(req.mcp_server_names, self._global_gemini_dir, cwd_path)
             )
-        refs = dedupe_catalog_refs(refs)
+        refs = [sdk_catalog_ref_to_hub(r) for r in dedupe_catalog_refs(sdk_refs)]
 
         stored_mcps = (
             merge_custom_mcp_secrets(req.mcp_servers, existing_rec.stored_mcp_servers)

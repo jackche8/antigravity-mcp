@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import time
 from collections.abc import Sequence
 from contextlib import suppress
@@ -11,10 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from agy_hub.logic.acp_client import AcpClient, AcpError, AcpProcessExitedError, AcpRpcError
-from agy_hub.logic.catalog import DEFAULT_AGENT_TOOLS, DEFAULT_MODEL, validate_builtin_tools
 from agy_hub.logic.event_bus import EventBus
-from agy_hub.logic.mcp_catalog import dedupe_catalog_refs, resolve_mcp_server_names
 from agy_hub.logic.models import (
     AgentDetail,
     AgentListResponse,
@@ -47,8 +43,17 @@ from agy_hub.logic.models import (
     new_id,
     utc_now_iso,
 )
-from agy_hub.logic.profile_store import ProfileStore
+from agy_hub.logic.sdk_adapter import (
+    hub_catalog_ref_to_sdk,
+    hub_mcp_server_to_sdk,
+    sdk_catalog_ref_to_hub,
+)
 from agy_hub.logic.sqlite_store import AgentRecordWithSecrets, SQLiteStore
+from agy_sdk.acp_client import AcpClient, parse_acp_update
+from agy_sdk.catalog import DEFAULT_AGENT_TOOLS, DEFAULT_MODEL, validate_builtin_tools
+from agy_sdk.errors import AcpError, AcpProcessExitedError, AcpRpcError, AgySdkError
+from agy_sdk.mcp_catalog import dedupe_catalog_refs, resolve_mcp_server_names
+from agy_sdk.profile_store import ProfileStore
 
 _TERMINAL_TURN_STATUSES: frozenset[TurnStatus] = frozenset(
     {TurnStatus.COMPLETED, TurnStatus.CANCELLED, TurnStatus.ERROR}
@@ -67,39 +72,12 @@ def _ready_step(tools: Sequence[str]) -> str:
     return "纯对话模式就绪 (0 工具)" if not tools else f"已就绪 · {len(tools)} 个工具"
 
 
-def _extract_text_chunk(update: dict[str, Any]) -> str:
-    content = update.get("content")
-    if isinstance(content, dict) and isinstance(content.get("text"), str):
-        return str(content["text"])
-    if isinstance(content, list):
-        return "".join(str(item.get("text", "")) for item in content if isinstance(item, dict))
-    text = update.get("text")
-    return text if isinstance(text, str) else ""
-
-
 def _summarize_thinking(content: str) -> str:
     for line in content.splitlines():
         stripped = line.strip()
         if stripped:
             return stripped[:60] + ("…" if len(stripped) > 60 else "")
     return "思考中…"
-
-
-def _format_tool_payload(value: Any) -> str:
-    if value is None:
-        return ""
-    return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, indent=2)
-
-
-def _map_acp_tool_status(raw_status: Any) -> ToolCallStatus:
-    norm = str(raw_status or "").strip().lower()
-    if norm in ("completed", "ok", "succeeded", "success"):
-        return ToolCallStatus.OK
-    if norm in ("failed", "error"):
-        return ToolCallStatus.ERROR
-    if norm in ("cancelled", "canceled"):
-        return ToolCallStatus.CANCELLED
-    return ToolCallStatus.RUNNING
 
 
 def _not_found(agent_id: str) -> HubError:
@@ -209,8 +187,8 @@ class AgentService:
             exclude_default_components=exclude_default_components,
             tools=tools,
             inherit_mcp=inherit_mcp,
-            catalog_refs=catalog_refs,
-            mcp_servers=mcp_servers,
+            catalog_refs=[hub_catalog_ref_to_sdk(r) for r in catalog_refs],
+            mcp_servers=[hub_mcp_server_to_sdk(s) for s in mcp_servers],
         )
 
     def _snapshot_cancel_target_locked(
@@ -382,13 +360,14 @@ class AgentService:
             if req.catalog_refs is not None
             else (list(preset.catalog_refs) if preset else [])
         )
+        sdk_refs = [hub_catalog_ref_to_sdk(r) for r in base_refs]
         if req.mcp_server_names:
-            base_refs.extend(
+            sdk_refs.extend(
                 resolve_mcp_server_names(
                     req.mcp_server_names, self._global_gemini_dir, resolved_cwd
                 )
             )
-        catalog_refs = dedupe_catalog_refs(base_refs)
+        catalog_refs = [sdk_catalog_ref_to_hub(r) for r in dedupe_catalog_refs(sdk_refs)]
 
         if req.mcp_servers is not None:
             stored_mcps = merge_custom_mcp_secrets(
@@ -491,13 +470,14 @@ class AgentService:
             refs = (
                 list(req.catalog_refs) if req.catalog_refs is not None else list(cur.catalog_refs)
             )
+            sdk_refs = [hub_catalog_ref_to_sdk(r) for r in refs]
             if req.mcp_server_names is not None:
-                refs.extend(
+                sdk_refs.extend(
                     resolve_mcp_server_names(
                         req.mcp_server_names, self._global_gemini_dir, cur_cwd
                     )
                 )
-            catalog_refs = dedupe_catalog_refs(refs)
+            catalog_refs = [sdk_catalog_ref_to_hub(r) for r in dedupe_catalog_refs(sdk_refs)]
             stored_mcps = (
                 merge_custom_mcp_secrets(req.mcp_servers, rec.stored_mcp_servers)
                 if req.mcp_servers is not None
@@ -1175,10 +1155,6 @@ class AgentService:
             final_status = TurnStatus.CANCELLED
             final_agent_status = AgentStatus.INTERRUPTED
             final_step = self._cancel_reasons.get(turn.turn_id, "回合已被取消")
-        except HubError as exc:
-            final_status, final_agent_status = TurnStatus.ERROR, AgentStatus.ERROR
-            final_step = f"配置错误: {exc.code}"
-            final_error = ErrorDetail(code=exc.code, message=exc.message, retryable=False)
         except AcpError as exc:
             if client is not None and self._acp_pool.get(agent_id) is client:
                 self._acp_pool.pop(agent_id, None)
@@ -1197,6 +1173,10 @@ class AgentService:
                     "agy 进程异常退出" if code == "ACP_PROCESS_EXITED" else "ACP 协议调用失败"
                 )
                 final_error = ErrorDetail(code=code, message=str(exc), retryable=True)
+        except (HubError, AgySdkError) as exc:
+            final_status, final_agent_status = TurnStatus.ERROR, AgentStatus.ERROR
+            final_step = f"配置错误: {exc.code}"
+            final_error = ErrorDetail(code=exc.code, message=exc.message, retryable=False)
         except Exception as exc:
             final_status, final_agent_status = TurnStatus.ERROR, AgentStatus.ERROR
             final_step = "内部异常"
@@ -1268,16 +1248,13 @@ class AgentService:
         tool_starts: dict[str, float],
         thinking_start: list[float],
     ) -> None:
-        update = params.get("update")
-        if not isinstance(update, dict):
-            update = params
-        kind = str(update.get("sessionUpdate") or update.get("type") or "")
+        ev = parse_acp_update(params)
+        if ev is None:
+            return
         turn.duration_ms = elapsed_ms
 
-        if kind == "agent_thought_chunk":
-            delta = _extract_text_chunk(update)
-            if not delta:
-                return
+        if ev.kind == "thought_delta":
+            delta = ev.text
             if not turn.thinking or not turn.thinking[-1].streaming:
                 thinking_start[0] = time.monotonic()
                 block = ThinkingBlock(
@@ -1310,20 +1287,18 @@ class AgentService:
             )
             return
 
-        if kind == "tool_call":
+        if ev.kind == "tool_call":
             for th in turn.thinking:
                 th.streaming = False
-            tc_id = str(update.get("toolCallId") or f"tc_{len(turn.tool_calls) + 1}")
-            name = str(
-                update.get("title") or update.get("toolName") or update.get("kind") or "tool"
-            )
+            tc_id = ev.tool_call_id or f"tc_{len(turn.tool_calls) + 1}"
+            name = ev.tool_name or "tool"
             tool_starts[tc_id] = time.monotonic()
             record = ToolCallRecord(
                 id=tc_id,
                 tool_name=name,
-                status=_map_acp_tool_status(update.get("status")),
-                args=_format_tool_payload(update.get("rawInput")),
-                output=_format_tool_payload(update.get("rawOutput")),
+                status=ToolCallStatus(ev.tool_status or "running"),
+                args=ev.tool_args,
+                output=ev.tool_output,
             )
             turn.tool_calls.append(record)
             step = f"运行工具 {name}"
@@ -1343,26 +1318,22 @@ class AgentService:
             )
             return
 
-        if kind == "tool_call_update":
-            tc_id = str(update.get("toolCallId") or "")
+        if ev.kind == "tool_call_update":
+            tc_id = ev.tool_call_id
             target = next((tc for tc in turn.tool_calls if tc.id == tc_id), None)
             if target is None:
                 target = ToolCallRecord(
                     id=tc_id or f"tc_{len(turn.tool_calls) + 1}",
-                    tool_name=str(update.get("title") or "tool"),
+                    tool_name=ev.tool_name or "tool",
                 )
                 turn.tool_calls.append(target)
                 tool_starts.setdefault(target.id, time.monotonic())
-            if "status" in update:
-                target.status = _map_acp_tool_status(update.get("status"))
-            if update.get("rawInput") is not None:
-                target.args = _format_tool_payload(update.get("rawInput"))
-            if update.get("rawOutput") is not None:
-                target.output = _format_tool_payload(update.get("rawOutput"))
-            elif update.get("content") is not None:
-                chunk_out = _extract_text_chunk(update)
-                if chunk_out:
-                    target.output = chunk_out
+            if ev.tool_status:
+                target.status = ToolCallStatus(ev.tool_status)
+            if ev.tool_args:
+                target.args = ev.tool_args
+            if ev.tool_output:
+                target.output = ev.tool_output
             target.duration_ms = max(
                 0, int((time.monotonic() - tool_starts.get(target.id, time.monotonic())) * 1000)
             )
@@ -1383,12 +1354,10 @@ class AgentService:
             )
             return
 
-        if kind == "agent_message_chunk":
+        if ev.kind == "message_delta":
             for th in turn.thinking:
                 th.streaming = False
-            delta = _extract_text_chunk(update)
-            if not delta:
-                return
+            delta = ev.text
             turn.assistant_markdown += delta
             self._store.update_turn(turn)
             self._event_bus.publish_ephemeral(
@@ -1401,15 +1370,10 @@ class AgentService:
             )
             return
 
-        if kind == "usage_update":
+        if ev.kind == "usage_update":
             agent = self._store.get_agent(agent_id)
             prev = agent.token_usage if agent is not None else TokenUsage()
-            in_tok = int(update.get("inputTokens") or 0)
-            out_tok = int(update.get("outputTokens") or 0)
-            th_tok = int(update.get("thoughtTokens") or update.get("thinkingTokens") or 0)
-            used_total = int(update.get("used") or 0)
-            if in_tok == 0 and out_tok == 0 and th_tok == 0 and used_total > 0:
-                in_tok = used_total
+            in_tok, out_tok, th_tok = ev.input_tokens, ev.output_tokens, ev.thinking_tokens
             turn.token_delta.input, turn.token_delta.output, turn.token_delta.thinking = (
                 in_tok,
                 out_tok,
@@ -1419,7 +1383,7 @@ class AgentService:
                 input=max(prev.input, in_tok),
                 output=max(prev.output, out_tok),
                 thinking=max(prev.thinking, th_tok),
-                limit=int(update.get("size") or prev.limit or 0),
+                limit=ev.token_limit or prev.limit or 0,
             )
             self._store.update_turn(turn)
             self._store.update_agent_runtime(agent_id, token_usage=new_usage, elapsed_ms=elapsed_ms)

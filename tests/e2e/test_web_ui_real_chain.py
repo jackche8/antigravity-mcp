@@ -25,7 +25,7 @@ from playwright.sync_api import Browser, Page, expect, sync_playwright
 
 from agy_hub.api.app import create_app
 from agy_hub.config import HubConfig
-from agy_hub.logic.catalog import ModelCatalog
+from agy_sdk.catalog import ModelCatalog
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 FAKE_ACP_SCRIPT = REPO_ROOT / "tests" / "helpers" / "fake_acp.py"

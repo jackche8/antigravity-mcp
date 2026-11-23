@@ -10,21 +10,16 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from agy_hub.logic.catalog import validate_builtin_tools
-from agy_hub.logic.mcp_catalog import (
+from agy_sdk.catalog import validate_builtin_tools
+from agy_sdk.errors import AgyValidationError
+from agy_sdk.mcp_catalog import (
     discover_mcp_catalog_internal,
     list_workspace_agy_server_names,
     resolve_catalog_refs_for_profile,
 )
-from agy_hub.logic.models import (
-    HubError,
-    McpCatalogRef,
-    McpCatalogSource,
-    McpServerStored,
-    McpTransport,
-)
+from agy_sdk.types import McpCatalogRef, McpCatalogSource, McpServerConfig, McpTransport
 
-_SAFE_AGENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+SAFE_AGENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SHADOW_DISABLED_ENTRY: dict[str, Any] = {"command": "/bin/false", "disabled": True}
 
 
@@ -56,7 +51,7 @@ def _ensure_symlink(link_path: Path, target: Path) -> None:
     link_path.symlink_to(target)
 
 
-def _serialize_mcp_server(spec: McpServerStored) -> dict[str, Any]:
+def _serialize_mcp_server(spec: McpServerConfig) -> dict[str, Any]:
     if spec.transport == McpTransport.HTTP:
         data: dict[str, Any] = {"url": spec.url}
         if spec.headers:
@@ -113,11 +108,10 @@ class ProfileStore:
         self._global_gemini_dir = global_gemini_dir
 
     def profile_dir(self, agent_id: str) -> Path:
-        if not _SAFE_AGENT_ID_RE.match(agent_id):
-            raise HubError(
+        if not SAFE_AGENT_ID_RE.match(agent_id):
+            raise AgyValidationError(
                 "INVALID_AGENT_ID",
                 f"Invalid agent_id '{agent_id}': must match ^[A-Za-z0-9][A-Za-z0-9._-]{{0,127}}$",
-                status_code=400,
                 details={"agent_id": agent_id},
             )
         return self._profiles_dir / agent_id
@@ -133,15 +127,14 @@ class ProfileStore:
         tools: Sequence[str],
         inherit_mcp: bool,
         catalog_refs: Sequence[McpCatalogRef],
-        mcp_servers: Sequence[McpServerStored],
+        mcp_servers: Sequence[McpServerConfig],
     ) -> Path:
         """Create/refresh isolated --gemini-dir profile enforcing CASE D_disabled_override."""
         resolved_cwd = cwd.expanduser().resolve()
         if not resolved_cwd.is_dir():
-            raise HubError(
+            raise AgyValidationError(
                 "INVALID_CWD",
                 f"Agent cwd does not exist or is not a directory: {cwd}",
-                status_code=400,
                 details={"cwd": str(cwd)},
             )
 
@@ -153,7 +146,7 @@ class ProfileStore:
         )
 
         # Compute effective enabled MCP server map.
-        effective_servers: dict[str, McpServerStored] = {}
+        effective_servers: dict[str, McpServerConfig] = {}
         if inherit_mcp:
             discovered = discover_mcp_catalog_internal(self._global_gemini_dir, resolved_cwd)
             # Load global first, then project_agy so workspace definitions override global.
@@ -220,7 +213,6 @@ class ProfileStore:
 
         agents_dir = cfg_dir / "agents"
         agents_dir.mkdir(parents=True, exist_ok=True)
-        # Clean stale agent markdown files inside this isolated profile if any exist.
         for existing_md in agents_dir.glob("*.md"):
             if existing_md.name != f"{agent_id}.md":
                 existing_md.unlink(missing_ok=True)

@@ -12,8 +12,6 @@ from typing import TYPE_CHECKING, Annotated
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import StreamingResponse
 
-from agy_hub.logic.catalog import BUILTIN_TOOLS, DEFAULT_MODEL, TOOL_PROFILES
-from agy_hub.logic.mcp_catalog import discover_mcp_catalog
 from agy_hub.logic.models import (
     AgentStatus,
     HealthResponse,
@@ -23,6 +21,14 @@ from agy_hub.logic.models import (
     Origin,
     TurnStatus,
 )
+from agy_hub.logic.sdk_adapter import (
+    sdk_builtin_tool_to_hub,
+    sdk_catalog_result_to_hub,
+    sdk_model_to_hub,
+    sdk_tool_profile_to_hub,
+)
+from agy_sdk.catalog import BUILTIN_TOOLS, DEFAULT_MODEL, TOOL_PROFILES
+from agy_sdk.mcp_catalog import discover_mcp_catalog
 
 if TYPE_CHECKING:
     from agy_hub.api.app import HubAppState
@@ -66,10 +72,10 @@ async def get_meta(request: Request) -> MetaResponse:
         hub_status="ok",
         agy_version=agy_version,
         default_model=DEFAULT_MODEL,
-        models=models,
+        models=[sdk_model_to_hub(m) for m in models],
         models_error=models_error,
-        builtin_tools=list(BUILTIN_TOOLS),
-        tool_profiles=dict(TOOL_PROFILES),
+        builtin_tools=[sdk_builtin_tool_to_hub(t) for t in BUILTIN_TOOLS],
+        tool_profiles={k: sdk_tool_profile_to_hub(v) for k, v in TOOL_PROFILES.items()},
         origins=[o.value for o in Origin],
         agent_statuses=[s.value for s in AgentStatus],
         turn_statuses=[s.value for s in TurnStatus],
@@ -84,7 +90,7 @@ async def get_mcp_catalog(
 ) -> McpCatalogResponse:
     st = _state(request)
     cwd_path = Path(cwd) if cwd else None
-    return discover_mcp_catalog(st.config.global_gemini_dir, cwd_path)
+    return sdk_catalog_result_to_hub(discover_mcp_catalog(st.config.global_gemini_dir, cwd_path))
 
 
 @router.get("/events")
