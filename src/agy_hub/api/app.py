@@ -1,0 +1,187 @@
+"""FastAPI application factory, lifespan hooks, unified error envelope & Phase 1 static guard."""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from pathlib import Path
+
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
+
+from agy_hub.api import routes_agents, routes_meta, routes_presets
+from agy_hub.biz.agent_service import AgentService
+from agy_hub.biz.preset_service import PresetService
+from agy_hub.config import HubConfig
+from agy_hub.logic.catalog import ModelCatalog
+from agy_hub.logic.event_bus import EventBus
+from agy_hub.logic.models import ErrorBody, ErrorEnvelope, HubError, utc_now_iso
+from agy_hub.logic.profile_store import ProfileStore
+from agy_hub.logic.sqlite_store import SQLiteStore
+
+_STATIC_MEDIA_TYPES: dict[str, str] = {
+    ".js": "text/javascript; charset=utf-8",
+    ".mjs": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".html": "text/html; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".json": "application/json; charset=utf-8",
+    ".png": "image/png",
+    ".ico": "image/x-icon",
+}
+
+
+@dataclass
+class HubAppState:
+    config: HubConfig
+    store: SQLiteStore
+    event_bus: EventBus
+    profile_store: ProfileStore
+    model_catalog: ModelCatalog
+    preset_service: PresetService
+    agent_service: AgentService
+    started_at: str
+    web_dir: Path
+    heartbeat_sec: float
+
+
+def _error_response(
+    status_code: int, code: str, message: str, details: dict[str, object] | None = None
+) -> JSONResponse:
+    envelope = ErrorEnvelope(
+        error=ErrorBody(code=code, message=message, details=details or {})
+    )
+    return JSONResponse(status_code=status_code, content=envelope.model_dump(mode="json"))
+
+
+def create_app(
+    config: HubConfig | None = None,
+    *,
+    acp_command_override: Sequence[str] | None = None,
+    model_catalog: ModelCatalog | None = None,
+    web_dir: Path | None = None,
+    heartbeat_sec: float = 15.0,
+    subscriber_queue_size: int = 256,
+) -> FastAPI:
+    """Assemble the complete Daemon FastAPI application with explicit injected dependencies."""
+    cfg = config or HubConfig()
+    store = SQLiteStore(cfg.db_path)
+    event_bus = EventBus(store, subscriber_queue_size=subscriber_queue_size)
+    profile_store = ProfileStore(cfg.profiles_dir, cfg.global_gemini_dir)
+    catalog = model_catalog or ModelCatalog(
+        cfg.agy_bin, cache_ttl_sec=cfg.models_cache_ttl_sec
+    )
+    preset_service = PresetService(
+        store=store,
+        event_bus=event_bus,
+        global_gemini_dir=cfg.global_gemini_dir,
+    )
+    agent_service = AgentService(
+        store=store,
+        profile_store=profile_store,
+        event_bus=event_bus,
+        global_gemini_dir=cfg.global_gemini_dir,
+        agy_bin=cfg.agy_bin,
+        control_rpc_timeout_sec=cfg.control_rpc_timeout_sec,
+        cancel_grace_timeout_sec=cfg.cancel_grace_timeout_sec,
+        acp_command_override=acp_command_override,
+    )
+    resolved_web_dir = (
+        web_dir if web_dir is not None else Path(__file__).resolve().parent.parent / "web"
+    )
+    hub_state = HubAppState(
+        config=cfg,
+        store=store,
+        event_bus=event_bus,
+        profile_store=profile_store,
+        model_catalog=catalog,
+        preset_service=preset_service,
+        agent_service=agent_service,
+        started_at=utc_now_iso(),
+        web_dir=resolved_web_dir,
+        heartbeat_sec=heartbeat_sec,
+    )
+
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        hub_state.preset_service.seed_defaults()
+        hub_state.agent_service.recover_on_startup()
+        try:
+            yield
+        finally:
+            await hub_state.agent_service.shutdown_all_sessions()
+
+    app = FastAPI(title="Antigravity Agent Hub", version="0.1.0", lifespan=_lifespan)
+    app.state.hub = hub_state
+
+    # Global unified error envelope handlers (NEVER leak FastAPI default {"detail": ...})
+    @app.exception_handler(HubError)
+    async def _handle_hub_error(_request: Request, exc: HubError) -> JSONResponse:
+        return JSONResponse(
+            status_code=exc.status_code, content=exc.to_envelope().model_dump(mode="json")
+        )
+
+    @app.exception_handler(RequestValidationError)
+    async def _handle_validation_error(
+        _request: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        return _error_response(
+            422,
+            "VALIDATION_ERROR",
+            "Request validation failed.",
+            {"errors": list(exc.errors())},
+        )
+
+    @app.exception_handler(StarletteHTTPException)
+    async def _handle_http_error(
+        _request: Request, exc: StarletteHTTPException
+    ) -> JSONResponse:
+        code_map = {404: "NOT_FOUND", 405: "METHOD_NOT_ALLOWED"}
+        code = code_map.get(exc.status_code, f"HTTP_{exc.status_code}")
+        return _error_response(exc.status_code, code, str(exc.detail))
+
+    @app.exception_handler(Exception)
+    async def _handle_unexpected_error(_request: Request, exc: Exception) -> JSONResponse:
+        return _error_response(500, "INTERNAL_ERROR", str(exc))
+
+    # Mount all API routers (single registration source)
+    app.include_router(routes_meta.router)
+    app.include_router(routes_agents.router)
+    app.include_router(routes_presets.router)
+
+    # Explicit Phase 1-safe Web Console & /static/* endpoints (NEVER shadow /api/* 404s)
+    @app.get("/")
+    async def serve_web_root(request: Request) -> FileResponse:
+        state: HubAppState = request.app.state.hub
+        index_file = state.web_dir / "index.html"
+        if not index_file.is_file():
+            raise HubError(
+                "UI_NOT_BUILT",
+                "Web console assets are not installed yet (Phase 2).",
+                status_code=503,
+                details={"web_dir": str(state.web_dir)},
+            )
+        return FileResponse(index_file, media_type="text/html; charset=utf-8")
+
+    @app.get("/static/{asset_path:path}")
+    async def serve_web_static(asset_path: str, request: Request) -> FileResponse:
+        state: HubAppState = request.app.state.hub
+        root = state.web_dir.resolve()
+        candidate = (root / asset_path).resolve()
+        try:
+            candidate.relative_to(root)
+        except ValueError as exc:
+            raise HubError(
+                "NOT_FOUND", f"Static asset '{asset_path}' was not found.", status_code=404
+            ) from exc
+        if not candidate.is_file():
+            raise HubError(
+                "NOT_FOUND", f"Static asset '{asset_path}' was not found.", status_code=404
+            )
+        media_type = _STATIC_MEDIA_TYPES.get(candidate.suffix.lower())
+        return FileResponse(candidate, media_type=media_type)
+
+    return app

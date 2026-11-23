@@ -1,0 +1,632 @@
+"""Authoritative domain models, canonical enums, and unified error envelope."""
+
+from __future__ import annotations
+
+import uuid
+from datetime import UTC, datetime
+from enum import StrEnum
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+MAX_WAIT_TIMEOUT_SEC = 3600.0
+MIN_WAIT_TIMEOUT_SEC = 1.0
+
+
+class Origin(StrEnum):
+    """Canonical origin of Agent/Preset creation or Turn dispatch (UI renders labels)."""
+
+    MCP = "mcp"
+    HUMAN = "human"
+    CLI = "cli"
+
+
+class AgentStatus(StrEnum):
+    IDLE = "idle"
+    RUNNING = "running"
+    INTERRUPTED = "interrupted"
+    ERROR = "error"
+    CLOSED = "closed"
+
+
+class TurnStatus(StrEnum):
+    RUNNING = "running"
+    COMPLETED = "completed"
+    CANCELLED = "cancelled"
+    ERROR = "error"
+
+
+class ToolCallStatus(StrEnum):
+    RUNNING = "running"
+    OK = "ok"
+    ERROR = "error"
+    CANCELLED = "cancelled"
+
+
+class McpTransport(StrEnum):
+    STDIO = "stdio"
+    HTTP = "http"
+
+
+class McpCatalogSource(StrEnum):
+    GLOBAL = "global"
+    PROJECT_AGY = "project_agy"
+    PROJECT_MCP = "project_mcp"
+
+
+def utc_now_iso() -> str:
+    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+
+def new_id(prefix: str) -> str:
+    return f"{prefix}_{uuid.uuid4().hex[:12]}"
+
+
+def build_wait_command(agent_id: str, turn_id: str | None = None) -> str:
+    if turn_id:
+        return f"agy-agent wait {agent_id} --turn {turn_id}"
+    return f"agy-agent wait {agent_id}"
+
+
+# ---------------------------------------------------------------------------
+# Unified Error Envelope & Domain Exception
+# ---------------------------------------------------------------------------
+
+
+class ErrorBody(BaseModel):
+    code: str
+    message: str
+    details: dict[str, Any] = Field(default_factory=dict)
+
+
+class ErrorEnvelope(BaseModel):
+    error: ErrorBody
+
+
+class HubError(Exception):
+    """Structured fail-loud domain exception mapped directly to ErrorEnvelope."""
+
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        status_code: int = 400,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.status_code = status_code
+        self.details: dict[str, Any] = details or {}
+
+    def to_envelope(self) -> ErrorEnvelope:
+        return ErrorEnvelope(
+            error=ErrorBody(code=self.code, message=self.message, details=self.details)
+        )
+
+
+# ---------------------------------------------------------------------------
+# Metadata & Catalog Schemas
+# ---------------------------------------------------------------------------
+
+
+class ModelOption(BaseModel):
+    id: str
+    label: str
+    is_default: bool = False
+
+
+class BuiltinToolOption(BaseModel):
+    id: str
+    desc: str
+
+
+class ToolProfileOption(BaseModel):
+    label: str
+    tools: list[str]
+
+
+class HealthResponse(BaseModel):
+    status: str = "ok"
+    pid: int
+    started_at: str
+    db_path: str
+    active_sessions: int
+
+
+class MetaResponse(BaseModel):
+    hub_endpoint: str
+    hub_status: str = "ok"
+    agy_version: str | None = None
+    default_model: str
+    models: list[ModelOption]
+    models_error: str | None = None
+    builtin_tools: list[BuiltinToolOption]
+    tool_profiles: dict[str, ToolProfileOption]
+    origins: list[str]
+    agent_statuses: list[str]
+    turn_statuses: list[str]
+    known_projects: list[str]
+
+
+# ---------------------------------------------------------------------------
+# MCP Server & Catalog Schemas (Universal Secret Redaction on Public Outputs)
+# ---------------------------------------------------------------------------
+
+
+class McpCatalogRef(BaseModel):
+    """Reference to a discovered catalog server resolved from disk at launch time."""
+
+    name: str
+    source: McpCatalogSource
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("MCP server name must not be empty")
+        return cleaned
+
+
+class McpCatalogItem(BaseModel):
+    """Public read-only catalog item (secrets redacted to keys only)."""
+
+    name: str
+    source: McpCatalogSource
+    source_path: str
+    transport: McpTransport
+    command: str | None = None
+    args: list[str] = Field(default_factory=list)
+    cwd: str | None = None
+    url: str | None = None
+    enabled: bool = True
+    env_keys: list[str] = Field(default_factory=list)
+    header_keys: list[str] = Field(default_factory=list)
+
+
+class McpCatalogResponse(BaseModel):
+    cwd: str | None = None
+    items: list[McpCatalogItem]
+    warnings: list[str] = Field(default_factory=list)
+
+
+class McpServerPublic(BaseModel):
+    """Public projection of a custom MCP server (raw env/header values NEVER returned)."""
+
+    name: str
+    transport: McpTransport
+    command: str | None = None
+    args: list[str] = Field(default_factory=list)
+    cwd: str | None = None
+    url: str | None = None
+    enabled: bool = True
+    env_keys: list[str] = Field(default_factory=list)
+    header_keys: list[str] = Field(default_factory=list)
+
+
+class McpServerInput(BaseModel):
+    """Request schema for custom MCP servers (omitted env/headers on PATCH preserves secrets)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    transport: McpTransport = McpTransport.STDIO
+    command: str | None = None
+    args: list[str] = Field(default_factory=list)
+    env: dict[str, str] | None = None
+    cwd: str | None = None
+    url: str | None = None
+    headers: dict[str, str] | None = None
+    enabled: bool = True
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("MCP server name must not be empty")
+        return cleaned
+
+    @model_validator(mode="after")
+    def _validate_transport_fields(self) -> McpServerInput:
+        if self.transport == McpTransport.STDIO:
+            if not (self.command and self.command.strip()):
+                raise ValueError("stdio MCP server requires a non-empty 'command'")
+            self.command = self.command.strip()
+        elif self.transport == McpTransport.HTTP:
+            if not (self.url and self.url.strip()):
+                raise ValueError("http MCP server requires a non-empty 'url'")
+            cleaned_url = self.url.strip()
+            if not (cleaned_url.startswith("http://") or cleaned_url.startswith("https://")):
+                raise ValueError("http MCP server 'url' must start with http:// or https://")
+            self.url = cleaned_url
+        return self
+
+
+class McpServerStored(BaseModel):
+    """Internal representation persisted in SQLite or materialized into isolated config."""
+
+    name: str
+    transport: McpTransport = McpTransport.STDIO
+    command: str | None = None
+    args: list[str] = Field(default_factory=list)
+    env: dict[str, str] = Field(default_factory=dict)
+    cwd: str | None = None
+    url: str | None = None
+    headers: dict[str, str] = Field(default_factory=dict)
+    enabled: bool = True
+
+    def to_public(self) -> McpServerPublic:
+        return McpServerPublic(
+            name=self.name,
+            transport=self.transport,
+            command=self.command,
+            args=list(self.args),
+            cwd=self.cwd,
+            url=self.url,
+            enabled=self.enabled,
+            env_keys=sorted(self.env.keys()),
+            header_keys=sorted(self.headers.keys()),
+        )
+
+
+def merge_custom_mcp_secrets(
+    incoming: list[McpServerInput],
+    existing: list[McpServerStored],
+) -> list[McpServerStored]:
+    """Convert incoming custom MCP inputs to stored records, preserving omitted secrets."""
+    existing_by_name = {srv.name: srv for srv in existing}
+    merged: list[McpServerStored] = []
+    seen: set[str] = set()
+    for item in incoming:
+        if item.name in seen:
+            continue
+        seen.add(item.name)
+        prev = existing_by_name.get(item.name)
+        resolved_env = (
+            dict(prev.env) if (item.env is None and prev is not None) else dict(item.env or {})
+        )
+        resolved_headers = (
+            dict(prev.headers)
+            if (item.headers is None and prev is not None)
+            else dict(item.headers or {})
+        )
+        merged.append(
+            McpServerStored(
+                name=item.name,
+                transport=item.transport,
+                command=item.command,
+                args=list(item.args),
+                env=resolved_env,
+                cwd=item.cwd,
+                url=item.url,
+                headers=resolved_headers,
+                enabled=item.enabled,
+            )
+        )
+    return merged
+
+
+# ---------------------------------------------------------------------------
+# Turn, Agent, Preset & Event Schemas
+# ---------------------------------------------------------------------------
+
+
+class TokenUsage(BaseModel):
+    input: int = 0
+    output: int = 0
+    thinking: int = 0
+    limit: int = 0
+
+
+class TokenDelta(BaseModel):
+    input: int = 0
+    output: int = 0
+    thinking: int = 0
+
+
+class ThinkingBlock(BaseModel):
+    id: str
+    summary: str
+    content: str = ""
+    duration_ms: int = 0
+    streaming: bool = False
+
+
+class ToolCallRecord(BaseModel):
+    id: str
+    tool_name: str
+    status: ToolCallStatus = ToolCallStatus.RUNNING
+    duration_ms: int = 0
+    args: str = ""
+    output: str = ""
+
+
+class ErrorDetail(BaseModel):
+    code: str
+    message: str
+    retryable: bool = True
+
+
+class Turn(BaseModel):
+    turn_id: str
+    agent_id: str
+    source: Origin
+    status: TurnStatus
+    created_at: str
+    finished_at: str | None = None
+    duration_ms: int = 0
+    wait_command: str
+    user_prompt: str
+    thinking: list[ThinkingBlock] = Field(default_factory=list)
+    tool_calls: list[ToolCallRecord] = Field(default_factory=list)
+    assistant_markdown: str = ""
+    error_detail: ErrorDetail | None = None
+    token_delta: TokenDelta = Field(default_factory=TokenDelta)
+
+
+class AgentSummary(BaseModel):
+    agent_id: str
+    name: str
+    cwd: str
+    status: AgentStatus
+    model: str
+    preset_id: str | None = None
+    preset_name: str = "自定义"
+    exclude_default_components: bool = True
+    system_prompt: str = ""
+    tools: list[str] = Field(default_factory=list)
+    inherit_mcp: bool = False
+    catalog_refs: list[McpCatalogRef] = Field(default_factory=list)
+    mcp_servers: list[McpServerPublic] = Field(default_factory=list)
+    conversation_id: str | None = None
+    active_turn_id: str | None = None
+    active_step: str = ""
+    elapsed_ms: int = 0
+    created_at: str
+    last_activity_at: str
+    created_by: Origin
+    token_usage: TokenUsage = Field(default_factory=TokenUsage)
+
+
+class AgentDetail(AgentSummary):
+    turns: list[Turn] = Field(default_factory=list)
+
+
+class AgentListResponse(BaseModel):
+    items: list[AgentSummary]
+    projects: list[str]
+    total: int
+
+
+class Preset(BaseModel):
+    preset_id: str
+    name: str
+    description: str = ""
+    model: str
+    exclude_default_components: bool = True
+    system_prompt: str = ""
+    tools: list[str] = Field(default_factory=list)
+    inherit_mcp: bool = False
+    catalog_refs: list[McpCatalogRef] = Field(default_factory=list)
+    mcp_servers: list[McpServerPublic] = Field(default_factory=list)
+    created_by: Origin
+    created_at: str
+    updated_at: str
+
+
+class PresetListResponse(BaseModel):
+    items: list[Preset]
+    total: int
+
+
+class HubEvent(BaseModel):
+    seq: int | None = None
+    type: str
+    agent_id: str | None = None
+    turn_id: str | None = None
+    timestamp: str = Field(default_factory=utc_now_iso)
+    payload: dict[str, Any] = Field(default_factory=dict)
+
+
+# ---------------------------------------------------------------------------
+# API Request & Action Response Schemas
+# ---------------------------------------------------------------------------
+
+
+class CreateAgentRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = None
+    cwd: str
+    preset_id: str | None = None
+    model: str | None = None
+    system_prompt: str | None = None
+    exclude_default_components: bool | None = None
+    tools: list[str] | None = None
+    inherit_mcp: bool | None = None
+    catalog_refs: list[McpCatalogRef] | None = None
+    mcp_servers: list[McpServerInput] | None = None
+    mcp_server_names: list[str] | None = None
+    created_by: Origin = Origin.HUMAN
+
+    @field_validator("cwd")
+    @classmethod
+    def _validate_cwd_non_empty(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("cwd must not be empty")
+        return cleaned
+
+    @field_validator("name")
+    @classmethod
+    def _validate_optional_name(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("name must not be blank when provided")
+        return cleaned
+
+
+class UpdateAgentRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = None
+    cwd: str | None = None
+    model: str | None = None
+    system_prompt: str | None = None
+    exclude_default_components: bool | None = None
+    tools: list[str] | None = None
+    inherit_mcp: bool | None = None
+    catalog_refs: list[McpCatalogRef] | None = None
+    mcp_servers: list[McpServerInput] | None = None
+    mcp_server_names: list[str] | None = None
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("name must not be blank")
+        return cleaned
+
+
+class CloneAgentRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = None
+    cwd: str | None = None
+    created_by: Origin = Origin.HUMAN
+
+
+class SendMessageRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    prompt: str
+    source: Origin = Origin.HUMAN
+    interrupt: bool = True
+    wait: bool = False
+    timeout_sec: float = Field(default=120.0, ge=MIN_WAIT_TIMEOUT_SEC, le=MAX_WAIT_TIMEOUT_SEC)
+
+    @field_validator("prompt")
+    @classmethod
+    def _validate_prompt(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("prompt must not be empty")
+        return cleaned
+
+
+class CancelAgentRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str | None = None
+
+
+class RetryTurnRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    source: Origin = Origin.HUMAN
+    interrupt: bool = True
+    wait: bool = False
+    timeout_sec: float = Field(default=120.0, ge=MIN_WAIT_TIMEOUT_SEC, le=MAX_WAIT_TIMEOUT_SEC)
+
+
+class CreatePresetRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    description: str = ""
+    model: str | None = None
+    system_prompt: str = ""
+    exclude_default_components: bool = True
+    tools: list[str] | None = None
+    inherit_mcp: bool = False
+    catalog_refs: list[McpCatalogRef] = Field(default_factory=list)
+    mcp_servers: list[McpServerInput] = Field(default_factory=list)
+    mcp_server_names: list[str] | None = None
+    cwd: str | None = None
+    created_by: Origin = Origin.HUMAN
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("preset name must not be empty")
+        return cleaned
+
+
+class UpdatePresetRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = None
+    description: str | None = None
+    model: str | None = None
+    system_prompt: str | None = None
+    exclude_default_components: bool | None = None
+    tools: list[str] | None = None
+    inherit_mcp: bool | None = None
+    catalog_refs: list[McpCatalogRef] | None = None
+    mcp_servers: list[McpServerInput] | None = None
+    mcp_server_names: list[str] | None = None
+    cwd: str | None = None
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("preset name must not be blank")
+        return cleaned
+
+
+class SendMessageResponse(BaseModel):
+    agent_id: str
+    turn_id: str
+    status: TurnStatus
+    interrupted_turn_id: str | None = None
+    timed_out: bool = False
+    wait_command: str
+    turn: Turn
+
+
+class CancelAgentResponse(BaseModel):
+    agent_id: str
+    cancelled_turn_id: str | None = None
+    status: AgentStatus
+
+
+class WaitTurnResponse(BaseModel):
+    agent_id: str
+    turn_id: str
+    status: TurnStatus
+    timed_out: bool = False
+    wait_command: str
+    turn: Turn
+
+
+class MessagesResponse(BaseModel):
+    agent_id: str
+    status: AgentStatus
+    conversation_id: str | None = None
+    active_turn_id: str | None = None
+    turns: list[Turn]
+    total: int
+
+
+class DeleteAgentResponse(BaseModel):
+    deleted: bool = True
+    agent_id: str
+
+
+class DeletePresetResponse(BaseModel):
+    deleted: bool = True
+    preset_id: str

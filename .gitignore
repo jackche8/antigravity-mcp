@@ -1,0 +1,25 @@
+# Project working temporary files & gate output (Rule 8)
+.pp/tmp/
+.pp/gate/
+
+# Python virtual environments & caches
+.venv/
+.venv-*/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/
+
+# SQLite runtime artifacts
+*.db
+*.db-wal
+*.db-shm
+
+# Environment & secrets
+.env
+.env.*
+!.env.example

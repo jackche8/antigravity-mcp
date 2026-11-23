@@ -1,0 +1,1437 @@
+"""Business orchestration for persistent Agents, deadlock-free turn dispatch & ACP recovery."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from collections.abc import Sequence
+from contextlib import suppress
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from agy_hub.logic.acp_client import AcpClient, AcpError, AcpProcessExitedError, AcpRpcError
+from agy_hub.logic.catalog import DEFAULT_AGENT_TOOLS, DEFAULT_MODEL, validate_builtin_tools
+from agy_hub.logic.event_bus import EventBus
+from agy_hub.logic.mcp_catalog import dedupe_catalog_refs, resolve_mcp_server_names
+from agy_hub.logic.models import (
+    AgentDetail,
+    AgentListResponse,
+    AgentStatus,
+    AgentSummary,
+    CancelAgentResponse,
+    CloneAgentRequest,
+    CreateAgentRequest,
+    DeleteAgentResponse,
+    ErrorDetail,
+    HubError,
+    HubEvent,
+    McpCatalogRef,
+    McpServerStored,
+    MessagesResponse,
+    Origin,
+    RetryTurnRequest,
+    SendMessageRequest,
+    SendMessageResponse,
+    ThinkingBlock,
+    TokenUsage,
+    ToolCallRecord,
+    ToolCallStatus,
+    Turn,
+    TurnStatus,
+    UpdateAgentRequest,
+    WaitTurnResponse,
+    build_wait_command,
+    merge_custom_mcp_secrets,
+    new_id,
+    utc_now_iso,
+)
+from agy_hub.logic.profile_store import ProfileStore
+from agy_hub.logic.sqlite_store import AgentRecordWithSecrets, SQLiteStore
+
+_TERMINAL_TURN_STATUSES: frozenset[TurnStatus] = frozenset(
+    {TurnStatus.COMPLETED, TurnStatus.CANCELLED, TurnStatus.ERROR}
+)
+
+
+@dataclass(frozen=True)
+class _CancelTarget:
+    turn_id: str | None
+    task: asyncio.Task[None] | None
+    client: AcpClient | None
+    session_id: str | None
+
+
+def _ready_step(tools: Sequence[str]) -> str:
+    return "纯对话模式就绪 (0 工具)" if not tools else f"已就绪 · {len(tools)} 个工具"
+
+
+def _extract_text_chunk(update: dict[str, Any]) -> str:
+    content = update.get("content")
+    if isinstance(content, dict) and isinstance(content.get("text"), str):
+        return str(content["text"])
+    if isinstance(content, list):
+        return "".join(str(item.get("text", "")) for item in content if isinstance(item, dict))
+    text = update.get("text")
+    return text if isinstance(text, str) else ""
+
+
+def _summarize_thinking(content: str) -> str:
+    for line in content.splitlines():
+        stripped = line.strip()
+        if stripped:
+            return stripped[:60] + ("…" if len(stripped) > 60 else "")
+    return "思考中…"
+
+
+def _format_tool_payload(value: Any) -> str:
+    if value is None:
+        return ""
+    return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, indent=2)
+
+
+def _map_acp_tool_status(raw_status: Any) -> ToolCallStatus:
+    norm = str(raw_status or "").strip().lower()
+    if norm in ("completed", "ok", "succeeded", "success"):
+        return ToolCallStatus.OK
+    if norm in ("failed", "error"):
+        return ToolCallStatus.ERROR
+    if norm in ("cancelled", "canceled"):
+        return ToolCallStatus.CANCELLED
+    return ToolCallStatus.RUNNING
+
+
+def _not_found(agent_id: str) -> HubError:
+    return HubError(
+        "AGENT_NOT_FOUND",
+        f"Agent '{agent_id}' was not found.",
+        status_code=404,
+        details={"agent_id": agent_id},
+    )
+
+
+class AgentService:
+    """Single source of truth for persistent Agent lifecycles, ACP sessions & turn streams."""
+
+    def __init__(
+        self,
+        *,
+        store: SQLiteStore,
+        profile_store: ProfileStore,
+        event_bus: EventBus,
+        global_gemini_dir: Path,
+        agy_bin: str = "agy",
+        control_rpc_timeout_sec: float = 30.0,
+        cancel_grace_timeout_sec: float = 5.0,
+        terminate_grace_sec: float = 2.0,
+        acp_command_override: Sequence[str] | None = None,
+    ) -> None:
+        self._store = store
+        self._profile_store = profile_store
+        self._event_bus = event_bus
+        self._global_gemini_dir = global_gemini_dir
+        self._agy_bin = agy_bin
+        self._control_rpc_timeout_sec = control_rpc_timeout_sec
+        self._cancel_grace_timeout_sec = cancel_grace_timeout_sec
+        self._terminate_grace_sec = terminate_grace_sec
+        self._acp_command_override = (
+            list(acp_command_override) if acp_command_override is not None else None
+        )
+
+        # Short-hold per-agent lock: NEVER held across session/prompt, cancel wait, or wait_for_turn
+        self._agent_locks: dict[str, asyncio.Lock] = {}
+        self._acp_pool: dict[str, AcpClient] = {}
+        self._active_tasks: dict[str, asyncio.Task[None]] = {}
+        self._active_turn_ids: dict[str, str] = {}
+        self._turn_cancel_events: dict[str, asyncio.Event] = {}
+        self._cancel_reasons: dict[str, str] = {}
+        self._turn_waiters: dict[str, set[asyncio.Event]] = {}
+        self._agent_waiters: dict[str, set[asyncio.Event]] = {}
+        self._deleted_agents: set[str] = set()
+
+    @property
+    def active_session_count(self) -> int:
+        return sum(1 for client in self._acp_pool.values() if client.is_alive)
+
+    def _lock_for(self, agent_id: str) -> asyncio.Lock:
+        lock = self._agent_locks.get(agent_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._agent_locks[agent_id] = lock
+        return lock
+
+    def _require_record(self, agent_id: str) -> AgentRecordWithSecrets:
+        rec = (
+            None
+            if agent_id in self._deleted_agents
+            else self._store.get_agent_with_secrets(agent_id)
+        )
+        if rec is None:
+            raise _not_found(agent_id)
+        return rec
+
+    def _notify_turn_waiters(self, turn_id: str) -> None:
+        for ev in list(self._turn_waiters.get(turn_id, ())):
+            ev.set()
+
+    def _notify_agent_waiters(self, agent_id: str) -> None:
+        for ev in list(self._agent_waiters.get(agent_id, ())):
+            ev.set()
+
+    def _publish_agent_updated(self, summary: AgentSummary) -> None:
+        self._event_bus.publish_durable(
+            HubEvent(
+                type="agent.updated",
+                agent_id=summary.agent_id,
+                payload={"agent": summary.model_dump(mode="json")},
+            )
+        )
+
+    def _build_profile_for(
+        self,
+        *,
+        agent_id: str,
+        name: str,
+        cwd: Path,
+        system_prompt: str,
+        exclude_default_components: bool,
+        tools: Sequence[str],
+        inherit_mcp: bool,
+        catalog_refs: Sequence[McpCatalogRef],
+        mcp_servers: Sequence[McpServerStored],
+    ) -> Path:
+        return self._profile_store.build_profile(
+            agent_id=agent_id,
+            name=name,
+            cwd=cwd,
+            system_prompt=system_prompt,
+            exclude_default_components=exclude_default_components,
+            tools=tools,
+            inherit_mcp=inherit_mcp,
+            catalog_refs=catalog_refs,
+            mcp_servers=mcp_servers,
+        )
+
+    def _snapshot_cancel_target_locked(
+        self, agent_id: str, cur: AgentSummary, reason: str
+    ) -> _CancelTarget | None:
+        """Capture active task to cancel outside lock; returns None if no live task exists."""
+        task = self._active_tasks.get(agent_id)
+        if task is None or task.done():
+            return None
+        turn_id = cur.active_turn_id or self._active_turn_ids.get(agent_id)
+        if turn_id:
+            self._cancel_reasons[turn_id] = reason
+            ev = self._turn_cancel_events.get(turn_id)
+            if ev is not None:
+                ev.set()
+        return _CancelTarget(
+            turn_id=turn_id,
+            task=task,
+            client=self._acp_pool.get(agent_id),
+            session_id=cur.conversation_id,
+        )
+
+    # ------------------------------------------------------------------
+    # Startup Recovery & Lifespan Shutdown
+    # ------------------------------------------------------------------
+
+    def recover_on_startup(self) -> list[HubEvent]:
+        return self._store.recover_running_on_startup()
+
+    async def shutdown_all_sessions(self) -> None:
+        for turn_id, ev in list(self._turn_cancel_events.items()):
+            self._cancel_reasons.setdefault(turn_id, "守护进程关闭中止")
+            ev.set()
+
+        tasks = list(self._active_tasks.values())
+        clients = list(self._acp_pool.values())
+        self._acp_pool.clear()
+
+        for client in clients:
+            with suppress(Exception):
+                await client.close()
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+        for turn_id in list(self._turn_waiters):
+            self._notify_turn_waiters(turn_id)
+        for agent_id in list(self._agent_waiters):
+            self._notify_agent_waiters(agent_id)
+
+    # ------------------------------------------------------------------
+    # Queries
+    # ------------------------------------------------------------------
+
+    def list_agents(
+        self,
+        *,
+        cwd: str | None = None,
+        status: AgentStatus | None = None,
+        created_by: Origin | None = None,
+        q: str | None = None,
+    ) -> AgentListResponse:
+        items = self._store.list_agents(cwd=cwd, status=status, created_by=created_by, q=q)
+        return AgentListResponse(
+            items=items, projects=self._store.list_known_projects(), total=len(items)
+        )
+
+    def list_known_projects(self) -> list[str]:
+        return self._store.list_known_projects()
+
+    def get_agent_detail(
+        self, agent_id: str, *, include_turns: bool = True, turn_limit: int = 50
+    ) -> AgentDetail:
+        summary = self._require_record(agent_id).summary
+        turns = self._store.list_turns(agent_id, limit=turn_limit) if include_turns else []
+        return AgentDetail(**summary.model_dump(), turns=turns)
+
+    def get_messages(
+        self,
+        agent_id: str,
+        *,
+        turn_id: str | None = None,
+        limit: int = 20,
+        offset: int = 0,
+        include_trace: bool = True,
+    ) -> MessagesResponse:
+        summary = self._require_record(agent_id).summary
+        if turn_id is not None:
+            turn = self._store.get_turn(agent_id, turn_id)
+            if turn is None:
+                raise HubError(
+                    "TURN_NOT_FOUND",
+                    f"Turn '{turn_id}' was not found for agent '{agent_id}'.",
+                    status_code=404,
+                    details={"agent_id": agent_id, "turn_id": turn_id},
+                )
+            turns, total = [turn], 1
+        else:
+            turns = self._store.list_turns(agent_id, limit=limit, offset=offset)
+            total = self._store.count_turns(agent_id)
+
+        if not include_trace:
+            turns = [t.model_copy(update={"thinking": [], "tool_calls": []}) for t in turns]
+        return MessagesResponse(
+            agent_id=summary.agent_id,
+            status=summary.status,
+            conversation_id=summary.conversation_id,
+            active_turn_id=summary.active_turn_id,
+            turns=turns,
+            total=total,
+        )
+
+    # ------------------------------------------------------------------
+    # Lifecycle CRUD
+    # ------------------------------------------------------------------
+
+    def create_agent(self, req: CreateAgentRequest) -> AgentDetail:
+        resolved_cwd = Path(req.cwd).expanduser().resolve()
+        if not resolved_cwd.is_dir():
+            raise HubError(
+                "INVALID_CWD",
+                f"Project directory does not exist or is not a directory: {req.cwd}",
+                status_code=400,
+                details={"cwd": req.cwd},
+            )
+
+        preset_rec = (
+            self._store.get_preset_with_secrets(req.preset_id) if req.preset_id else None
+        )
+        if req.preset_id is not None and preset_rec is None:
+            raise HubError(
+                "PRESET_NOT_FOUND",
+                f"Preset '{req.preset_id}' was not found.",
+                status_code=404,
+                details={"preset_id": req.preset_id},
+            )
+        preset = preset_rec.preset if preset_rec is not None else None
+
+        model = (
+            req.model.strip()
+            if req.model and req.model.strip()
+            else (preset.model if preset else DEFAULT_MODEL)
+        )
+        exclude_default = (
+            req.exclude_default_components
+            if req.exclude_default_components is not None
+            else (preset.exclude_default_components if preset else True)
+        )
+        system_prompt = (
+            req.system_prompt
+            if req.system_prompt is not None
+            else (preset.system_prompt if preset else "")
+        )
+        tools = validate_builtin_tools(
+            req.tools
+            if req.tools is not None
+            else (list(preset.tools) if preset else list(DEFAULT_AGENT_TOOLS))
+        )
+        inherit_mcp = (
+            req.inherit_mcp
+            if req.inherit_mcp is not None
+            else (preset.inherit_mcp if preset else False)
+        )
+
+        base_refs = (
+            list(req.catalog_refs)
+            if req.catalog_refs is not None
+            else (list(preset.catalog_refs) if preset else [])
+        )
+        if req.mcp_server_names:
+            base_refs.extend(
+                resolve_mcp_server_names(
+                    req.mcp_server_names, self._global_gemini_dir, resolved_cwd
+                )
+            )
+        catalog_refs = dedupe_catalog_refs(base_refs)
+
+        if req.mcp_servers is not None:
+            stored_mcps = merge_custom_mcp_secrets(
+                req.mcp_servers, preset_rec.stored_mcp_servers if preset_rec else []
+            )
+        elif preset_rec is not None:
+            stored_mcps = list(preset_rec.stored_mcp_servers)
+        else:
+            stored_mcps = []
+
+        agent_id = new_id("agt")
+        name = req.name or (
+            f"{preset.name} · {resolved_cwd.name}" if preset else resolved_cwd.name
+        )
+
+        # Build isolated profile BEFORE DB insert (fail-closed on missing catalog refs)
+        self._build_profile_for(
+            agent_id=agent_id,
+            name=name,
+            cwd=resolved_cwd,
+            system_prompt=system_prompt,
+            exclude_default_components=exclude_default,
+            tools=tools,
+            inherit_mcp=inherit_mcp,
+            catalog_refs=catalog_refs,
+            mcp_servers=stored_mcps,
+        )
+        try:
+            summary = self._store.create_agent(
+                agent_id=agent_id,
+                name=name,
+                cwd=str(resolved_cwd),
+                model=model,
+                preset_id=preset.preset_id if preset else None,
+                preset_name=preset.name if preset else "自定义",
+                exclude_default_components=exclude_default,
+                system_prompt=system_prompt,
+                tools=tools,
+                inherit_mcp=inherit_mcp,
+                catalog_refs=catalog_refs,
+                mcp_servers=stored_mcps,
+                created_by=req.created_by,
+                active_step=_ready_step(tools),
+            )
+        except Exception:
+            self._profile_store.remove_profile(agent_id)
+            raise
+
+        self._deleted_agents.discard(agent_id)
+        self._event_bus.publish_durable(
+            HubEvent(
+                type="agent.created",
+                agent_id=agent_id,
+                payload={"agent": summary.model_dump(mode="json")},
+            )
+        )
+        return AgentDetail(**summary.model_dump(), turns=[])
+
+    async def update_agent(self, agent_id: str, req: UpdateAgentRequest) -> AgentDetail:
+        lock = self._lock_for(agent_id)
+        recycle_client: AcpClient | None = None
+        model_update_target: tuple[AcpClient, str, str] | None = None
+
+        async with lock:
+            rec = self._require_record(agent_id)
+            cur = rec.summary
+            if cur.status == AgentStatus.RUNNING:
+                raise HubError(
+                    "AGENT_BUSY",
+                    f"Agent '{agent_id}' is running turn '{cur.active_turn_id}'; cancel first.",
+                    status_code=409,
+                    details={"agent_id": agent_id, "active_turn_id": cur.active_turn_id},
+                )
+
+            cur_cwd = Path(cur.cwd).expanduser().resolve()
+            if req.cwd is not None and Path(req.cwd).expanduser().resolve() != cur_cwd:
+                raise HubError(
+                    "CWD_IMMUTABLE",
+                    "Agent cwd cannot be changed via PATCH. "
+                    f"Use POST /api/agents/{agent_id}/clone with the new cwd instead.",
+                    status_code=422,
+                    details={"current_cwd": str(cur_cwd), "requested_cwd": req.cwd},
+                )
+
+            name = req.name if req.name is not None else cur.name
+            model = (req.model.strip() or cur.model) if req.model is not None else cur.model
+            exclude_default = (
+                req.exclude_default_components
+                if req.exclude_default_components is not None
+                else cur.exclude_default_components
+            )
+            system_prompt = (
+                req.system_prompt if req.system_prompt is not None else cur.system_prompt
+            )
+            tools = (
+                validate_builtin_tools(req.tools) if req.tools is not None else list(cur.tools)
+            )
+            inherit_mcp = req.inherit_mcp if req.inherit_mcp is not None else cur.inherit_mcp
+
+            refs = (
+                list(req.catalog_refs) if req.catalog_refs is not None else list(cur.catalog_refs)
+            )
+            if req.mcp_server_names is not None:
+                refs.extend(
+                    resolve_mcp_server_names(
+                        req.mcp_server_names, self._global_gemini_dir, cur_cwd
+                    )
+                )
+            catalog_refs = dedupe_catalog_refs(refs)
+            stored_mcps = (
+                merge_custom_mcp_secrets(req.mcp_servers, rec.stored_mcp_servers)
+                if req.mcp_servers is not None
+                else list(rec.stored_mcp_servers)
+            )
+
+            profile_changed = (
+                exclude_default != cur.exclude_default_components
+                or system_prompt != cur.system_prompt
+                or tools != cur.tools
+                or inherit_mcp != cur.inherit_mcp
+                or catalog_refs != cur.catalog_refs
+                or stored_mcps != rec.stored_mcp_servers
+            )
+            model_changed = model != cur.model
+
+            if cur.status != AgentStatus.CLOSED:
+                self._build_profile_for(
+                    agent_id=agent_id,
+                    name=name,
+                    cwd=cur_cwd,
+                    system_prompt=system_prompt,
+                    exclude_default_components=exclude_default,
+                    tools=tools,
+                    inherit_mcp=inherit_mcp,
+                    catalog_refs=catalog_refs,
+                    mcp_servers=stored_mcps,
+                )
+
+            updated = self._store.update_agent_config(
+                agent_id,
+                name=name,
+                model=model,
+                exclude_default_components=exclude_default,
+                system_prompt=system_prompt,
+                tools=tools,
+                inherit_mcp=inherit_mcp,
+                catalog_refs=catalog_refs,
+                mcp_servers=stored_mcps,
+            )
+            assert updated is not None
+
+            live_client = self._acp_pool.get(agent_id)
+            if live_client is not None and live_client.is_alive:
+                if profile_changed:
+                    recycle_client = self._acp_pool.pop(agent_id, None)
+                elif model_changed and updated.conversation_id:
+                    model_update_target = (live_client, updated.conversation_id, updated.model)
+
+            self._publish_agent_updated(updated)
+            turns = self._store.list_turns(agent_id, limit=50)
+
+        if recycle_client is not None:
+            with suppress(Exception):
+                await recycle_client.close()
+        elif model_update_target is not None:
+            client, sid, new_model = model_update_target
+            try:
+                await client.session_set_model(session_id=sid, model_id=new_model)
+            except AcpError:
+                if self._acp_pool.get(agent_id) is client:
+                    self._acp_pool.pop(agent_id, None)
+                with suppress(Exception):
+                    await client.close()
+
+        return AgentDetail(**updated.model_dump(), turns=turns)
+
+    def clone_agent(self, agent_id: str, req: CloneAgentRequest) -> AgentDetail:
+        rec = self._require_record(agent_id)
+        src = rec.summary
+        target_cwd = Path(req.cwd if req.cwd else src.cwd).expanduser().resolve()
+        if not target_cwd.is_dir():
+            raise HubError(
+                "INVALID_CWD",
+                f"Project directory does not exist or is not a directory: {target_cwd}",
+                status_code=400,
+                details={"cwd": str(target_cwd)},
+            )
+
+        new_agent_id = new_id("agt")
+        clone_name = req.name.strip() if req.name and req.name.strip() else f"{src.name} (副本)"
+        self._build_profile_for(
+            agent_id=new_agent_id,
+            name=clone_name,
+            cwd=target_cwd,
+            system_prompt=src.system_prompt,
+            exclude_default_components=src.exclude_default_components,
+            tools=src.tools,
+            inherit_mcp=src.inherit_mcp,
+            catalog_refs=src.catalog_refs,
+            mcp_servers=rec.stored_mcp_servers,
+        )
+        try:
+            summary = self._store.create_agent(
+                agent_id=new_agent_id,
+                name=clone_name,
+                cwd=str(target_cwd),
+                model=src.model,
+                preset_id=src.preset_id,
+                preset_name=src.preset_name,
+                exclude_default_components=src.exclude_default_components,
+                system_prompt=src.system_prompt,
+                tools=list(src.tools),
+                inherit_mcp=src.inherit_mcp,
+                catalog_refs=list(src.catalog_refs),
+                mcp_servers=list(rec.stored_mcp_servers),
+                created_by=req.created_by,
+                active_step="克隆就绪，等待指令",
+            )
+        except Exception:
+            self._profile_store.remove_profile(new_agent_id)
+            raise
+
+        self._event_bus.publish_durable(
+            HubEvent(
+                type="agent.created",
+                agent_id=new_agent_id,
+                payload={"agent": summary.model_dump(mode="json")},
+            )
+        )
+        return AgentDetail(**summary.model_dump(), turns=[])
+
+    async def close_agent(self, agent_id: str) -> AgentSummary:
+        lock = self._lock_for(agent_id)
+        live_client: AcpClient | None = None
+        while True:
+            async with lock:
+                cur = self._require_record(agent_id).summary
+                target = self._snapshot_cancel_target_locked(
+                    agent_id, cur, "关闭会话前自动中止"
+                )
+                if target is None:
+                    live_client = self._acp_pool.pop(agent_id, None)
+                    if cur.status == AgentStatus.CLOSED:
+                        updated = cur
+                    else:
+                        updated_opt = self._store.update_agent_runtime(
+                            agent_id,
+                            status=AgentStatus.CLOSED,
+                            active_turn_id=None,
+                            set_active_turn_id=True,
+                            active_step="会话已关闭（保留历史记录）",
+                            elapsed_ms=0,
+                        )
+                        assert updated_opt is not None
+                        updated = updated_opt
+                        self._publish_agent_updated(updated)
+                    break
+            await self._cancel_and_settle_unlocked(agent_id, target)
+
+        # Terminate agy acp BEFORE removing --gemini-dir so shutdown hooks cannot recreate it
+        if live_client is not None:
+            with suppress(Exception):
+                await live_client.close()
+        async with lock:
+            after = self._store.get_agent(agent_id)
+            if after is not None and after.status == AgentStatus.CLOSED:
+                self._profile_store.remove_profile(agent_id)
+        self._notify_agent_waiters(agent_id)
+        return updated
+
+    async def reopen_agent(self, agent_id: str) -> AgentSummary:
+        lock = self._lock_for(agent_id)
+        async with lock:
+            rec = self._require_record(agent_id)
+            cur = rec.summary
+            if cur.status != AgentStatus.CLOSED:
+                return cur
+
+            self._build_profile_for(
+                agent_id=agent_id,
+                name=cur.name,
+                cwd=Path(cur.cwd),
+                system_prompt=cur.system_prompt,
+                exclude_default_components=cur.exclude_default_components,
+                tools=cur.tools,
+                inherit_mcp=cur.inherit_mcp,
+                catalog_refs=cur.catalog_refs,
+                mcp_servers=rec.stored_mcp_servers,
+            )
+            updated = self._store.update_agent_runtime(
+                agent_id,
+                status=AgentStatus.IDLE,
+                active_turn_id=None,
+                set_active_turn_id=True,
+                active_step="已重新激活，等待指令",
+                elapsed_ms=0,
+            )
+            assert updated is not None
+            self._publish_agent_updated(updated)
+            return updated
+
+    async def delete_agent(self, agent_id: str) -> DeleteAgentResponse:
+        lock = self._lock_for(agent_id)
+        async with lock:
+            cur = self._require_record(agent_id).summary
+            # Mark deleted immediately under lock so concurrent sends fail closed and blocked
+            # wait_for_turn waiters wake with 404 AGENT_DELETED right away.
+            self._deleted_agents.add(agent_id)
+            self._notify_agent_waiters(agent_id)
+            target = self._snapshot_cancel_target_locked(agent_id, cur, "删除 Agent 前自动中止")
+
+        if target is not None:
+            await self._cancel_and_settle_unlocked(agent_id, target)
+
+        async with lock:
+            live_client = self._acp_pool.pop(agent_id, None)
+            # Delete DB row FIRST (cascading historical turns/events), THEN publish agent.deleted
+            # with agent_id=None so FK stays satisfied and SSE subscribers still receive it.
+            self._store.delete_agent(agent_id)
+            self._event_bus.publish_durable(
+                HubEvent(
+                    type="agent.deleted",
+                    agent_id=None,
+                    turn_id=None,
+                    payload={"agent_id": agent_id},
+                )
+            )
+
+        # Terminate agy acp BEFORE removing --gemini-dir so shutdown hooks cannot recreate it
+        if live_client is not None:
+            with suppress(Exception):
+                await live_client.close()
+        self._profile_store.remove_profile(agent_id)
+        self._notify_agent_waiters(agent_id)
+        self._agent_locks.pop(agent_id, None)
+        return DeleteAgentResponse(deleted=True, agent_id=agent_id)
+
+    # ------------------------------------------------------------------
+    # Turn Dispatch, Cancel, Retry & Wait
+    # ------------------------------------------------------------------
+
+    async def send_message(self, agent_id: str, req: SendMessageRequest) -> SendMessageResponse:
+        lock = self._lock_for(agent_id)
+        interrupted_turn_id: str | None = None
+
+        while True:
+            async with lock:
+                cur = self._require_record(agent_id).summary
+                if cur.status == AgentStatus.CLOSED:
+                    raise HubError(
+                        "AGENT_CLOSED",
+                        f"Agent '{agent_id}' is closed. Reopen it with "
+                        f"POST /api/agents/{agent_id}/reopen before sending messages.",
+                        status_code=409,
+                        details={"agent_id": agent_id},
+                    )
+
+                has_live_task = (
+                    agent_id in self._active_tasks and not self._active_tasks[agent_id].done()
+                )
+                if cur.status == AgentStatus.RUNNING and has_live_task:
+                    if not req.interrupt:
+                        raise HubError(
+                            "AGENT_BUSY",
+                            f"Agent '{agent_id}' is currently running turn '{cur.active_turn_id}'. "
+                            "Pass interrupt=true or cancel the active turn first.",
+                            status_code=409,
+                            details={"agent_id": agent_id, "active_turn_id": cur.active_turn_id},
+                        )
+                    target = self._snapshot_cancel_target_locked(
+                        agent_id, cur, "被新消息 Interrupt & Send 打断"
+                    )
+                    assert target is not None
+                    if target.turn_id:
+                        interrupted_turn_id = target.turn_id
+                else:
+                    turn_id = new_id("trn")
+                    turn = Turn(
+                        turn_id=turn_id,
+                        agent_id=agent_id,
+                        source=req.source,
+                        status=TurnStatus.RUNNING,
+                        created_at=utc_now_iso(),
+                        wait_command=build_wait_command(agent_id, turn_id),
+                        user_prompt=req.prompt,
+                    )
+                    self._store.create_turn(turn)
+                    self._store.update_agent_runtime(
+                        agent_id,
+                        status=AgentStatus.RUNNING,
+                        active_turn_id=turn_id,
+                        set_active_turn_id=True,
+                        active_step="正在启动回合…",
+                        elapsed_ms=0,
+                    )
+                    self._active_turn_ids[agent_id] = turn_id
+                    cancel_ev = asyncio.Event()
+                    self._turn_cancel_events[turn_id] = cancel_ev
+                    self._event_bus.publish_durable(
+                        HubEvent(
+                            type="turn.started",
+                            agent_id=agent_id,
+                            turn_id=turn_id,
+                            payload={
+                                "turn": turn.model_dump(mode="json"),
+                                "agent_status": AgentStatus.RUNNING.value,
+                                "active_step": "正在启动回合…",
+                            },
+                        )
+                    )
+                    self._active_tasks[agent_id] = asyncio.create_task(
+                        self._run_turn(agent_id=agent_id, turn=turn, cancel_ev=cancel_ev),
+                        name=f"turn-{agent_id}-{turn_id}",
+                    )
+                    break
+
+            await self._cancel_and_settle_unlocked(agent_id, target)
+
+        if not req.wait:
+            return SendMessageResponse(
+                agent_id=agent_id,
+                turn_id=turn.turn_id,
+                status=turn.status,
+                interrupted_turn_id=interrupted_turn_id,
+                timed_out=False,
+                wait_command=turn.wait_command,
+                turn=turn,
+            )
+
+        wait_res = await self.wait_for_turn(
+            agent_id, turn_id=turn.turn_id, timeout_sec=req.timeout_sec
+        )
+        return SendMessageResponse(
+            agent_id=agent_id,
+            turn_id=wait_res.turn_id,
+            status=wait_res.status,
+            interrupted_turn_id=interrupted_turn_id,
+            timed_out=wait_res.timed_out,
+            wait_command=wait_res.wait_command,
+            turn=wait_res.turn,
+        )
+
+    async def retry_turn(
+        self, agent_id: str, turn_id: str, req: RetryTurnRequest
+    ) -> SendMessageResponse:
+        self._require_record(agent_id)
+        orig = self._store.get_turn(agent_id, turn_id)
+        if orig is None:
+            raise HubError(
+                "TURN_NOT_FOUND",
+                f"Turn '{turn_id}' was not found for agent '{agent_id}'.",
+                status_code=404,
+                details={"agent_id": agent_id, "turn_id": turn_id},
+            )
+        return await self.send_message(
+            agent_id,
+            SendMessageRequest(
+                prompt=orig.user_prompt,
+                source=req.source,
+                interrupt=req.interrupt,
+                wait=req.wait,
+                timeout_sec=req.timeout_sec,
+            ),
+        )
+
+    async def cancel_agent(
+        self, agent_id: str, *, reason: str | None = None
+    ) -> CancelAgentResponse:
+        lock = self._lock_for(agent_id)
+        async with lock:
+            cur = self._require_record(agent_id).summary
+            if cur.status != AgentStatus.RUNNING:
+                return CancelAgentResponse(
+                    agent_id=agent_id, cancelled_turn_id=None, status=cur.status
+                )
+            target = self._snapshot_cancel_target_locked(
+                agent_id, cur, reason or "已被人工立即打断"
+            )
+            if target is None:
+                return CancelAgentResponse(
+                    agent_id=agent_id, cancelled_turn_id=None, status=cur.status
+                )
+
+        await self._cancel_and_settle_unlocked(agent_id, target)
+        after = self._store.get_agent(agent_id)
+        return CancelAgentResponse(
+            agent_id=agent_id,
+            cancelled_turn_id=target.turn_id,
+            status=after.status if after is not None else AgentStatus.INTERRUPTED,
+        )
+
+    async def wait_for_turn(
+        self,
+        agent_id: str,
+        *,
+        turn_id: str | None = None,
+        timeout_sec: float = 300.0,
+    ) -> WaitTurnResponse:
+        """Block until target turn reaches terminal state; timeout NEVER cancels turn."""
+        agent = self._store.get_agent(agent_id)
+        if agent is None:
+            code = "AGENT_DELETED" if agent_id in self._deleted_agents else "AGENT_NOT_FOUND"
+            raise HubError(
+                code,
+                f"Agent '{agent_id}' is not available.",
+                status_code=404,
+                details={"agent_id": agent_id},
+            )
+
+        target_turn_id = turn_id or agent.active_turn_id
+        if target_turn_id is None:
+            latest = self._store.get_latest_turn(agent_id)
+            if latest is None:
+                raise HubError(
+                    "TURN_NOT_FOUND",
+                    f"Agent '{agent_id}' has no turns yet.",
+                    status_code=404,
+                    details={"agent_id": agent_id},
+                )
+            target_turn_id = latest.turn_id
+
+        initial = self._store.get_turn(agent_id, target_turn_id)
+        if initial is None:
+            raise HubError(
+                "TURN_NOT_FOUND",
+                f"Turn '{target_turn_id}' was not found for agent '{agent_id}'.",
+                status_code=404,
+                details={"agent_id": agent_id, "turn_id": target_turn_id},
+            )
+        if initial.status in _TERMINAL_TURN_STATUSES:
+            return WaitTurnResponse(
+                agent_id=agent_id,
+                turn_id=initial.turn_id,
+                status=initial.status,
+                timed_out=False,
+                wait_command=initial.wait_command,
+                turn=initial,
+            )
+
+        wait_ev = asyncio.Event()
+        t_set = self._turn_waiters.setdefault(target_turn_id, set())
+        a_set = self._agent_waiters.setdefault(agent_id, set())
+        t_set.add(wait_ev)
+        a_set.add(wait_ev)
+        deadline = time.monotonic() + timeout_sec
+
+        try:
+            while True:
+                if agent_id in self._deleted_agents or self._store.get_agent(agent_id) is None:
+                    raise HubError(
+                        "AGENT_DELETED",
+                        f"Agent '{agent_id}' was deleted while waiting for '{target_turn_id}'.",
+                        status_code=404,
+                        details={"agent_id": agent_id, "turn_id": target_turn_id},
+                    )
+                cur_turn = self._store.get_turn(agent_id, target_turn_id)
+                if cur_turn is None:
+                    raise HubError(
+                        "AGENT_DELETED",
+                        f"Turn '{target_turn_id}' was removed while waiting.",
+                        status_code=404,
+                        details={"agent_id": agent_id, "turn_id": target_turn_id},
+                    )
+                if cur_turn.status in _TERMINAL_TURN_STATUSES:
+                    return WaitTurnResponse(
+                        agent_id=agent_id,
+                        turn_id=cur_turn.turn_id,
+                        status=cur_turn.status,
+                        timed_out=False,
+                        wait_command=cur_turn.wait_command,
+                        turn=cur_turn,
+                    )
+
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return WaitTurnResponse(
+                        agent_id=agent_id,
+                        turn_id=cur_turn.turn_id,
+                        status=cur_turn.status,
+                        timed_out=True,
+                        wait_command=cur_turn.wait_command,
+                        turn=cur_turn,
+                    )
+
+                wait_ev.clear()
+                recheck = self._store.get_turn(agent_id, target_turn_id)
+                if (
+                    agent_id in self._deleted_agents
+                    or (recheck is not None and recheck.status in _TERMINAL_TURN_STATUSES)
+                ):
+                    continue
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(wait_ev.wait(), timeout=remaining)
+        finally:
+            t_set.discard(wait_ev)
+            if not t_set:
+                self._turn_waiters.pop(target_turn_id, None)
+            a_set.discard(wait_ev)
+            if not a_set:
+                self._agent_waiters.pop(agent_id, None)
+
+    # ------------------------------------------------------------------
+    # Internal Cancel Convergence, ACP Session Management & Turn Runner
+    # ------------------------------------------------------------------
+
+    async def _cancel_and_settle_unlocked(self, agent_id: str, target: _CancelTarget) -> None:
+        if target.client is not None and target.client.is_alive and target.session_id:
+            with suppress(AcpError):
+                await target.client.session_cancel(session_id=target.session_id)
+
+        if target.task is None or target.task.done():
+            return
+        try:
+            await asyncio.wait_for(
+                asyncio.shield(target.task), timeout=self._cancel_grace_timeout_sec
+            )
+            return
+        except TimeoutError:
+            pass
+
+        # Cancel grace expired -> force-kill process group & evict so next turn respawns fresh
+        kill_client = self._acp_pool.pop(agent_id, None) or target.client
+        if kill_client is not None:
+            with suppress(Exception):
+                await kill_client.close(force=True)
+        if not target.task.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(target.task), timeout=2.0)
+            except TimeoutError:
+                target.task.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await target.task
+
+    async def _ensure_acp_session(
+        self, rec: AgentRecordWithSecrets, turn_id: str
+    ) -> tuple[AcpClient, str]:
+        agent = rec.summary
+        existing = self._acp_pool.get(agent.agent_id)
+        if existing is not None and existing.is_alive and agent.conversation_id:
+            return existing, agent.conversation_id
+
+        if existing is not None:
+            self._acp_pool.pop(agent.agent_id, None)
+            with suppress(Exception):
+                await existing.close()
+
+        # Refresh isolated profile right before spawning fresh agy acp (captures .agents edits)
+        profile_dir = self._build_profile_for(
+            agent_id=agent.agent_id,
+            name=agent.name,
+            cwd=Path(agent.cwd),
+            system_prompt=agent.system_prompt,
+            exclude_default_components=agent.exclude_default_components,
+            tools=agent.tools,
+            inherit_mcp=agent.inherit_mcp,
+            catalog_refs=agent.catalog_refs,
+            mcp_servers=rec.stored_mcp_servers,
+        )
+        client = AcpClient(
+            agy_bin=self._agy_bin,
+            profile_dir=profile_dir,
+            agent_id=agent.agent_id,
+            control_rpc_timeout_sec=self._control_rpc_timeout_sec,
+            terminate_grace_sec=self._terminate_grace_sec,
+            command_override=self._acp_command_override,
+        )
+        try:
+            await client.start()
+            await client.initialize()
+
+            if agent.conversation_id:
+                try:
+                    sid = await client.session_resume(
+                        session_id=agent.conversation_id, cwd=agent.cwd, mcp_servers=[]
+                    )
+                except AcpRpcError as exc:
+                    old_sid = agent.conversation_id
+                    sid = await client.session_new(cwd=agent.cwd, mcp_servers=[])
+                    updated = self._store.update_agent_runtime(
+                        agent.agent_id,
+                        conversation_id=sid,
+                        set_conversation_id=True,
+                        active_step="原会话无法恢复，已新建会话继续",
+                    )
+                    self._event_bus.publish_durable(
+                        HubEvent(
+                            type="session.recreated",
+                            agent_id=agent.agent_id,
+                            turn_id=turn_id,
+                            payload={
+                                "old_conversation_id": old_sid,
+                                "new_conversation_id": sid,
+                                "reason": str(exc),
+                            },
+                        )
+                    )
+                    if updated is not None:
+                        self._publish_agent_updated(updated)
+            else:
+                sid = await client.session_new(cwd=agent.cwd, mcp_servers=[])
+                updated = self._store.update_agent_runtime(
+                    agent.agent_id, conversation_id=sid, set_conversation_id=True
+                )
+                if updated is not None:
+                    self._publish_agent_updated(updated)
+
+            # ALWAYS enforce model via session/set_model after session/new and session/resume
+            await client.session_set_model(session_id=sid, model_id=agent.model)
+            self._acp_pool[agent.agent_id] = client
+            return client, sid
+        except BaseException:
+            # Must catch BaseException (including asyncio.CancelledError) so mid-startup cancel
+            # ALWAYS reaps the spawned agy acp process group before re-raising.
+            close_task = asyncio.create_task(client.close(force=True))
+            with suppress(BaseException):
+                await asyncio.shield(close_task)
+            raise
+
+    async def _run_turn(self, *, agent_id: str, turn: Turn, cancel_ev: asyncio.Event) -> None:
+        started_mono = time.monotonic()
+        tool_starts: dict[str, float] = {}
+        thinking_start: list[float] = [started_mono]
+        final_status = TurnStatus.ERROR
+        final_agent_status = AgentStatus.ERROR
+        final_step = "回合执行异常"
+        final_error: ErrorDetail | None = None
+        client: AcpClient | None = None
+
+        def _elapsed_ms() -> int:
+            return max(0, int((time.monotonic() - started_mono) * 1000))
+
+        try:
+            if cancel_ev.is_set():
+                final_status = TurnStatus.CANCELLED
+                final_agent_status = AgentStatus.INTERRUPTED
+                final_step = self._cancel_reasons.get(turn.turn_id, "回合已被取消")
+                return
+
+            rec = self._store.get_agent_with_secrets(agent_id)
+            if rec is None:
+                return
+            client, sid = await self._ensure_acp_session(rec, turn.turn_id)
+
+            if cancel_ev.is_set():
+                final_status = TurnStatus.CANCELLED
+                final_agent_status = AgentStatus.INTERRUPTED
+                final_step = self._cancel_reasons.get(turn.turn_id, "回合已被取消")
+                return
+
+            async def _watch_cancel(c: AcpClient, session_id: str) -> None:
+                await cancel_ev.wait()
+                if c.is_alive:
+                    with suppress(AcpError):
+                        await c.session_cancel(session_id=session_id)
+
+            watcher = asyncio.create_task(_watch_cancel(client, sid))
+            try:
+                res = await client.session_prompt(
+                    session_id=sid,
+                    prompt_text=turn.user_prompt,
+                    on_update=lambda p: self._apply_acp_update(
+                        agent_id=agent_id,
+                        turn=turn,
+                        params=p,
+                        elapsed_ms=_elapsed_ms(),
+                        tool_starts=tool_starts,
+                        thinking_start=thinking_start,
+                    ),
+                )
+            finally:
+                watcher.cancel()
+                with suppress(asyncio.CancelledError):
+                    await watcher
+
+            if res.stop_reason.lower() in ("cancelled", "canceled") or cancel_ev.is_set():
+                final_status = TurnStatus.CANCELLED
+                final_agent_status = AgentStatus.INTERRUPTED
+                final_step = self._cancel_reasons.get(turn.turn_id, f"轮次 {turn.turn_id} 已打断")
+            else:
+                final_status = TurnStatus.COMPLETED
+                final_agent_status = AgentStatus.IDLE
+                final_step = f"轮次 {turn.turn_id} 已完成"
+        except asyncio.CancelledError:
+            final_status = TurnStatus.CANCELLED
+            final_agent_status = AgentStatus.INTERRUPTED
+            final_step = self._cancel_reasons.get(turn.turn_id, "回合已被取消")
+        except HubError as exc:
+            final_status, final_agent_status = TurnStatus.ERROR, AgentStatus.ERROR
+            final_step = f"配置错误: {exc.code}"
+            final_error = ErrorDetail(code=exc.code, message=exc.message, retryable=False)
+        except AcpError as exc:
+            if client is not None and self._acp_pool.get(agent_id) is client:
+                self._acp_pool.pop(agent_id, None)
+            if cancel_ev.is_set():
+                final_status = TurnStatus.CANCELLED
+                final_agent_status = AgentStatus.INTERRUPTED
+                final_step = self._cancel_reasons.get(turn.turn_id, "回合已强制打断")
+            else:
+                code = (
+                    "ACP_PROCESS_EXITED"
+                    if isinstance(exc, AcpProcessExitedError)
+                    else "ACP_START_FAILED"
+                )
+                final_status, final_agent_status = TurnStatus.ERROR, AgentStatus.ERROR
+                final_step = (
+                    "agy 进程异常退出" if code == "ACP_PROCESS_EXITED" else "ACP 协议调用失败"
+                )
+                final_error = ErrorDetail(code=code, message=str(exc), retryable=True)
+        except Exception as exc:
+            final_status, final_agent_status = TurnStatus.ERROR, AgentStatus.ERROR
+            final_step = "内部异常"
+            final_error = ErrorDetail(code="INTERNAL_ERROR", message=str(exc), retryable=True)
+        finally:
+            turn.status = final_status
+            turn.finished_at = utc_now_iso()
+            turn.duration_ms = _elapsed_ms()
+            turn.error_detail = final_error
+            for th in turn.thinking:
+                th.streaming = False
+            for tc in turn.tool_calls:
+                if tc.status == ToolCallStatus.RUNNING:
+                    tc.status = (
+                        ToolCallStatus.CANCELLED
+                        if final_status == TurnStatus.CANCELLED
+                        else ToolCallStatus.ERROR
+                    )
+
+            async with self._lock_for(agent_id):
+                if self._active_turn_ids.get(agent_id) == turn.turn_id:
+                    self._active_turn_ids.pop(agent_id, None)
+                if self._active_tasks.get(agent_id) is asyncio.current_task():
+                    self._active_tasks.pop(agent_id, None)
+                self._turn_cancel_events.pop(turn.turn_id, None)
+                self._cancel_reasons.pop(turn.turn_id, None)
+
+                if agent_id not in self._deleted_agents and self._store.get_agent(agent_id):
+                    self._store.update_turn(turn)
+                    self._store.update_agent_runtime(
+                        agent_id,
+                        status=final_agent_status,
+                        active_turn_id=None,
+                        set_active_turn_id=True,
+                        active_step=final_step,
+                        elapsed_ms=0,
+                    )
+                    ev_type = (
+                        "turn.completed"
+                        if final_status == TurnStatus.COMPLETED
+                        else (
+                            "turn.cancelled"
+                            if final_status == TurnStatus.CANCELLED
+                            else "turn.error"
+                        )
+                    )
+                    self._event_bus.publish_durable(
+                        HubEvent(
+                            type=ev_type,
+                            agent_id=agent_id,
+                            turn_id=turn.turn_id,
+                            payload={
+                                "turn": turn.model_dump(mode="json"),
+                                "agent_status": final_agent_status.value,
+                                "active_step": final_step,
+                            },
+                        )
+                    )
+
+            self._notify_turn_waiters(turn.turn_id)
+
+    def _apply_acp_update(
+        self,
+        *,
+        agent_id: str,
+        turn: Turn,
+        params: dict[str, Any],
+        elapsed_ms: int,
+        tool_starts: dict[str, float],
+        thinking_start: list[float],
+    ) -> None:
+        update = params.get("update")
+        if not isinstance(update, dict):
+            update = params
+        kind = str(update.get("sessionUpdate") or update.get("type") or "")
+        turn.duration_ms = elapsed_ms
+
+        if kind == "agent_thought_chunk":
+            delta = _extract_text_chunk(update)
+            if not delta:
+                return
+            if not turn.thinking or not turn.thinking[-1].streaming:
+                thinking_start[0] = time.monotonic()
+                block = ThinkingBlock(
+                    id=f"th_{len(turn.thinking) + 1}",
+                    summary=_summarize_thinking(delta),
+                    content=delta,
+                    streaming=True,
+                )
+                turn.thinking.append(block)
+            else:
+                block = turn.thinking[-1]
+                block.content += delta
+                block.summary = _summarize_thinking(block.content)
+                block.duration_ms = max(0, int((time.monotonic() - thinking_start[0]) * 1000))
+            self._store.update_turn(turn)
+            self._event_bus.publish_ephemeral(
+                HubEvent(
+                    type="turn.thought_delta",
+                    agent_id=agent_id,
+                    turn_id=turn.turn_id,
+                    payload={
+                        "turn_id": turn.turn_id,
+                        "thinking_id": block.id,
+                        "summary": block.summary,
+                        "delta": delta,
+                        "duration_ms": block.duration_ms,
+                        "streaming": True,
+                    },
+                )
+            )
+            return
+
+        if kind == "tool_call":
+            for th in turn.thinking:
+                th.streaming = False
+            tc_id = str(update.get("toolCallId") or f"tc_{len(turn.tool_calls) + 1}")
+            name = str(
+                update.get("title") or update.get("toolName") or update.get("kind") or "tool"
+            )
+            tool_starts[tc_id] = time.monotonic()
+            record = ToolCallRecord(
+                id=tc_id,
+                tool_name=name,
+                status=_map_acp_tool_status(update.get("status")),
+                args=_format_tool_payload(update.get("rawInput")),
+                output=_format_tool_payload(update.get("rawOutput")),
+            )
+            turn.tool_calls.append(record)
+            step = f"运行工具 {name}"
+            self._store.update_turn(turn)
+            self._store.update_agent_runtime(agent_id, active_step=step, elapsed_ms=elapsed_ms)
+            self._event_bus.publish_durable(
+                HubEvent(
+                    type="turn.tool_call",
+                    agent_id=agent_id,
+                    turn_id=turn.turn_id,
+                    payload={
+                        "turn_id": turn.turn_id,
+                        "tool_call": record.model_dump(mode="json"),
+                        "active_step": step,
+                    },
+                )
+            )
+            return
+
+        if kind == "tool_call_update":
+            tc_id = str(update.get("toolCallId") or "")
+            target = next((tc for tc in turn.tool_calls if tc.id == tc_id), None)
+            if target is None:
+                target = ToolCallRecord(
+                    id=tc_id or f"tc_{len(turn.tool_calls) + 1}",
+                    tool_name=str(update.get("title") or "tool"),
+                )
+                turn.tool_calls.append(target)
+                tool_starts.setdefault(target.id, time.monotonic())
+            if "status" in update:
+                target.status = _map_acp_tool_status(update.get("status"))
+            if update.get("rawInput") is not None:
+                target.args = _format_tool_payload(update.get("rawInput"))
+            if update.get("rawOutput") is not None:
+                target.output = _format_tool_payload(update.get("rawOutput"))
+            elif update.get("content") is not None:
+                chunk_out = _extract_text_chunk(update)
+                if chunk_out:
+                    target.output = chunk_out
+            target.duration_ms = max(
+                0, int((time.monotonic() - tool_starts.get(target.id, time.monotonic())) * 1000)
+            )
+            step = f"工具 {target.tool_name} · {target.status.value}"
+            self._store.update_turn(turn)
+            self._store.update_agent_runtime(agent_id, active_step=step, elapsed_ms=elapsed_ms)
+            self._event_bus.publish_durable(
+                HubEvent(
+                    type="turn.tool_call_update",
+                    agent_id=agent_id,
+                    turn_id=turn.turn_id,
+                    payload={
+                        "turn_id": turn.turn_id,
+                        "tool_call": target.model_dump(mode="json"),
+                        "active_step": step,
+                    },
+                )
+            )
+            return
+
+        if kind == "agent_message_chunk":
+            for th in turn.thinking:
+                th.streaming = False
+            delta = _extract_text_chunk(update)
+            if not delta:
+                return
+            turn.assistant_markdown += delta
+            self._store.update_turn(turn)
+            self._event_bus.publish_ephemeral(
+                HubEvent(
+                    type="turn.message_delta",
+                    agent_id=agent_id,
+                    turn_id=turn.turn_id,
+                    payload={"turn_id": turn.turn_id, "delta": delta},
+                )
+            )
+            return
+
+        if kind == "usage_update":
+            agent = self._store.get_agent(agent_id)
+            prev = agent.token_usage if agent is not None else TokenUsage()
+            in_tok = int(update.get("inputTokens") or 0)
+            out_tok = int(update.get("outputTokens") or 0)
+            th_tok = int(update.get("thoughtTokens") or update.get("thinkingTokens") or 0)
+            used_total = int(update.get("used") or 0)
+            if in_tok == 0 and out_tok == 0 and th_tok == 0 and used_total > 0:
+                in_tok = used_total
+            turn.token_delta.input, turn.token_delta.output, turn.token_delta.thinking = (
+                in_tok,
+                out_tok,
+                th_tok,
+            )
+            new_usage = TokenUsage(
+                input=max(prev.input, in_tok),
+                output=max(prev.output, out_tok),
+                thinking=max(prev.thinking, th_tok),
+                limit=int(update.get("size") or prev.limit or 0),
+            )
+            self._store.update_turn(turn)
+            self._store.update_agent_runtime(agent_id, token_usage=new_usage, elapsed_ms=elapsed_ms)
+            self._event_bus.publish_ephemeral(
+                HubEvent(
+                    type="turn.usage",
+                    agent_id=agent_id,
+                    turn_id=turn.turn_id,
+                    payload={
+                        "turn_id": turn.turn_id,
+                        "token_usage": new_usage.model_dump(mode="json"),
+                        "token_delta": turn.token_delta.model_dump(mode="json"),
+                    },
+                )
+            )
