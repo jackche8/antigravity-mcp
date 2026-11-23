@@ -4,9 +4,17 @@
  */
 
 export const SSE_EVENT_TYPES = Object.freeze([
+  'project.created',
+  'project.updated',
+  'project.deleted',
   'agent.created',
   'agent.updated',
   'agent.deleted',
+  'session.created',
+  'session.updated',
+  'session.activated',
+  'session.deleted',
+  'session.recreated',
   'turn.started',
   'turn.thought_delta',
   'turn.tool_call',
@@ -16,7 +24,6 @@ export const SSE_EVENT_TYPES = Object.freeze([
   'turn.completed',
   'turn.cancelled',
   'turn.error',
-  'session.recreated',
   'preset.created',
   'preset.updated',
   'preset.deleted',

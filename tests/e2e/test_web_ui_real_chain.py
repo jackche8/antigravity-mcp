@@ -1,8 +1,9 @@
-"""Real-chain Playwright browser E2E against live localhost Daemon + fake_acp.py (zero mocks).
+"""Real-chain Playwright v2 browser E2E against live localhost Daemon + fake_acp.py (zero mocks).
 
-Starts Chromium and the localhost uvicorn Daemon once per module, discovers an existing offline
-Chromium binary from ~/.cache/ms-playwright/ or system Chrome, and exercises every Phase 2
-Template A visual, state, SSE streaming, catalog, filtering, and human-intervention contract.
+Starts Chromium and the localhost uvicorn Daemon once per module using an offline local Chromium
+binary, and verifies every Phase 2 v2 MYAI studio-light visual, collapsible project tree, local FS
+browser, drag-drop, inline rename, strict dual-state Send/Stop, footer model switcher, streaming
+temp upload, multi-session history, quota/models drawer, MD/HTML/Thinking, and cleanup contract.
 """
 
 from __future__ import annotations
@@ -18,7 +19,6 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-import httpx
 import pytest
 import uvicorn
 from playwright.sync_api import Browser, Page, expect, sync_playwright
@@ -26,10 +26,19 @@ from playwright.sync_api import Browser, Page, expect, sync_playwright
 from agy_hub.api.app import create_app
 from agy_hub.config import HubConfig
 from agy_sdk.catalog import ModelCatalog
+from agy_sdk.usage import UsageClient
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 FAKE_ACP_SCRIPT = REPO_ROOT / "tests" / "helpers" / "fake_acp.py"
 REAL_WEB_DIR = REPO_ROOT / "src" / "agy_hub" / "web"
+
+_SAMPLE_USAGE_OUTPUT = (
+    "Quota:\n"
+    "Gemini Models          Weekly Limit Remaining     66%   2026-11-29 07:08 EST\n"
+    "Gemini Models          Five Hour Limit Remaining  78%   2026-11-23 09:21 EST\n"
+    "Claude and GPT models  Weekly Limit Remaining     48%   2026-11-30 00:19 EST\n"
+    "Claude and GPT models  Five Hour Limit Remaining  100%  2026-11-23 13:35 EST\n"
+)
 
 
 def discover_local_chromium_executable() -> str | None:
@@ -80,25 +89,19 @@ class _TestUvicornServer(uvicorn.Server):
 
 
 class LiveDaemonHandle:
-    """Runs real create_app() + uvicorn in a background thread; supports real stop & restart."""
+    """Runs real create_app() + uvicorn in a background thread; supports clean stop."""
 
     def __init__(self, tmp_path: Path) -> None:
         self.port = _free_port()
         self.base_url = f"http://127.0.0.1:{self.port}"
+        self.root_tmp = tmp_path
         self.data_dir = tmp_path / "hub_data"
         self.gemini_dir = tmp_path / "global_gemini"
-        self.proj_a = tmp_path / "project-alpha"
-        self.proj_long = (
-            tmp_path
-            / ("very-long-workspace-root-" + "x" * 52)
-            / "nested-subproject-for-truncation-check"
-        )
+        self.browse_parent = tmp_path / "workspaces"
+        self.proj_a = self.browse_parent / "project-alpha"
+        self.proj_b = self.browse_parent / "project-beta"
+        self.sample_upload = tmp_path / "说明附件.txt"
         self._setup_workspace()
-
-        # Optional gate to hold GET /api/meta deterministically for real loading-skeleton E2E.
-        self.meta_entered = threading.Event()
-        self.meta_release = threading.Event()
-        self.meta_release.set()
 
         self._server: _TestUvicornServer | None = None
         self._thread: threading.Thread | None = None
@@ -127,32 +130,18 @@ class LiveDaemonHandle:
             json.dumps({"mcpServers": {"ppwiki": {"command": "ppwiki", "args": []}}}),
             encoding="utf-8",
         )
-        (self.proj_a / ".mcp.json").write_text(
-            json.dumps(
-                {
-                    "mcpServers": {
-                        "local_proj_mcp": {
-                            "url": "http://127.0.0.1:4199/mcp",
-                            "headers": {"X-Local-Key": "secret-local-header"},
-                        }
-                    }
-                }
-            ),
+
+        self.proj_b.mkdir(parents=True, exist_ok=True)
+        (self.proj_b / ".mcp.json").write_text(
+            json.dumps({"mcpServers": {"local_b": {"url": "http://127.0.0.1:4199/mcp"}}}),
             encoding="utf-8",
         )
-
-        self.proj_long.mkdir(parents=True, exist_ok=True)
-        (self.proj_long / ".git").mkdir(exist_ok=True)
+        self.sample_upload.write_text("attachment-e2e-payload-2026", encoding="utf-8")
 
     def _build_model_catalog(self) -> ModelCatalog:
-        meta_entered = self.meta_entered
-        meta_release = self.meta_release
-
         def _runner(cmd: Sequence[str], _timeout: float) -> subprocess.CompletedProcess[str]:
             if "--version" in cmd:
-                return subprocess.CompletedProcess(list(cmd), 0, stdout="1.5.14\n", stderr="")
-            meta_entered.set()
-            meta_release.wait(timeout=10.0)
+                return subprocess.CompletedProcess(list(cmd), 0, stdout="1.5.15\n", stderr="")
             return subprocess.CompletedProcess(
                 list(cmd),
                 0,
@@ -164,6 +153,12 @@ class LiveDaemonHandle:
             )
 
         return ModelCatalog("agy", runner=_runner)
+
+    def _build_usage_client(self) -> UsageClient:
+        def _runner(cmd: Sequence[str], _timeout: float) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(list(cmd), 0, stdout=_SAMPLE_USAGE_OUTPUT, stderr="")
+
+        return UsageClient("agy", runner=_runner)
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -181,6 +176,7 @@ class LiveDaemonHandle:
             cfg,
             acp_command_override=[sys.executable, "-u", str(FAKE_ACP_SCRIPT)],
             model_catalog=self._build_model_catalog(),
+            usage_client=self._build_usage_client(),
             web_dir=REAL_WEB_DIR,
             heartbeat_sec=0.25,
         )
@@ -215,7 +211,7 @@ class LiveDaemonHandle:
 
 @pytest.fixture(scope="module")
 def live_daemon(tmp_path_factory: pytest.TempPathFactory) -> Iterator[LiveDaemonHandle]:
-    handle = LiveDaemonHandle(tmp_path_factory.mktemp("agy_web_e2e"))
+    handle = LiveDaemonHandle(tmp_path_factory.mktemp("agy_web_v2_e2e"))
     handle.start()
     try:
         yield handle
@@ -248,461 +244,366 @@ def _assert_no_horizontal_overflow(page: Page, label: str) -> None:
     )
 
 
-def test_web_ui_template_a_real_chain_end_to_end(
+def _assert_no_success_toast(page: Page) -> None:
+    assert page.locator("#toast").count() == 0, "Legacy #toast element must not exist"
+    assert not page.locator("#errorToast").is_visible(), (
+        "Unexpected visible #errorToast on normal flow"
+    )
+    assert page.locator("#errorToast.show").count() == 0, (
+        "Unexpected #errorToast.show on normal flow"
+    )
+
+
+def test_v2_web_console_real_chain_end_to_end(
     live_daemon: LiveDaemonHandle,
     browser: Browser,
 ) -> None:
-    """Single browser session covering AC6 + Req #2 end-to-end against real Daemon + fake_acp."""
+    """End-to-end real-chain browser verification of the complete Phase 2 v2 Web Console."""
     context = browser.new_context(viewport={"width": 1280, "height": 800})
     page = context.new_page()
 
     console_errors: list[str] = []
     page_errors: list[str] = []
-    http_errors: list[str] = []
-    failed_requests: list[str] = []
+    failed_responses: list[str] = []
     external_requests: list[str] = []
-    allow_disconnect_errors = False
-
-    def _on_console(msg: Any) -> None:
-        if msg.type == "error" and not allow_disconnect_errors:
-            console_errors.append(str(msg.text))
-
-    def _on_pageerror(err: Any) -> None:
-        page_errors.append(str(err))
+    send_payloads: list[dict[str, Any]] = []
 
     def _on_request(req: Any) -> None:
         parsed = urlparse(req.url)
         if parsed.scheme in ("http", "https") and parsed.hostname not in ("127.0.0.1", "localhost"):
             external_requests.append(req.url)
-
-    def _on_requestfailed(req: Any) -> None:
-        if not allow_disconnect_errors:
-            failed_requests.append(f"{req.method} {req.url}: {req.failure}")
+        if req.method == "POST" and parsed.path.endswith("/send"):
+            raw = req.post_data
+            if raw:
+                send_payloads.append(json.loads(raw))
 
     def _on_response(resp: Any) -> None:
-        if resp.status >= 400 and not allow_disconnect_errors:
-            http_errors.append(f"{resp.status} {resp.url}")
+        if resp.status >= 400:
+            failed_responses.append(f"{resp.status} {resp.request.method} {resp.url}")
 
-    page.on("console", _on_console)
-    page.on("pageerror", _on_pageerror)
+    page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
+    page.on("pageerror", lambda err: page_errors.append(str(err)))
     page.on("request", _on_request)
-    page.on("requestfailed", _on_requestfailed)
     page.on("response", _on_response)
 
     try:
-        with httpx.Client(base_url=live_daemon.base_url, timeout=10.0) as api:
-            # =====================================================================
-            # 1. Real Loading Skeleton State -> Empty State -> CSS Tokens -> 0-Presets
-            # =====================================================================
-            live_daemon.meta_entered.clear()
-            live_daemon.meta_release.clear()
+        # ------------------------------------------------------------------
+        # 1. Load console, verify MYAI studio-light tokens & deleted v1 controls
+        # ------------------------------------------------------------------
+        page.goto(live_daemon.base_url, wait_until="domcontentloaded")
+        expect(page.locator("#projectDropzone")).to_be_visible(timeout=5000)
+        expect(page.locator('[data-el="hub-pill"]')).not_to_contain_text("断连", timeout=5000)
 
-            page.goto(live_daemon.base_url, wait_until="domcontentloaded")
-            assert live_daemon.meta_entered.wait(timeout=5.0)
-            expect(page.locator('#workspace[data-view-mode="loading"]')).to_be_visible()
-            expect(page.locator(".skel-rail-item").first).to_be_visible()
-            expect(page.locator(".skel-composer")).to_be_visible()
+        tokens = page.evaluate(
+            """() => {
+                const cs = getComputedStyle(document.documentElement);
+                return {
+                    bgBase: cs.getPropertyValue('--bg-base').trim().toLowerCase(),
+                    accent: cs.getPropertyValue('--accent-primary').trim().toLowerCase(),
+                };
+            }"""
+        )
+        assert tokens["bgBase"] == "#f4f6f6", f"Expected --bg-base #f4f6f6, got {tokens}"
+        assert tokens["accent"] == "#0b8284", f"Expected --accent-primary #0b8284, got {tokens}"
 
-            live_daemon.meta_release.set()
-
-            expect(page.locator('#workspace[data-view-mode="empty"]')).to_be_visible()
-            expect(page.locator("#workspace")).to_contain_text("还没有正在运行的常驻 Agent")
-            expect(page.locator('[data-el="hub-status-text"]')).to_have_text("已连接")
-
-            # Verify Template A Cool-Slate CSS tokens & applied canvas background
-            tokens = page.evaluate(
-                """() => {
-                    const root = getComputedStyle(document.documentElement);
-                    return {
-                        bgCanvas: root.getPropertyValue('--bg-canvas').trim().toUpperCase(),
-                        accent: root.getPropertyValue('--accent').trim().toUpperCase(),
-                        bodyBg: getComputedStyle(document.body).backgroundColor,
-                    };
-                }"""
-            )
-            assert tokens["bgCanvas"] == "#F4F6F9"
-            assert tokens["accent"] == "#1D5B9E"
-            assert tokens["bodyBg"] == "rgb(244, 246, 249)"
-            _assert_no_horizontal_overflow(page, "desktop-empty-1280")
-
-            # Delete seeded presets via real API -> verify 0-presets empty state
-            seeded_presets = api.get("/api/presets").json()["items"]
-            for preset in seeded_presets:
-                del_resp = api.delete(f"/api/presets/{preset['preset_id']}")
-                assert del_resp.status_code == 200
-
-            page.locator('[data-action="open-presets"]').click()
-            expect(page.locator("#drawerBackdrop.open")).to_be_visible()
-            expect(page.locator("#drawerBackdrop")).to_contain_text("还没有可复用的角色预设")
-            expect(page.locator("#drawerBackdrop")).to_contain_text("共 0 个角色预设")
-            page.locator('.drawer-header [data-action="close-drawer"]').click()
-            expect(page.locator("#drawerBackdrop.open")).to_have_count(0)
-
-            # =====================================================================
-            # 2. Real Hub Disconnect Error State & Recovery (real stop -> restart)
-            # =====================================================================
-            allow_disconnect_errors = True
-            live_daemon.stop()
-
-            expect(page.locator('[data-el="hub-status-text"]')).to_have_text("连接断开")
-            expect(page.locator(".hub-dot.error")).to_be_visible()
-            expect(page.locator('#workspace[data-view-mode="error"]')).to_be_visible()
-            expect(page.locator("#workspace")).to_contain_text("本地 Hub 事件流连接异常")
-            expect(page.locator('#workspace [data-action="reconnect"]')).to_be_visible()
-
-            live_daemon.start()
-            page.locator('#workspace [data-action="reconnect"]').click()
-
-            expect(page.locator('[data-el="hub-status-text"]')).to_have_text("已连接")
-            expect(page.locator('#workspace[data-view-mode="empty"]')).to_be_visible()
-            allow_disconnect_errors = False
-
-            # =====================================================================
-            # 3. MCP-Created Agent (`MCP调用`) + limit==0 (0%, no NaN) + Live SSE Stream
-            # =====================================================================
-            r_mcp = api.post(
-                "/api/agents",
-                json={
-                    "name": "MCP 协同助手",
-                    "cwd": str(live_daemon.proj_a),
-                    "created_by": "mcp",
-                    "tools": ["read_file"],
-                },
-            )
-            assert r_mcp.status_code == 201
-            mcp_agent_id = r_mcp.json()["agent_id"]
-
-            mcp_rail_item = page.locator(f'[data-select-agent="{mcp_agent_id}"]')
-            expect(mcp_rail_item).to_be_visible()
-            expect(mcp_rail_item.locator(".origin-badge.mcp")).to_have_text("MCP调用")
-            expect(page.locator('#workspace[data-view-mode="agent"]')).to_be_visible()
-            expect(
-                page.locator('[data-region="header"] .origin-badge.mcp')
-            ).to_have_text("MCP调用")
-
-            # Verify token_usage.limit == 0 before first turn -> 0% bar width & zero NaN
-            meter_info = page.evaluate(
-                """() => {
-                    const wrap = document.querySelector('.token-meter-wrap');
-                    const fill = document.querySelector('.token-meter-wrap .meter-fill');
-                    return {
-                        text: wrap ? wrap.textContent : '',
-                        widthStyle: fill ? fill.style.width : '',
-                    };
-                }"""
-            )
-            assert "NaN" not in meter_info["text"]
-            assert "0 tokens" in meter_info["text"]
-            assert meter_info["widthStyle"] == "0%"
-
-            # Dispatch [TOOL] turn via external API -> live SSE renders thought, tool, prose, usage
-            r_send = api.post(
-                f"/api/agents/{mcp_agent_id}/send",
-                json={"prompt": "[TOOL] analyze workspace", "source": "mcp", "wait": False},
-            )
-            assert r_send.status_code == 202
-
-            turn_block = page.locator(".turn-block").first
-            expect(turn_block).to_be_visible()
-            expect(turn_block.locator(".origin-badge.mcp")).to_have_text("MCP调用")
-            expect(turn_block.locator(".assistant-prose")).to_contain_text(
-                "[gemini-4-neon-xhigh|turn=1] echo: [TOOL] analyze workspace"
+        for removed_sel in (
+            '[data-el="chk-interrupt"]',
+            '[data-el="chk-wait"]',
+            '[data-el="project-select"]',
+            ".preview-bar",
+            "#toast",
+        ):
+            assert page.locator(removed_sel).count() == 0, (
+                f"Removed v1 control present: {removed_sel}"
             )
 
-            # Thinking is expanded by default; 1st click collapses, 2nd click re-expands
-            thinking_btn = turn_block.locator("[data-toggle-thinking]").first
-            thinking_body = turn_block.locator(".trace-thinking-prose").first
-            expect(thinking_btn).to_contain_text("思考过程")
-            expect(thinking_btn).to_have_attribute("aria-expanded", "true")
-            expect(thinking_body).to_be_visible()
-            expect(thinking_body).to_contain_text("Thinking about: [TOOL] analyze workspace")
+        _assert_no_horizontal_overflow(page, "initial-desktop")
 
-            thinking_btn.click()
-            expect(thinking_btn).to_have_attribute("aria-expanded", "false")
-            expect(turn_block.locator(".trace-thinking-prose")).to_have_count(0)
+        # ------------------------------------------------------------------
+        # 2. Add Project A via Local FS Browser & Project B via file:// dropzone
+        # ------------------------------------------------------------------
+        page.locator("#projectDropzone").click()
+        fs_input = page.locator('[data-el="fs-path-input"]')
+        expect(fs_input).to_be_visible(timeout=5000)
+        fs_input.fill(str(live_daemon.browse_parent))
+        page.locator('[data-action="fs-go"]').click()
 
-            thinking_btn.click()
-            expect(thinking_btn).to_have_attribute("aria-expanded", "true")
-            expect(thinking_body).to_contain_text("Thinking about: [TOOL] analyze workspace")
+        alpha_entry = page.locator(f'[data-fs-enter="{live_daemon.proj_a.resolve()}"]')
+        expect(alpha_entry).to_be_visible(timeout=5000)
+        expect(alpha_entry).to_contain_text(".git")
+        expect(alpha_entry).to_contain_text("MCP")
+        alpha_entry.click()
+        expect(page.locator("#fsCurrentCwd")).to_have_value(
+            str(live_daemon.proj_a.resolve()), timeout=5000
+        )
+        page.locator('[data-action="fs-confirm-project"]').click()
 
-            # GFM table renders inside .md-table-wrap as table.md-table with header & body cells
-            md_table = turn_block.locator(".assistant-prose .md-table-wrap table.md-table")
-            expect(md_table).to_be_visible()
-            expect(md_table.locator("thead th")).to_have_count(3)
-            expect(md_table.locator("thead th").nth(0)).to_have_text("Module")
-            expect(md_table.locator("thead th").nth(1)).to_have_text("Status")
-            expect(md_table.locator("thead th").nth(2)).to_have_text("Notes")
-            expect(md_table.locator("tbody tr")).to_have_count(2)
-            expect(md_table.locator("tbody tr").nth(0).locator("td").nth(1)).to_contain_text("ok")
-            expect(md_table.locator("tbody tr").nth(1).locator("td").nth(0)).to_have_text("sandbox")
+        proj_a_node = page.locator(".tree-project-node").filter(has_text="project-alpha")
+        expect(proj_a_node).to_be_visible(timeout=5000)
+        proj_a_id = proj_a_node.get_attribute("data-project-node")
+        assert proj_a_id
 
-            # Fenced ```html renders in sandboxed iframe[sandbox=""] (scripts stripped) + details
-            html_card = turn_block.locator(".assistant-prose .md-html-card")
-            expect(html_card).to_be_visible()
-            html_frame = html_card.locator('iframe.md-html-frame[sandbox=""]')
-            expect(html_frame).to_be_visible()
-            srcdoc = html_frame.get_attribute("srcdoc") or ""
-            assert "HTML Preview OK" in srcdoc
-            assert "<script" not in srcdoc.lower()
+        # Drop file:// URI onto #projectDropzone to add Project B
+        page.evaluate(
+            """(uri) => {
+                const dz = document.getElementById('projectDropzone');
+                const dt = new DataTransfer();
+                dt.setData('text/uri-list', uri);
+                const ev = new DragEvent('drop', {
+                    bubbles: true, cancelable: true, dataTransfer: dt
+                });
+                dz.dispatchEvent(ev);
+            }""",
+            live_daemon.proj_b.resolve().as_uri(),
+        )
+        proj_b_node = page.locator(".tree-project-node").filter(has_text="project-beta")
+        expect(proj_b_node).to_be_visible(timeout=5000)
+        proj_b_id = proj_b_node.get_attribute("data-project-node")
+        assert proj_b_id
 
-            html_details = html_card.locator("details.md-html-source")
-            expect(html_details).to_be_visible()
-            assert html_details.get_attribute("open") is None
-            html_details.locator("summary").click()
-            assert html_details.get_attribute("open") is not None
-            expect(html_details.locator("code")).to_contain_text("HTML Preview OK")
+        # Inline rename Project A (immutable cwd preserved)
+        page.locator(f'[data-rename-project="{proj_a_id}"]').click(force=True)
+        rename_input = page.locator('[data-el="inline-rename-input"]')
+        expect(rename_input).to_be_visible(timeout=5000)
+        rename_input.fill("Alpha Workspace")
+        rename_input.press("Enter")
+        expect(page.locator(f'[data-project-node="{proj_a_id}"]')).to_contain_text(
+            "Alpha Workspace", timeout=5000
+        )
 
-            # Parent-page XSS safety: zero script execution and zero <script> inside prose
-            assert page.evaluate("() => window.__xss === undefined") is True
-            expect(turn_block.locator(".assistant-prose script")).to_have_count(0)
+        # Delete empty Project B
+        page.locator(f'[data-delete-project="{proj_b_id}"]').click(force=True)
+        expect(page.locator(f'[data-project-node="{proj_b_id}"]')).to_have_count(0, timeout=5000)
 
-            tool_btn = turn_block.locator("[data-toggle-tool]").first
-            expect(tool_btn).to_contain_text("read_file")
-            tool_btn.click()
-            expect(turn_block).to_contain_text("README.md")
-            expect(turn_block).to_contain_text("README content ok")
+        # Create Agent inside renamed Project A (+ Agent pre-binds disabled #fCwd)
+        add_btn = page.locator(
+            f'[data-project-node="{proj_a_id}"] [data-add-agent-project="{proj_a_id}"]'
+        ).first
+        add_btn.click(force=True)
+        cwd_field = page.locator("#fCwd")
+        expect(cwd_field).to_be_visible(timeout=5000)
+        expect(cwd_field).to_be_disabled()
+        expect(cwd_field).to_have_value(str(live_daemon.proj_a.resolve()))
+        page.locator("#fName").fill("V2 Primary Agent")
+        page.locator('[data-action="submit-form"]').click()
 
-            # Token usage bar updated live from usage_update (non-zero, zero NaN)
-            expect(page.locator(".token-meter-wrap")).to_contain_text("100 / 200,000")
-            assert "NaN" not in (page.locator(".token-meter-wrap").text_content() or "")
+        expect(page.locator("#composerInput")).to_be_visible(timeout=5000)
+        expect(page.locator(".tree-agent-row.active")).to_have_count(1)
+        agent_id = page.locator("#workspace").get_attribute("data-active-agent-id")
+        assert agent_id
 
-            # =====================================================================
-            # 4. Human Creates Preset & Agent via Drawer (/api/meta 14 tools + 3-source MCP)
-            # =====================================================================
-            page.locator('[data-action="open-presets"]').click()
-            page.locator('[data-action="new-preset"]').click()
-            expect(page.locator('[data-el="drawer-title"]')).to_have_text("新建角色预设")
-            expect(page.locator("[data-tool-id]")).to_have_count(14)
+        # Collapse Project A row -> active workspace agent MUST NOT change; reload persists collapse
+        page.locator(f'.tree-project-toggle[data-toggle-project="{proj_a_id}"]').click()
+        expect(page.locator(f'[data-project-row="{proj_a_id}"]')).to_have_attribute(
+            "aria-expanded", "false"
+        )
+        assert page.locator("#workspace").get_attribute("data-active-agent-id") == agent_id
 
-            page.locator("#fName").fill("人工安全预设")
-            page.locator("#fDesc").fill("从 3 源目录勾选 MCP 的人工预设")
-            page.locator("#fCwd").fill(str(live_daemon.proj_a))
-            page.locator('[data-action="refresh-catalog"]').click()
+        page.reload(wait_until="domcontentloaded")
+        expect(page.locator(f'[data-project-row="{proj_a_id}"]')).to_have_attribute(
+            "aria-expanded", "false", timeout=5000
+        )
+        assert page.locator("#workspace").get_attribute("data-active-agent-id") == agent_id
 
-            # Verify all 3 catalog sources loaded and secrets are never leaked
-            catalog_list = page.locator(".catalog-list")
-            expect(catalog_list).to_contain_text("codegraph")
-            expect(catalog_list).to_contain_text("全局")
-            expect(catalog_list).to_contain_text("ppwiki")
-            expect(catalog_list).to_contain_text("项目(AGY)")
-            expect(catalog_list).to_contain_text("local_proj_mcp")
-            expect(catalog_list).to_contain_text("项目(.mcp)")
-            expect(catalog_list).to_contain_text("ENV:GLOBAL_TOKEN")
-            assert "secret-must-not-leak" not in page.content()
-            assert "secret-local-header" not in page.content()
+        # Expand Project A back
+        page.locator(f'.tree-project-toggle[data-toggle-project="{proj_a_id}"]').click()
+        expect(page.locator(f'[data-project-row="{proj_a_id}"]')).to_have_attribute(
+            "aria-expanded", "true"
+        )
+        _assert_no_success_toast(page)
 
-            page.locator('input[data-catalog-ref="global::codegraph"]').check()
-            page.locator('input[data-catalog-ref="project_agy::ppwiki"]').check()
-            page.locator('[data-action="submit-form"]').click()
+        # ------------------------------------------------------------------
+        # 3. Composer footer model switcher & attachment upload -> path insertion
+        # ------------------------------------------------------------------
+        composer = page.locator("#composerInput")
+        composer.fill("Inspect  now")
 
-            # Presets drawer now displays the human-created preset with `人工` badge
-            expect(page.locator('[data-el="drawer-title"]')).to_have_text("角色预设管理")
-            preset_card = page.locator(".preset-item").first
-            expect(preset_card).to_contain_text("人工安全预设")
-            expect(preset_card.locator(".origin-badge.human")).to_have_text("人工")
+        model_select = page.locator("#composerModelSelect")
+        model_select.select_option("claude-opus-5-5-high")
+        expect(page.locator('[data-el="topbar-model"]')).to_have_text(
+            "claude-opus-5-5-high", timeout=5000
+        )
+        expect(composer).to_have_value("Inspect  now")
 
-            # Create Agent from that Preset via drawer
-            preset_card.locator("[data-use-preset]").click()
-            expect(page.locator('[data-el="drawer-title"]')).to_have_text("新建常驻 Agent")
-            expect(page.locator("[data-tool-id]")).to_have_count(14)
-            expect(page.locator('input[data-catalog-ref="global::codegraph"]')).to_be_checked()
-            expect(page.locator('input[data-catalog-ref="project_agy::ppwiki"]')).to_be_checked()
+        # Confirm Inspector synced model too
+        page.locator("#btnOpenInspector").click()
+        expect(page.locator('[data-inspector-model="true"]')).to_contain_text(
+            "claude-opus-5-5-high", timeout=5000
+        )
+        page.locator('[data-action="close-drawer"]').first.click()
+        _assert_no_success_toast(page)
 
-            page.locator("#fName").fill("人工审查员")
-            page.locator("#fCwd").fill(str(live_daemon.proj_a))
-            page.locator('[data-action="submit-form"]').click()
+        # Position cursor at index 8 (between "Inspect " and " now") and upload real file
+        composer.evaluate("el => { el.focus(); el.setSelectionRange(8, 8); }")
+        page.locator("#composerFileInput").set_input_files(str(live_daemon.sample_upload))
 
-            expect(page.locator("#drawerBackdrop.open")).to_have_count(0)
-            expect(page.locator(".agent-heading")).to_have_text("人工审查员")
-            expect(
-                page.locator('[data-region="header"] .origin-badge.human')
-            ).to_have_text("人工")
+        expected_upload_dir = (live_daemon.data_dir / "tmp" / "uploads" / agent_id).resolve()
+        expect(composer).to_have_value(
+            re_compile_path(expected_upload_dir, "说明附件.txt"),
+            timeout=5000,
+        )
+        draft_after_upload = composer.input_value()
+        assert draft_after_upload.startswith("Inspect ")
+        assert draft_after_upload.endswith(" now")
+        uploaded_files = list(expected_upload_dir.iterdir())
+        assert len(uploaded_files) == 1
+        assert uploaded_files[0].read_text(encoding="utf-8") == "attachment-e2e-payload-2026"
+        assert str(uploaded_files[0].resolve()) in draft_after_upload
+        _assert_no_success_toast(page)
 
-            # Verify Inspector shows attached catalog MCP refs
-            page.locator("[data-open-inspector]").click()
-            expect(page.locator("#drawerBackdrop")).to_contain_text("codegraph")
-            expect(page.locator("#drawerBackdrop")).to_contain_text("ppwiki")
-            page.locator('.drawer-header [data-action="close-drawer"]').click()
+        # ------------------------------------------------------------------
+        # 4. Shift+Enter, IME guard, Enter send (interrupt:false, wait:false),
+        #    default-expanded Thinking + GFM table + sandboxed HTML, strict Stop
+        # ------------------------------------------------------------------
+        composer.fill("[TOOL] 第一行")
+        composer.press("Shift+Enter")
+        expect(composer).to_have_value("[TOOL] 第一行\n")
+        assert page.locator(".turn-block").count() == 0
+        composer.type("第二行")
 
-            # =====================================================================
-            # 5. Long-Path Truncation, Desktop/Mobile Overflow, Origin & Project Filters
-            # =====================================================================
-            long_name = "LongWorkspaceAgent-" + "A" * 64
-            r_long = api.post(
-                "/api/agents",
-                json={
-                    "name": long_name,
-                    "cwd": str(live_daemon.proj_long),
-                    "created_by": "human",
-                    "tools": [],
-                },
-            )
-            assert r_long.status_code == 201
-            long_agent_id = r_long.json()["agent_id"]
+        # IME composing Enter MUST NOT send
+        composer.evaluate(
+            """(el) => {
+                el.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+                el.dispatchEvent(new KeyboardEvent('keydown', {
+                    key: 'Enter', bubbles: true, cancelable: true, isComposing: true
+                }));
+                el.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+            }"""
+        )
+        assert page.locator(".turn-block").count() == 0
 
-            expect(page.locator(".agent-item")).to_have_count(3)
-            page.locator(f'[data-select-agent="{long_agent_id}"]').click()
-            expect(page.locator(".agent-heading")).to_have_text(long_name)
+        # Real Enter sends with strict { interrupt: false, wait: false }
+        composer.press("Enter")
+        turn1 = page.locator(".turn-block").first
+        expect(turn1.locator(".md-table-wrap table")).to_be_visible(timeout=8000)
+        assert len(send_payloads) >= 1
+        assert send_payloads[-1]["interrupt"] is False
+        assert send_payloads[-1]["wait"] is False
 
-            # Desktop (1280x800) + Mobile (375x812) zero horizontal overflow
-            _assert_no_horizontal_overflow(page, "desktop-long-path-1280")
+        # Thinking default expanded -> 1st click collapses -> 2nd click re-expands
+        th_btn = turn1.locator("button[data-toggle-thinking]").first
+        expect(th_btn).to_have_attribute("aria-expanded", "true")
+        expect(turn1.locator(".trace-thinking-prose")).to_be_visible()
+        th_btn.click()
+        expect(th_btn).to_have_attribute("aria-expanded", "false")
+        expect(turn1.locator(".trace-thinking-prose")).to_have_count(0)
+        th_btn.click()
+        expect(th_btn).to_have_attribute("aria-expanded", "true")
+        expect(turn1.locator(".trace-thinking-prose")).to_be_visible()
 
-            page.set_viewport_size({"width": 375, "height": 812})
-            _assert_no_horizontal_overflow(page, "mobile-375")
-            page.locator('[data-action="toggle-rail"]').click()
-            expect(page.locator("#rail.mobile-open")).to_be_visible()
-            _assert_no_horizontal_overflow(page, "mobile-rail-open-375")
-            page.keyboard.press("Escape")
-            expect(page.locator("#rail.mobile-open")).to_have_count(0)
-            page.set_viewport_size({"width": 1280, "height": 800})
+        # GFM table + sandboxed HTML iframe + zero XSS execution
+        expect(turn1.locator(".md-table-wrap table del")).to_have_text("old")
+        expect(turn1.locator(".md-table-wrap table strong")).to_have_text("ok")
+        iframe = turn1.locator("iframe.md-html-frame")
+        expect(iframe).to_be_visible()
+        assert iframe.get_attribute("sandbox") == ""
+        srcdoc = iframe.get_attribute("srcdoc") or ""
+        assert "HTML Preview OK" in srcdoc and "<script" not in srcdoc.lower()
+        expect(turn1.locator("details.md-html-source")).to_be_visible()
+        assert page.evaluate("() => window.__xss === undefined") is True
 
-            # Origin filters: MCP调用 / 人工 / 全部
-            page.locator('[data-origin-filter="mcp"]').click()
-            expect(page.locator(".agent-item")).to_have_count(1)
-            expect(page.locator(".agent-item").first).to_contain_text("MCP 协同助手")
+        # Breadcrumb auto-titled from turn 1 prompt
+        expect(page.locator("#btnOpenHistory")).to_contain_text("[TOOL] 第一行", timeout=5000)
+        _assert_no_success_toast(page)
 
-            page.locator('[data-origin-filter="human"]').click()
-            expect(page.locator(".agent-item")).to_have_count(2)
+        # Strict dual-state Send <-> Stop on [HOLD] turn
+        composer.fill("[HOLD] pause for stop check")
+        composer.press("Enter")
+        expect(page.locator("#btnStop")).to_be_visible(timeout=5000)
+        expect(page.locator("#btnSend")).to_have_count(0)
+        expect(composer).to_be_disabled()
+        expect(model_select).to_be_disabled()
+        expect(page.locator("#btnAttachFile")).to_be_disabled()
 
-            page.locator('[data-origin-filter="all"]').click()
-            expect(page.locator(".agent-item")).to_have_count(3)
+        page.locator("#btnStop").click()
+        expect(page.locator("#btnSend")).to_be_visible(timeout=5000)
+        expect(page.locator("#btnStop")).to_have_count(0)
+        expect(composer).to_be_enabled()
+        expect(model_select).to_be_enabled()
+        expect(page.locator("#btnAttachFile")).to_be_enabled()
+        _assert_no_success_toast(page)
 
-            # Project (cwd) filter
-            page.locator('[data-el="project-select"]').select_option(
-                str(live_daemon.proj_long.resolve())
-            )
-            expect(page.locator(".agent-item")).to_have_count(1)
-            expect(page.locator(".agent-item").first).to_contain_text(long_name)
+        # ------------------------------------------------------------------
+        # 5. Multi-session History Drawer & Quota/Models Drawer
+        # ------------------------------------------------------------------
+        page.locator("#btnNewSession").click()
+        expect(page.locator(".turn-block")).to_have_count(0, timeout=5000)
+        expect(page.locator("#btnOpenHistory")).to_contain_text("新对话", timeout=5000)
+        ses2_id = page.locator("#workspace").get_attribute("data-active-session-id")
+        assert ses2_id
 
-            page.locator('[data-el="project-select"]').select_option("ALL")
-            expect(page.locator(".agent-item")).to_have_count(3)
+        composer.fill("session two unique keyword")
+        composer.press("Enter")
+        expect(page.locator(".turn-block")).to_have_count(1, timeout=8000)
+        expect(page.locator(".turn-block .assistant-prose")).to_contain_text(
+            "session two unique keyword", timeout=8000
+        )
 
-            # =====================================================================
-            # 6. Human Live Interventions: Interrupt & Send, Cancel, Retry ([CRASH])
-            # =====================================================================
-            page.locator(f'[data-select-agent="{mcp_agent_id}"]').click()
-            expect(page.locator(".agent-heading")).to_have_text("MCP 协同助手")
+        # Open History drawer, search Session 1 keyword, switch back to Session 1
+        page.locator("#btnOpenHistory").click()
+        hist_search = page.locator('[data-el="history-search"]')
+        expect(hist_search).to_be_visible(timeout=5000)
+        hist_search.fill("第一行")
+        ses1_btn = page.locator("button[data-switch-session]").filter(has_text="第一行").first
+        expect(ses1_btn).to_be_visible(timeout=5000)
+        ses1_btn.click()
 
-            # 6a. Interrupt & Send (default interrupt=true cancels running [HOLD] turn)
-            r_hold1 = api.post(
-                f"/api/agents/{mcp_agent_id}/send",
-                json={"prompt": "[HOLD] slow mcp work", "source": "mcp", "wait": False},
-            )
-            assert r_hold1.status_code == 202
-            expect(
-                page.locator('[data-region="header"] .status-badge.running')
-            ).to_have_text("运行中")
-            # Live in-flight ephemeral thought_delta + running tool_call visible BEFORE turn ends
-            holding_turn = page.locator(".turn-block").last
-            expect(holding_turn).to_contain_text("Holding turn until cancelled")
-            expect(holding_turn).to_contain_text("run_command")
-            expect(page.locator('[data-el="chk-interrupt"]')).to_be_checked()
-            expect(page.locator('[data-action="send-message"]')).to_contain_text("打断并发送")
+        expect(page.locator(".turn-block")).to_have_count(2, timeout=5000)
+        assert page.locator("#workspace").get_attribute("data-active-session-id") != ses2_id
 
-            page.locator('[data-el="composer-input"]').fill("human takeover prompt")
-            page.locator('[data-action="send-message"]').click()
+        # Re-open History drawer & delete inactive Session 2
+        page.locator("#btnOpenHistory").click()
+        expect(page.locator(f'[data-ask-delete-session="{ses2_id}"]')).to_be_visible(timeout=5000)
+        page.locator(f'[data-ask-delete-session="{ses2_id}"]').click()
+        page.locator(f'[data-confirm-delete-session="{ses2_id}"]').click()
+        expect(page.locator(f'[data-switch-session="{ses2_id}"]')).to_have_count(0, timeout=5000)
+        page.locator('[data-action="close-drawer"]').first.click()
 
-            expect(page.locator(".interrupted-note").first).to_be_visible()
-            last_turn = page.locator(".turn-block").last
-            expect(last_turn.locator(".origin-badge.human")).to_have_text("人工")
-            expect(last_turn.locator(".assistant-prose")).to_contain_text(
-                "echo: human takeover prompt"
-            )
-            expect(
-                page.locator('[data-region="header"] .status-badge.idle')
-            ).to_have_text("空闲")
+        # Quota & Models drawer: bars, refresh, and "切当前 Agent"
+        page.locator("#btnOpenQuota").click()
+        expect(page.locator(".quota-card")).to_have_count(2, timeout=5000)
+        expect(page.locator(".drawer-body")).to_contain_text("78%")
+        expect(page.locator(".drawer-body")).to_contain_text("66%")
+        page.locator('[data-action="refresh-quota"]').click()
+        page.locator('[data-action="refresh-models"]').click()
+        switch_btn = page.locator('[data-switch-agent-model="gemini-4-neon-xhigh"]')
+        expect(switch_btn).to_be_enabled(timeout=5000)
+        switch_btn.click()
+        expect(page.locator('[data-el="topbar-model"]')).to_have_text(
+            "gemini-4-neon-xhigh", timeout=5000
+        )
+        expect(model_select).to_have_value("gemini-4-neon-xhigh")
+        page.locator('[data-action="close-drawer"]').first.click()
+        _assert_no_success_toast(page)
 
-            # 6b. Cancel button (`立即打断`) cancels active [HOLD] turn -> `已打断`
-            r_hold2 = api.post(
-                f"/api/agents/{mcp_agent_id}/send",
-                json={"prompt": "[HOLD] cancel via ui", "source": "mcp", "wait": False},
-            )
-            assert r_hold2.status_code == 202
-            cancel_btn = page.locator(
-                f'[data-region="header"] [data-cancel-agent="{mcp_agent_id}"]'
-            )
-            expect(cancel_btn).to_be_visible()
-            cancel_btn.click()
+        # ------------------------------------------------------------------
+        # 6. Responsive 1280x800 & 375x812 zero-overflow + delete cleans uploads
+        # ------------------------------------------------------------------
+        _assert_no_horizontal_overflow(page, "desktop-1280x800")
+        page.set_viewport_size({"width": 375, "height": 812})
+        _assert_no_horizontal_overflow(page, "mobile-375x812")
+        page.set_viewport_size({"width": 1280, "height": 800})
 
-            expect(
-                page.locator('[data-region="header"] .status-badge.interrupted')
-            ).to_have_text("已打断")
+        # Two-step delete Agent in Inspector -> uploads directory removed on disk!
+        page.locator("#btnOpenInspector").click()
+        page.locator(f'[data-ask-delete-agent="{agent_id}"]').click()
+        page.locator(f'[data-confirm-delete-agent="{agent_id}"]').click()
+        expect(page.locator(f'[data-select-agent="{agent_id}"]')).to_have_count(0, timeout=5000)
+        assert not expected_upload_dir.exists(), (
+            f"Upload directory not cleaned after agent deletion: {expected_upload_dir}"
+        )
 
-            # 6c. Retry on errored turn ([CRASH] -> inline error box -> `重试本轮`)
-            r_crash = api.post(
-                f"/api/agents/{mcp_agent_id}/send",
-                json={"prompt": "[CRASH] fatal test", "source": "mcp", "wait": False},
-            )
-            assert r_crash.status_code == 202
-            expect(page.locator(".inline-error-box").last).to_contain_text("ACP_PROCESS_EXITED")
-            retry_btn = page.locator("[data-retry-turn]").last
-            expect(retry_btn).to_be_visible()
-            turns_before_retry = page.locator(".turn-block").count()
-
-            retry_btn.click()
-            expect(page.locator(".turn-block")).to_have_count(turns_before_retry + 1)
-            retried_turn = page.locator(".turn-block").last
-            expect(retried_turn.locator(".origin-badge.human")).to_have_text("人工")
-            expect(retried_turn.locator(".inline-error-box")).to_contain_text("ACP_PROCESS_EXITED")
-
-            # =====================================================================
-            # 7. Edit (`cwd` readonly/disabled), Clone, Close/Reopen, Two-step Delete
-            # =====================================================================
-            human_agent_item = page.locator(".agent-item", has_text="人工审查员")
-            human_agent_item.click()
-            expect(page.locator(".agent-heading")).to_have_text("人工审查员")
-
-            # Edit drawer: cwd MUST be readonly & disabled
-            page.locator("[data-open-inspector]").click()
-            page.locator("[data-edit-agent]").click()
-            expect(page.locator('[data-el="drawer-title"]')).to_have_text("编辑 Agent 配置")
-            cwd_input = page.locator("#fCwd")
-            expect(cwd_input).to_be_disabled()
-            assert cwd_input.get_attribute("readonly") is not None
-
-            page.locator("#fName").fill("人工审查员-已编辑")
-            page.locator('[data-action="submit-form"]').click()
-            expect(page.locator("#drawerBackdrop.open")).to_have_count(0)
-            expect(page.locator(".agent-heading")).to_have_text("人工审查员-已编辑")
-
-            # Clone
-            page.locator("[data-open-inspector]").click()
-            page.locator("[data-clone-agent]").click()
-            expect(page.locator("#drawerBackdrop.open")).to_have_count(0)
-            expect(page.locator(".agent-item")).to_have_count(4)
-
-            # Close -> `.closed-banner` + disabled composer -> Reopen
-            page.locator("[data-open-inspector]").click()
-            page.locator("#drawerBackdrop [data-close-agent]").click()
-            page.keyboard.press("Escape")
-            expect(page.locator(".closed-banner")).to_be_visible()
-            expect(page.locator(".closed-banner")).to_contain_text("409 AGENT_CLOSED")
-            expect(
-                page.locator('[data-region="header"] .status-badge.closed')
-            ).to_have_text("已关闭")
-            expect(page.locator('[data-el="composer-input"]')).to_be_disabled()
-
-            page.locator(".closed-banner [data-reopen-agent]").click()
-            expect(page.locator(".closed-banner")).to_have_count(0)
-            expect(
-                page.locator('[data-region="header"] .status-badge.idle')
-            ).to_have_text("空闲")
-            expect(page.locator('[data-el="composer-input"]')).to_be_enabled()
-
-            # Two-step Delete -> live removal from rail
-            page.locator("[data-open-inspector]").click()
-            page.locator("[data-ask-delete-agent]").click()
-            expect(page.locator(".confirm-strip")).to_be_visible()
-            expect(page.locator(".confirm-strip")).to_contain_text("确认永久删除该 Agent")
-            page.locator("[data-confirm-delete-agent]").click()
-            expect(page.locator("#drawerBackdrop.open")).to_have_count(0)
-            expect(page.locator(".agent-item")).to_have_count(3)
-
-        assert external_requests == [], f"External CDN requests detected: {external_requests}"
-        assert page_errors == [], f"Uncaught page errors: {page_errors}"
+        _assert_no_success_toast(page)
         assert console_errors == [], f"Console errors: {console_errors}"
-        assert http_errors == [], f"Unexpected HTTP >=400 errors: {http_errors}"
-        assert failed_requests == [], f"Failed requests: {failed_requests}"
+        assert page_errors == [], f"Uncaught page errors: {page_errors}"
+        assert failed_responses == [], f"Unexpected HTTP >= 400: {failed_responses}"
+        assert external_requests == [], f"Unexpected external CDN requests: {external_requests}"
     finally:
-        page.close()
         context.close()
+
+
+def re_compile_path(upload_dir: Path, suffix_name: str) -> Any:
+    import re
+
+    return re.compile(re.escape(str(upload_dir)) + r"/\d+_[0-9a-f]{6}_" + re.escape(suffix_name))

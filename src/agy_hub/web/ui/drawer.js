@@ -1,9 +1,30 @@
 /**
- * Pure UI component: Right slide-over drawer (Inspector, Create/Edit Agent, Presets).
- * Fully driven by authoritative `state.meta` and `state.mcpCatalog` — zero hardcoded models/tools.
- * No network or stream code.
+ * Pure UI component: Right slide-over drawer.
+ * Handles Inspector, Create/Edit Agent, Presets CRUD, and delegates
+ * History (`drawer_history.js`), Quota & Models (`drawer_quota.js`),
+ * and Local FS Browser (`drawer_fs.js`) to dedicated lean sub-drawers.
+ * Zero network calls, zero localStorage access, zero hardcoded models/tools.
  */
 
+import {
+  handleFsDrawerClick,
+  handleFsDrawerInput,
+  handleFsDrawerKeydown,
+  renderFsDrawerBody,
+  renderFsDrawerFooter,
+} from './drawer_fs.js';
+import {
+  handleHistoryDrawerClick,
+  handleHistoryDrawerInput,
+  renderHistoryDrawerBody,
+  renderHistoryDrawerFooter,
+} from './drawer_history.js';
+import {
+  handleQuotaDrawerClick,
+  handleQuotaDrawerInput,
+  renderQuotaDrawerBody,
+  renderQuotaDrawerFooter,
+} from './drawer_quota.js';
 import {
   ICONS,
   renderMcpSourceBadge,
@@ -108,6 +129,12 @@ export function parseKeyValueLines(raw, allowColon = false) {
   return Object.keys(out).length > 0 ? out : null;
 }
 
+function extractProjectCwd(item) {
+  if (!item) return '';
+  if (typeof item === 'string') return item.trim();
+  return String(item.cwd || '').trim();
+}
+
 function buildCustomMcpInputs(rawServers) {
   const result = [];
   for (const srv of rawServers || []) {
@@ -123,7 +150,9 @@ function buildCustomMcpInputs(rawServers) {
     if (transport === 'http') {
       const url = String(srv.url || '').trim();
       if (!url || (!url.startsWith('http://') && !url.startsWith('https://'))) {
-        return { error: `自定义 MCP「${name}」为 http 模式，请填写以 http:// 或 https:// 开头的地址。` };
+        return {
+          error: `自定义 MCP「${name}」为 http 模式，请填写以 http:// 或 https:// 开头的地址。`,
+        };
       }
       item.url = url;
       const headers = parseKeyValueLines(srv.headers_text, true);
@@ -191,7 +220,6 @@ function renderInspectorBody(agent, drawer) {
       arguments: {
         agent_id: agent.agent_id,
         prompt: '继续当前任务并回报进展',
-        interrupt: true,
         wait: false,
       },
     },
@@ -216,9 +244,9 @@ function renderInspectorBody(agent, drawer) {
       </div>
 
       <div class="kv-row">
-        <span class="kv-key">模型、预设与会话 ID</span>
-        <span class="kv-val mono">${esc(agent.model)} · ${esc(agent.preset_name || '自定义')}</span>
-        <span class="field-hint mono">conversation_id: ${esc(agent.conversation_id || '尚未初始化')}</span>
+        <span class="kv-key">当前模型、预设与会话 ID</span>
+        <span class="kv-val mono" data-inspector-model="true">${esc(agent.model)} · ${esc(agent.preset_name || '自定义')}</span>
+        <span class="field-hint mono">session: ${esc(agent.active_session_id || agent.conversation_id || '尚未初始化')}</span>
       </div>
 
       <div class="kv-row">
@@ -330,7 +358,13 @@ function renderInspectorFooter(agent) {
         ${ICONS.trash}<span>删除</span>
       </button>
     </div>
-    <button class="btn btn-primary btn-sm" data-edit-agent="${esc(agent.agent_id)}" type="button">
+    <button
+      class="btn btn-primary btn-sm"
+      data-edit-agent="${esc(agent.agent_id)}"
+      type="button"
+      title="${isClosed ? '已关闭的 Agent 需先重新激活才可编辑配置' : '编辑 Agent 配置'}"
+      ${isClosed ? 'disabled' : ''}
+    >
       编辑配置
     </button>
   `;
@@ -498,12 +532,23 @@ function renderEntityFormBody(state) {
   const form = drawer.form || {};
   const isPreset = drawer.type === 'preset-form';
   const isEdit = drawer.type === 'edit';
+  const lockCwd = isEdit || Boolean(drawer.lockCwd);
 
-  const models = Array.isArray(meta?.models) ? meta.models : [];
+  const models = Array.isArray(state.modelsCatalog?.data?.models)
+    ? state.modelsCatalog.data.models
+    : Array.isArray(meta?.models)
+      ? meta.models
+      : [];
   const builtinTools = Array.isArray(meta?.builtin_tools) ? meta.builtin_tools : [];
-  const toolProfiles = meta?.tool_profiles && typeof meta.tool_profiles === 'object' ? meta.tool_profiles : {};
+  const toolProfiles =
+    meta?.tool_profiles && typeof meta.tool_profiles === 'object' ? meta.tool_profiles : {};
   const knownProjects = Array.from(
-    new Set([...(meta?.known_projects || []), ...(state.projects || [])].filter(Boolean)),
+    new Set(
+      [
+        ...(state.projects || []).map(extractProjectCwd),
+        ...(meta?.known_projects || []).map(extractProjectCwd),
+      ].filter(Boolean),
+    ),
   );
 
   const selectedTools = Array.isArray(form.tools) ? form.tools : [];
@@ -521,7 +566,9 @@ function renderEntityFormBody(state) {
 
   const formErrorText =
     drawer.validationError ||
-    (drawer.error ? `${drawer.error.code ? `[${drawer.error.code}] ` : ''}${drawer.error.message || '提交失败'}` : '');
+    (drawer.error
+      ? `${drawer.error.code ? `[${drawer.error.code}] ` : ''}${drawer.error.message || '提交失败'}`
+      : '');
 
   return `
     ${
@@ -574,7 +621,7 @@ function renderEntityFormBody(state) {
               : models
                   .map(
                     (m) =>
-                      `<option value="${esc(m.id)}" ${currentModel === m.id ? 'selected' : ''}>${esc(m.label)}${m.is_default ? ' · 默认' : ''}</option>`,
+                      `<option value="${esc(m.id)}" ${currentModel === m.id ? 'selected' : ''}>${esc(m.label || m.id)}${m.is_default ? ' · 默认' : ''}</option>`,
                   )
                   .join('')
           }
@@ -617,25 +664,27 @@ function renderEntityFormBody(state) {
         : `
       <div class="field-group">
         <label class="field-label" for="fCwd">
-          <span>项目工作目录 (cwd) ${isEdit ? '' : '*'}</span>
-          <span class="field-hint">${isEdit ? '创建后不可修改' : '隔离上下文'}</span>
+          <span>项目工作目录 (cwd) ${lockCwd ? '' : '*'}</span>
+          <span class="field-hint">${isEdit ? '创建后不可修改' : drawer.lockCwd ? '已随项目锁定' : '隔离上下文'}</span>
         </label>
         <input
-          class="input-control mono ${isEdit ? 'input-readonly' : ''}"
+          class="input-control mono ${lockCwd ? 'input-readonly' : ''}"
           id="fCwd"
           data-field-key="cwd"
           value="${esc(form.cwd || '')}"
           placeholder="/home/user/project"
-          ${isEdit ? 'readonly disabled' : ''}
+          ${lockCwd ? 'readonly disabled' : ''}
         />
         ${
           isEdit
             ? `<span class="field-hint">${ICONS.lock} 工作目录创建后不可更改；如需切换到其他项目目录，请使用「克隆」功能。</span>`
-            : knownProjects.length > 0
-              ? `<div class="tool-presets-row">${knownProjects
-                  .map((p) => `<button class="chip-btn" type="button" data-pick-cwd="${esc(p)}" title="${esc(p)}">${esc(shortProjectName(p))}</button>`)
-                  .join('')}</div>`
-              : ''
+            : drawer.lockCwd
+              ? `<span class="field-hint">${ICONS.lock} 已绑定至目标项目目录。</span>`
+              : knownProjects.length > 0
+                ? `<div class="tool-presets-row">${knownProjects
+                    .map((p) => `<button class="chip-btn" type="button" data-pick-cwd="${esc(p)}" title="${esc(p)}">${esc(shortProjectName(p))}</button>`)
+                    .join('')}</div>`
+                : ''
         }
       </div>
     `
@@ -898,8 +947,11 @@ function mountDrawerShell(backdropEl) {
   backdropEl.innerHTML = `
     <div class="drawer-panel">
       <div class="drawer-header">
-        <h2 class="drawer-title" data-el="drawer-title">详情</h2>
-        <button class="btn btn-ghost btn-sm" data-action="close-drawer" type="button" aria-label="关闭抽屉">
+        <div class="drawer-header-text">
+          <h2 class="drawer-title truncate" data-el="drawer-title">详情</h2>
+          <div class="drawer-subtitle truncate" data-el="drawer-subtitle"></div>
+        </div>
+        <button class="icon-btn" data-action="close-drawer" type="button" aria-label="关闭抽屉">
           ${ICONS.close}
         </button>
       </div>
@@ -925,6 +977,13 @@ function mountDrawerShell(backdropEl) {
       callbacks.onClose?.();
       return;
     }
+
+    // Sub-drawer click delegation
+    const drawerType = state.drawer?.type;
+    if (drawerType === 'history' && handleHistoryDrawerClick(btn, state, callbacks)) return;
+    if (drawerType === 'quota' && handleQuotaDrawerClick(btn, state, callbacks)) return;
+    if (drawerType === 'fs-browser' && handleFsDrawerClick(btn, state, callbacks)) return;
+
     if (btn.dataset.copyText !== undefined) {
       callbacks.onCopyText?.(btn.dataset.copyText, btn.dataset.copyLabel || '内容');
       return;
@@ -1033,9 +1092,15 @@ function mountDrawerShell(backdropEl) {
     const ctx = mountedCtx.get(backdropEl);
     if (!ctx) return;
     const { state, callbacks } = ctx;
+    const el = event.target;
+    const drawerType = state.drawer?.type;
+
+    if (drawerType === 'history' && handleHistoryDrawerInput(el, state, callbacks)) return;
+    if (drawerType === 'quota' && handleQuotaDrawerInput(el, state, callbacks)) return;
+    if (drawerType === 'fs-browser' && handleFsDrawerInput(el, state, callbacks)) return;
+
     const form = state.drawer?.form;
     if (!form) return;
-    const el = event.target;
 
     if (el.id === 'fName') {
       callbacks.onFormChange?.({ name: el.value }, { rerender: false });
@@ -1061,6 +1126,18 @@ function mountDrawerShell(backdropEl) {
         list[idx][field] = el.value;
         callbacks.onFormChange?.({ mcp_servers: list }, { rerender: false });
       }
+    }
+  });
+
+  backdropEl.addEventListener('keydown', (event) => {
+    const ctx = mountedCtx.get(backdropEl);
+    if (!ctx) return;
+    const { state, callbacks } = ctx;
+    if (state.drawer?.type === 'fs-browser' && handleFsDrawerKeydown(event, state, callbacks)) {
+      return;
+    }
+    if (event.key === 'Escape') {
+      callbacks.onClose?.();
     }
   });
 
@@ -1182,22 +1259,43 @@ export function renderDrawer(backdropEl, state, callbacks = {}) {
 
   const focusSnapshot = captureFocusSnapshot(backdropEl);
   const titleEl = backdropEl.querySelector('[data-el="drawer-title"]');
+  const subtitleEl = backdropEl.querySelector('[data-el="drawer-subtitle"]');
   const bodyEl = backdropEl.querySelector('[data-el="drawer-body"]');
   const footerEl = backdropEl.querySelector('[data-el="drawer-footer"]');
   const prevScrollTop = bodyEl ? bodyEl.scrollTop : 0;
 
-  if (drawer.type === 'inspector') {
+  let subtitle = '';
+
+  if (drawer.type === 'history') {
+    const agent = state.agent;
+    titleEl.textContent = '历史对话（Hub 独立库）';
+    subtitle = agent ? `${agent.name} · ${agent.cwd}` : '';
+    bodyEl.innerHTML = renderHistoryDrawerBody(state);
+    footerEl.innerHTML = renderHistoryDrawerFooter(state);
+  } else if (drawer.type === 'quota') {
+    titleEl.textContent = '账号额度与可用模型';
+    subtitle = '实时查询本机 agy 账号额度桶与可用模型目录';
+    bodyEl.innerHTML = renderQuotaDrawerBody(state);
+    footerEl.innerHTML = renderQuotaDrawerFooter(state);
+  } else if (drawer.type === 'fs-browser') {
+    titleEl.textContent = '添加本地项目目录';
+    subtitle = '浏览本地文件夹并绑定到持久化项目树';
+    bodyEl.innerHTML = renderFsDrawerBody(state);
+    footerEl.innerHTML = renderFsDrawerFooter(state);
+  } else if (drawer.type === 'inspector') {
     const agent = state.agent;
     if (!agent) {
       backdropEl.classList.remove('open');
       return;
     }
     titleEl.textContent = 'Agent 配置与控制';
+    subtitle = `${agent.agent_id} · ${agent.model}`;
     bodyEl.innerHTML = renderInspectorBody(agent, drawer);
     footerEl.innerHTML = renderInspectorFooter(agent);
   } else if (drawer.type === 'presets') {
     const presets = state.presets || [];
     titleEl.textContent = '角色预设管理';
+    subtitle = 'MCP 调用与人工控制台共用同一套角色预设目录';
     bodyEl.innerHTML = renderPresetsBody(presets, drawer);
     footerEl.innerHTML =
       presets.length === 0
@@ -1221,12 +1319,20 @@ export function renderDrawer(backdropEl, state, callbacks = {}) {
         : '新建角色预设'
       : isEdit
         ? '编辑 Agent 配置'
-        : '新建常驻 Agent';
+        : drawer.lockCwd && drawer.projectName
+          ? `在「${drawer.projectName}」下新建 Agent`
+          : '新建常驻 Agent';
+    subtitle = drawer.lockCwd && drawer.form?.cwd ? `已绑定项目目录：${drawer.form.cwd}` : '';
     bodyEl.innerHTML = renderEntityFormBody(state);
     footerEl.innerHTML = `
-      <button class="btn btn-outline" data-action="close-drawer" type="button" ${submitting ? 'disabled' : ''}>取消</button>
-      <button class="btn btn-primary" data-action="submit-form" type="button" ${submitting ? 'disabled' : ''}>${esc(submitLabel)}</button>
+      <button class="btn btn-outline btn-sm" data-action="close-drawer" type="button" ${submitting ? 'disabled' : ''}>取消</button>
+      <button class="btn btn-primary btn-sm" data-action="submit-form" type="button" ${submitting ? 'disabled' : ''}>${esc(submitLabel)}</button>
     `;
+  }
+
+  if (subtitleEl) {
+    subtitleEl.textContent = subtitle;
+    subtitleEl.hidden = !subtitle;
   }
 
   backdropEl.classList.add('open');

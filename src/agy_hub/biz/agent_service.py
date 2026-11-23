@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from agy_hub.logic.event_bus import EventBus
+from agy_hub.logic.migrations import derive_session_title
 from agy_hub.logic.models import (
     AgentDetail,
     AgentListResponse,
@@ -49,6 +50,7 @@ from agy_hub.logic.sdk_adapter import (
     sdk_catalog_ref_to_hub,
 )
 from agy_hub.logic.sqlite_store import AgentRecordWithSecrets, SQLiteStore
+from agy_hub.logic.upload_store import UploadStore
 from agy_sdk.acp_client import AcpClient, parse_acp_update
 from agy_sdk.catalog import DEFAULT_AGENT_TOOLS, DEFAULT_MODEL, validate_builtin_tools
 from agy_sdk.errors import AcpError, AcpProcessExitedError, AcpRpcError, AgySdkError
@@ -58,6 +60,7 @@ from agy_sdk.profile_store import ProfileStore
 _TERMINAL_TURN_STATUSES: frozenset[TurnStatus] = frozenset(
     {TurnStatus.COMPLETED, TurnStatus.CANCELLED, TurnStatus.ERROR}
 )
+_AUTO_TITLE_PLACEHOLDERS: frozenset[str] = frozenset({"新对话", "初始会话"})
 
 
 @dataclass(frozen=True)
@@ -104,6 +107,7 @@ class AgentService:
         cancel_grace_timeout_sec: float = 5.0,
         terminate_grace_sec: float = 2.0,
         acp_command_override: Sequence[str] | None = None,
+        upload_store: UploadStore | None = None,
     ) -> None:
         self._store = store
         self._profile_store = profile_store
@@ -116,6 +120,7 @@ class AgentService:
         self._acp_command_override = (
             list(acp_command_override) if acp_command_override is not None else None
         )
+        self._upload_store = upload_store
 
         # Short-hold per-agent lock: NEVER held across session/prompt, cancel wait, or wait_for_turn
         self._agent_locks: dict[str, asyncio.Lock] = {}
@@ -138,6 +143,55 @@ class AgentService:
             lock = asyncio.Lock()
             self._agent_locks[agent_id] = lock
         return lock
+
+    # ------------------------------------------------------------------
+    # Single-Lock / Single-Pool Cross-Service Coordination Primitives
+    # ------------------------------------------------------------------
+
+    def agent_lock(self, agent_id: str) -> asyncio.Lock:
+        """Return the shared per-agent short-hold lock owned by AgentService."""
+        return self._lock_for(agent_id)
+
+    def assert_not_running_locked(self, agent_id: str) -> AgentSummary:
+        """Verify agent exists (not deleted) and is not running; call under agent_lock."""
+        cur = self._require_record(agent_id).summary
+        has_live_task = (
+            agent_id in self._active_tasks and not self._active_tasks[agent_id].done()
+        )
+        if cur.status == AgentStatus.RUNNING or has_live_task:
+            raise HubError(
+                "AGENT_BUSY",
+                f"Agent '{agent_id}' is running turn '{cur.active_turn_id}'; cancel first.",
+                status_code=409,
+                details={"agent_id": agent_id, "active_turn_id": cur.active_turn_id},
+            )
+        return cur
+
+    def assert_idle_and_open_locked(self, agent_id: str) -> AgentSummary:
+        """Verify agent exists, is not CLOSED, and is not RUNNING; call under agent_lock."""
+        cur = self._require_record(agent_id).summary
+        if cur.status == AgentStatus.CLOSED:
+            raise HubError(
+                "AGENT_CLOSED",
+                f"Agent '{agent_id}' is closed. Reopen it before performing this action.",
+                status_code=409,
+                details={"agent_id": agent_id},
+            )
+        has_live_task = (
+            agent_id in self._active_tasks and not self._active_tasks[agent_id].done()
+        )
+        if cur.status == AgentStatus.RUNNING or has_live_task:
+            raise HubError(
+                "AGENT_BUSY",
+                f"Agent '{agent_id}' is running turn '{cur.active_turn_id}'; cancel first.",
+                status_code=409,
+                details={"agent_id": agent_id, "active_turn_id": cur.active_turn_id},
+            )
+        return cur
+
+    def pop_live_client_locked(self, agent_id: str) -> AcpClient | None:
+        """Evict live ACP client from pool under lock; caller MUST close() outside lock."""
+        return self._acp_pool.pop(agent_id, None)
 
     def _require_record(self, agent_id: str) -> AgentRecordWithSecrets:
         rec = (
@@ -248,12 +302,15 @@ class AgentService:
     def list_agents(
         self,
         *,
+        project_id: str | None = None,
         cwd: str | None = None,
         status: AgentStatus | None = None,
         created_by: Origin | None = None,
         q: str | None = None,
     ) -> AgentListResponse:
-        items = self._store.list_agents(cwd=cwd, status=status, created_by=created_by, q=q)
+        items = self._store.list_agents(
+            project_id=project_id, cwd=cwd, status=status, created_by=created_by, q=q
+        )
         return AgentListResponse(
             items=items, projects=self._store.list_known_projects(), total=len(items)
         )
@@ -261,17 +318,57 @@ class AgentService:
     def list_known_projects(self) -> list[str]:
         return self._store.list_known_projects()
 
+    def _build_agent_detail(
+        self,
+        summary: AgentSummary,
+        *,
+        session_id: str | None = None,
+        include_turns: bool = True,
+        turn_limit: int = 50,
+    ) -> AgentDetail:
+        if session_id is not None and self._store.get_session(summary.agent_id, session_id) is None:
+            raise HubError(
+                "SESSION_NOT_FOUND",
+                f"Session '{session_id}' was not found for agent '{summary.agent_id}'.",
+                status_code=404,
+                details={"agent_id": summary.agent_id, "session_id": session_id},
+            )
+        active_title = ""
+        if summary.active_session_id:
+            active_ses = self._store.get_session(summary.agent_id, summary.active_session_id)
+            if active_ses is not None:
+                active_title = active_ses.title
+        session_count = self._store.count_sessions(summary.agent_id)
+        turns = (
+            self._store.list_turns(summary.agent_id, session_id=session_id, limit=turn_limit)
+            if include_turns
+            else []
+        )
+        return AgentDetail(
+            **summary.model_dump(),
+            active_session_title=active_title,
+            session_count=session_count,
+            turns=turns,
+        )
+
     def get_agent_detail(
-        self, agent_id: str, *, include_turns: bool = True, turn_limit: int = 50
+        self,
+        agent_id: str,
+        *,
+        session_id: str | None = None,
+        include_turns: bool = True,
+        turn_limit: int = 50,
     ) -> AgentDetail:
         summary = self._require_record(agent_id).summary
-        turns = self._store.list_turns(agent_id, limit=turn_limit) if include_turns else []
-        return AgentDetail(**summary.model_dump(), turns=turns)
+        return self._build_agent_detail(
+            summary, session_id=session_id, include_turns=include_turns, turn_limit=turn_limit
+        )
 
     def get_messages(
         self,
         agent_id: str,
         *,
+        session_id: str | None = None,
         turn_id: str | None = None,
         limit: int = 20,
         offset: int = 0,
@@ -288,14 +385,29 @@ class AgentService:
                     details={"agent_id": agent_id, "turn_id": turn_id},
                 )
             turns, total = [turn], 1
+            resolved_session_id = turn.session_id or summary.active_session_id
         else:
-            turns = self._store.list_turns(agent_id, limit=limit, offset=offset)
-            total = self._store.count_turns(agent_id)
+            if session_id is not None:
+                if self._store.get_session(agent_id, session_id) is None:
+                    raise HubError(
+                        "SESSION_NOT_FOUND",
+                        f"Session '{session_id}' was not found for agent '{agent_id}'.",
+                        status_code=404,
+                        details={"agent_id": agent_id, "session_id": session_id},
+                    )
+                resolved_session_id = session_id
+            else:
+                resolved_session_id = summary.active_session_id
+            turns = self._store.list_turns(
+                agent_id, session_id=resolved_session_id, limit=limit, offset=offset
+            )
+            total = self._store.count_turns(agent_id, session_id=resolved_session_id)
 
         if not include_trace:
             turns = [t.model_copy(update={"thinking": [], "tool_calls": []}) for t in turns]
         return MessagesResponse(
             agent_id=summary.agent_id,
+            session_id=resolved_session_id,
             status=summary.status,
             conversation_id=summary.conversation_id,
             active_turn_id=summary.active_turn_id,
@@ -308,13 +420,41 @@ class AgentService:
     # ------------------------------------------------------------------
 
     def create_agent(self, req: CreateAgentRequest) -> AgentDetail:
-        resolved_cwd = Path(req.cwd).expanduser().resolve()
+        resolved_project_id: str | None = None
+        if req.project_id is not None:
+            existing_proj = self._store.get_project(req.project_id)
+            if existing_proj is None:
+                raise HubError(
+                    "PROJECT_NOT_FOUND",
+                    f"Project '{req.project_id}' was not found.",
+                    status_code=404,
+                    details={"project_id": req.project_id},
+                )
+            proj_cwd = Path(existing_proj.cwd).expanduser().resolve()
+            if req.cwd:
+                req_cwd = Path(req.cwd).expanduser().resolve()
+                if req_cwd != proj_cwd:
+                    raise HubError(
+                        "CWD_PROJECT_MISMATCH",
+                        "Provided cwd does not match the specified project_id.",
+                        status_code=422,
+                        details={
+                            "project_id": req.project_id,
+                            "project_cwd": str(proj_cwd),
+                            "requested_cwd": str(req_cwd),
+                        },
+                    )
+            resolved_cwd = proj_cwd
+            resolved_project_id = existing_proj.project_id
+        else:
+            resolved_cwd = Path(req.cwd).expanduser().resolve()
+
         if not resolved_cwd.is_dir():
             raise HubError(
                 "INVALID_CWD",
-                f"Project directory does not exist or is not a directory: {req.cwd}",
+                f"Project directory does not exist or is not a directory: {resolved_cwd}",
                 status_code=400,
-                details={"cwd": req.cwd},
+                details={"cwd": req.cwd or str(resolved_cwd)},
             )
 
         preset_rec = (
@@ -395,9 +535,16 @@ class AgentService:
             catalog_refs=catalog_refs,
             mcp_servers=stored_mcps,
         )
+        proj_created_obj = None
         try:
+            if resolved_project_id is None:
+                ensured_proj, proj_was_created = self._store.ensure_project(cwd=str(resolved_cwd))
+                resolved_project_id = ensured_proj.project_id
+                if proj_was_created:
+                    proj_created_obj = ensured_proj
             summary = self._store.create_agent(
                 agent_id=agent_id,
+                project_id=resolved_project_id,
                 name=name,
                 cwd=str(resolved_cwd),
                 model=model,
@@ -417,6 +564,16 @@ class AgentService:
             raise
 
         self._deleted_agents.discard(agent_id)
+        if proj_created_obj is not None:
+            fresh_proj = self._store.get_project(proj_created_obj.project_id) or proj_created_obj
+            self._event_bus.publish_durable(
+                HubEvent(
+                    type="project.created",
+                    agent_id=None,
+                    turn_id=None,
+                    payload={"project": fresh_proj.model_dump(mode="json")},
+                )
+            )
         self._event_bus.publish_durable(
             HubEvent(
                 type="agent.created",
@@ -424,7 +581,7 @@ class AgentService:
                 payload={"agent": summary.model_dump(mode="json")},
             )
         )
-        return AgentDetail(**summary.model_dump(), turns=[])
+        return self._build_agent_detail(summary, include_turns=False)
 
     async def update_agent(self, agent_id: str, req: UpdateAgentRequest) -> AgentDetail:
         lock = self._lock_for(agent_id)
@@ -432,15 +589,8 @@ class AgentService:
         model_update_target: tuple[AcpClient, str, str] | None = None
 
         async with lock:
+            cur = self.assert_idle_and_open_locked(agent_id)
             rec = self._require_record(agent_id)
-            cur = rec.summary
-            if cur.status == AgentStatus.RUNNING:
-                raise HubError(
-                    "AGENT_BUSY",
-                    f"Agent '{agent_id}' is running turn '{cur.active_turn_id}'; cancel first.",
-                    status_code=409,
-                    details={"agent_id": agent_id, "active_turn_id": cur.active_turn_id},
-                )
 
             cur_cwd = Path(cur.cwd).expanduser().resolve()
             if req.cwd is not None and Path(req.cwd).expanduser().resolve() != cur_cwd:
@@ -528,7 +678,6 @@ class AgentService:
                     model_update_target = (live_client, updated.conversation_id, updated.model)
 
             self._publish_agent_updated(updated)
-            turns = self._store.list_turns(agent_id, limit=50)
 
         if recycle_client is not None:
             with suppress(Exception):
@@ -543,7 +692,7 @@ class AgentService:
                 with suppress(Exception):
                     await client.close()
 
-        return AgentDetail(**updated.model_dump(), turns=turns)
+        return self._build_agent_detail(updated, include_turns=True, turn_limit=50)
 
     def clone_agent(self, agent_id: str, req: CloneAgentRequest) -> AgentDetail:
         rec = self._require_record(agent_id)
@@ -570,9 +719,14 @@ class AgentService:
             catalog_refs=src.catalog_refs,
             mcp_servers=rec.stored_mcp_servers,
         )
+        proj_created_obj = None
         try:
+            ensured_proj, proj_was_created = self._store.ensure_project(cwd=str(target_cwd))
+            if proj_was_created:
+                proj_created_obj = ensured_proj
             summary = self._store.create_agent(
                 agent_id=new_agent_id,
+                project_id=ensured_proj.project_id,
                 name=clone_name,
                 cwd=str(target_cwd),
                 model=src.model,
@@ -591,6 +745,16 @@ class AgentService:
             self._profile_store.remove_profile(new_agent_id)
             raise
 
+        if proj_created_obj is not None:
+            fresh_proj = self._store.get_project(proj_created_obj.project_id) or proj_created_obj
+            self._event_bus.publish_durable(
+                HubEvent(
+                    type="project.created",
+                    agent_id=None,
+                    turn_id=None,
+                    payload={"project": fresh_proj.model_dump(mode="json")},
+                )
+            )
         self._event_bus.publish_durable(
             HubEvent(
                 type="agent.created",
@@ -598,7 +762,7 @@ class AgentService:
                 payload={"agent": summary.model_dump(mode="json")},
             )
         )
-        return AgentDetail(**summary.model_dump(), turns=[])
+        return self._build_agent_detail(summary, include_turns=False)
 
     async def close_agent(self, agent_id: str) -> AgentSummary:
         lock = self._lock_for(agent_id)
@@ -688,6 +852,8 @@ class AgentService:
             # Delete DB row FIRST (cascading historical turns/events), THEN publish agent.deleted
             # with agent_id=None so FK stays satisfied and SSE subscribers still receive it.
             self._store.delete_agent(agent_id)
+            if self._upload_store is not None:
+                self._upload_store.cleanup_agent_uploads(agent_id)
             self._event_bus.publish_durable(
                 HubEvent(
                     type="agent.deleted",
@@ -746,9 +912,11 @@ class AgentService:
                         interrupted_turn_id = target.turn_id
                 else:
                     turn_id = new_id("trn")
+                    active_sid = cur.active_session_id or ""
                     turn = Turn(
                         turn_id=turn_id,
                         agent_id=agent_id,
+                        session_id=active_sid,
                         source=req.source,
                         status=TurnStatus.RUNNING,
                         created_at=utc_now_iso(),
@@ -779,6 +947,29 @@ class AgentService:
                             },
                         )
                     )
+                    if turn.session_id:
+                        ses = self._store.get_session(agent_id, turn.session_id)
+                        if (
+                            ses is not None
+                            and ses.title in _AUTO_TITLE_PLACEHOLDERS
+                            and ses.turn_count == 1
+                        ):
+                            auto_title = derive_session_title(req.prompt)
+                            if auto_title != ses.title:
+                                updated_ses = self._store.update_session_title(
+                                    agent_id, turn.session_id, auto_title
+                                )
+                                if updated_ses is not None:
+                                    self._event_bus.publish_durable(
+                                        HubEvent(
+                                            type="session.updated",
+                                            agent_id=agent_id,
+                                            turn_id=turn_id,
+                                            payload={
+                                                "session": updated_ses.model_dump(mode="json")
+                                            },
+                                        )
+                                    )
                     self._active_tasks[agent_id] = asyncio.create_task(
                         self._run_turn(agent_id=agent_id, turn=turn, cancel_ev=cancel_ev),
                         name=f"turn-{agent_id}-{turn_id}",
@@ -814,7 +1005,7 @@ class AgentService:
     async def retry_turn(
         self, agent_id: str, turn_id: str, req: RetryTurnRequest
     ) -> SendMessageResponse:
-        self._require_record(agent_id)
+        summary = self._require_record(agent_id).summary
         orig = self._store.get_turn(agent_id, turn_id)
         if orig is None:
             raise HubError(
@@ -822,6 +1013,23 @@ class AgentService:
                 f"Turn '{turn_id}' was not found for agent '{agent_id}'.",
                 status_code=404,
                 details={"agent_id": agent_id, "turn_id": turn_id},
+            )
+        if (
+            orig.session_id
+            and summary.active_session_id
+            and orig.session_id != summary.active_session_id
+        ):
+            raise HubError(
+                "SESSION_MISMATCH",
+                f"Turn '{turn_id}' belongs to session '{orig.session_id}', "
+                f"not active session '{summary.active_session_id}'.",
+                status_code=409,
+                details={
+                    "agent_id": agent_id,
+                    "turn_id": turn_id,
+                    "turn_session_id": orig.session_id,
+                    "active_session_id": summary.active_session_id,
+                },
             )
         return await self.send_message(
             agent_id,

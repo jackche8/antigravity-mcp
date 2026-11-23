@@ -7,14 +7,14 @@
   <link
     rel="icon"
     type="image/svg+xml"
-    href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%231D5B9E'/%3E%3Cpolygon points='12 5 5 8.5 12 12 19 8.5 12 5' fill='none' stroke='%23FFFFFF' stroke-width='1.8' stroke-linejoin='round'/%3E%3Cpolyline points='5 12.5 12 16 19 12.5' fill='none' stroke='%23FFFFFF' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3Cpolyline points='5 16 12 19.5 19 16' fill='none' stroke='%23FFFFFF' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"
+    href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%230B8284'/%3E%3Cpolygon points='12 5 5 8.5 12 12 19 8.5 12 5' fill='none' stroke='%23FFFFFF' stroke-width='1.8' stroke-linejoin='round'/%3E%3Cpolyline points='5 12.5 12 16 19 12.5' fill='none' stroke='%23FFFFFF' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3Cpolyline points='5 16 12 19.5 19 16' fill='none' stroke='%23FFFFFF' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"
   />
   <link rel="stylesheet" href="/static/styles/theme.css" />
 </head>
 <body>
   <div class="app-shell">
     <div class="rail-backdrop" id="railBackdrop" aria-hidden="true"></div>
-    <aside class="rail" id="rail" aria-label="Agent 列表"></aside>
+    <aside class="rail" id="rail" aria-label="项目与 Agent 目录树"></aside>
     <main class="workspace" id="workspace"></main>
   </div>
 
@@ -26,7 +26,7 @@
     aria-label="详情与配置抽屉"
   ></div>
 
-  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <div class="error-toast" id="errorToast" role="alert" aria-live="assertive"></div>
 
   <script type="module" src="/static/biz/main.js"></script>
 </body>

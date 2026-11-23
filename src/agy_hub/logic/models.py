@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -353,6 +353,7 @@ class ErrorDetail(BaseModel):
 class Turn(BaseModel):
     turn_id: str
     agent_id: str
+    session_id: str = ""
     source: Origin
     status: TurnStatus
     created_at: str
@@ -369,6 +370,8 @@ class Turn(BaseModel):
 
 class AgentSummary(BaseModel):
     agent_id: str
+    project_id: str = ""
+    active_session_id: str | None = None
     name: str
     cwd: str
     status: AgentStatus
@@ -392,6 +395,8 @@ class AgentSummary(BaseModel):
 
 
 class AgentDetail(AgentSummary):
+    active_session_title: str = ""
+    session_count: int = 0
     turns: list[Turn] = Field(default_factory=list)
 
 
@@ -440,7 +445,8 @@ class CreateAgentRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name: str | None = None
-    cwd: str
+    cwd: str = ""
+    project_id: str | None = None
     preset_id: str | None = None
     model: str | None = None
     system_prompt: str | None = None
@@ -452,13 +458,14 @@ class CreateAgentRequest(BaseModel):
     mcp_server_names: list[str] | None = None
     created_by: Origin = Origin.HUMAN
 
-    @field_validator("cwd")
+    @field_validator("cwd", mode="before")
     @classmethod
-    def _validate_cwd_non_empty(cls, v: str) -> str:
-        cleaned = v.strip()
-        if not cleaned:
-            raise ValueError("cwd must not be empty")
-        return cleaned
+    def _coerce_optional_cwd(cls, v: object) -> object:
+        if v is None:
+            return ""
+        if isinstance(v, str):
+            return v.strip()
+        return v
 
     @field_validator("name")
     @classmethod
@@ -469,6 +476,17 @@ class CreateAgentRequest(BaseModel):
         if not cleaned:
             raise ValueError("name must not be blank when provided")
         return cleaned
+
+    @model_validator(mode="after")
+    def _require_cwd_or_project_id(self) -> CreateAgentRequest:
+        if self.project_id is not None:
+            cleaned_pid = self.project_id.strip()
+            if not cleaned_pid:
+                raise ValueError("project_id must not be blank when provided")
+            self.project_id = cleaned_pid
+        if not self.cwd and not self.project_id:
+            raise ValueError("Either 'cwd' or 'project_id' must be provided")
+        return self
 
 
 class UpdateAgentRequest(BaseModel):
@@ -615,6 +633,7 @@ class WaitTurnResponse(BaseModel):
 
 class MessagesResponse(BaseModel):
     agent_id: str
+    session_id: str | None = None
     status: AgentStatus
     conversation_id: str | None = None
     active_turn_id: str | None = None
@@ -630,3 +649,172 @@ class DeleteAgentResponse(BaseModel):
 class DeletePresetResponse(BaseModel):
     deleted: bool = True
     preset_id: str
+
+
+# ---------------------------------------------------------------------------
+# v2 Schemas: Projects, FS Browser, Multi-Sessions, Usage, Models & Uploads
+# ---------------------------------------------------------------------------
+
+
+class Project(BaseModel):
+    project_id: str
+    name: str
+    cwd: str
+    agent_count: int = 0
+    running_count: int = 0
+    created_at: str
+    updated_at: str
+
+
+class ProjectListResponse(BaseModel):
+    items: list[Project]
+    total: int
+
+
+class EnsureProjectRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    cwd: str
+    name: str | None = None
+
+    @field_validator("cwd")
+    @classmethod
+    def _validate_cwd(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("cwd must not be empty")
+        return cleaned
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("project name must not be blank when provided")
+        return cleaned
+
+
+class EnsureProjectResponse(BaseModel):
+    project: Project
+    created: bool
+
+
+class UpdateProjectRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = None
+    cwd: str | None = None
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("project name must not be blank")
+        return cleaned
+
+    @field_validator("cwd")
+    @classmethod
+    def _validate_cwd(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("cwd must not be blank")
+        return cleaned
+
+
+class DeleteProjectResponse(BaseModel):
+    deleted: Literal[True] = True
+    project_id: str
+
+
+class FsDirEntry(BaseModel):
+    name: str
+    path: str
+    has_git: bool = False
+    has_mcp_config: bool = False
+
+
+class FsListResponse(BaseModel):
+    current_path: str
+    parent_path: str | None = None
+    entries: list[FsDirEntry]
+
+
+class SessionSummary(BaseModel):
+    session_id: str
+    agent_id: str
+    agy_session_id: str | None = None
+    title: str
+    preview: str = ""
+    turn_count: int = 0
+    is_active: bool = False
+    token_usage: TokenUsage = Field(default_factory=TokenUsage)
+    created_at: str
+    last_activity_at: str
+
+
+class CreateSessionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    title: str | None = None
+
+    @field_validator("title")
+    @classmethod
+    def _normalize_title(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        return cleaned if cleaned else None
+
+
+class SessionListResponse(BaseModel):
+    agent_id: str
+    active_session_id: str | None = None
+    items: list[SessionSummary]
+    total: int
+
+
+class DeleteSessionResponse(BaseModel):
+    deleted: Literal[True] = True
+    agent_id: str
+    session_id: str
+
+
+class UsageWindowModel(BaseModel):
+    remaining_pct: int
+    resets_at: str = ""
+    depleted: bool = False
+
+
+class UsageBucketModel(BaseModel):
+    group: str
+    short_label: str
+    window_5h: UsageWindowModel | None = None
+    window_weekly: UsageWindowModel | None = None
+
+
+class UsageResponse(BaseModel):
+    fetched_at: str
+    cached: bool = False
+    buckets: list[UsageBucketModel]
+    raw_lines: list[str] = Field(default_factory=list)
+
+
+class ModelsResponse(BaseModel):
+    default_model: str
+    models: list[ModelOption]
+    models_error: str | None = None
+    cached: bool = False
+
+
+class UploadAttachmentResponse(BaseModel):
+    path: str
+    filename: str
+    size_bytes: int
+    mime_type: str

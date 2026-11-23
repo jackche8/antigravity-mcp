@@ -31,7 +31,7 @@ function buildSandboxedSrcdoc(rawHtml) {
   }
   const baseStyle = [
     '*,*::before,*::after{box-sizing:border-box}',
-    'html,body{margin:0;padding:12px;font-family:system-ui,-apple-system,"PingFang SC","Noto Sans SC",sans-serif;font-size:14px;line-height:1.6;color:#16202E;background:#FFFFFF;overflow-x:auto}',
+    'html,body{margin:0;padding:12px;font-family:system-ui,-apple-system,"PingFang SC","Noto Sans SC",sans-serif;font-size:14px;line-height:1.6;color:#131A1C;background:#FFFFFF;overflow-x:auto}',
     'img,svg,table{max-width:100%}',
   ].join('');
   return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><style>${baseStyle}</style></head><body>${safeBody}</body></html>`;

@@ -1,9 +1,12 @@
 /**
- * Application entry point: bootstraps REST + SSE, wires all pure UI callbacks,
- * coordinates race-safe detail/catalog loads, snapshot resyncs, and 1s running ticker.
+ * Application entry point (v2): bootstraps REST + SSE, wires all pure UI callbacks,
+ * coordinates race-safe loads (projects, agents, sessions, fs, usage, models, uploads),
+ * preserves strict fail-closed Send/Stop (interrupt: false) and error-only toast channel.
  */
 
 import { formatArgsValue, renderDrawer } from '../ui/drawer.js';
+import { ICONS } from '../ui/icons.js';
+import { esc } from '../ui/markdown.js';
 import { renderRail } from '../ui/rail.js';
 import { renderWorkspace } from '../ui/workspace.js';
 import { api } from './api.js';
@@ -14,15 +17,22 @@ const railEl = document.getElementById('rail');
 const railBackdropEl = document.getElementById('railBackdrop');
 const workspaceEl = document.getElementById('workspace');
 const drawerBackdropEl = document.getElementById('drawerBackdrop');
-const toastEl = document.getElementById('toast');
+const errorToastEl = document.getElementById('errorToast');
 
 const store = createStore();
 
 let detailReqSeq = 0;
 let catalogReqSeq = 0;
+let historyReqSeq = 0;
+let fsReqSeq = 0;
+let usageReqSeq = 0;
+let modelsReqSeq = 0;
+let historySearchTimer = null;
+let fsPathInputDirty = false;
 let resyncInFlight = null;
-let toastTimer = null;
-let lastToastId = 0;
+let errorToastTimer = null;
+let copiedWaitTimer = null;
+let lastErrorToastId = 0;
 
 function toEditableMcpRows(servers) {
   return (servers || []).map((srv) => ({
@@ -52,20 +62,41 @@ function formatErrorBrief(err) {
   return `${code}${err.message || '操作失败'}`;
 }
 
+function isRealProjectId(projectId) {
+  return Boolean(projectId) && !String(projectId).startsWith('cwd:');
+}
+
+function markCopiedWait(value) {
+  store.setCopiedWaitCommand(value);
+  if (copiedWaitTimer !== null) clearTimeout(copiedWaitTimer);
+  copiedWaitTimer = setTimeout(() => {
+    if (store.getState().copiedWaitCommand === value) {
+      store.setCopiedWaitCommand(null);
+    }
+    copiedWaitTimer = null;
+  }, 1600);
+}
+
 function copyText(text, label = '内容') {
   const value = String(text ?? '');
   if (!value) return;
+  const onSuccess = () => {
+    // Zero success toast: inline checkmark feedback for wait command, quiet for snippets.
+    if (value.startsWith('agy-agent wait')) {
+      markCopiedWait(value);
+    }
+  };
   if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
     navigator.clipboard
       .writeText(value)
-      .then(() => store.showToast(`已复制${label}`))
-      .catch(() => fallbackCopy(value, label));
+      .then(onSuccess)
+      .catch(() => fallbackCopy(value, label, onSuccess));
   } else {
-    fallbackCopy(value, label);
+    fallbackCopy(value, label, onSuccess);
   }
 }
 
-function fallbackCopy(value, label) {
+function fallbackCopy(value, label, onSuccess) {
   const ta = document.createElement('textarea');
   ta.value = value;
   ta.style.position = 'fixed';
@@ -74,9 +105,9 @@ function fallbackCopy(value, label) {
   ta.select();
   try {
     document.execCommand('copy');
-    store.showToast(`已复制${label}`);
+    onSuccess();
   } catch (_err) {
-    store.showToast(`复制${label}失败，请手动复制`);
+    store.showErrorToast(`复制${label}失败，请手动复制`);
   } finally {
     document.body.removeChild(ta);
   }
@@ -96,7 +127,7 @@ async function loadAgentDetail(agentId, { silentLoading = false } = {}) {
     if (reqId !== detailReqSeq) return;
     store.setDetailLoading(false);
     store.setComposerError(err);
-    store.showToast(`加载会话失败：${formatErrorBrief(err)}`);
+    store.showErrorToast(`加载会话失败：${formatErrorBrief(err)}`);
   }
 }
 
@@ -129,11 +160,102 @@ async function loadMcpCatalog(cwd) {
   }
 }
 
-function openCreateAgentDrawer(presetId = '') {
+async function loadUsage({ refresh = false } = {}) {
+  const reqId = ++usageReqSeq;
+  store.setUsage({ loading: true, error: null });
+  try {
+    const data = await api.getUsage({ refresh });
+    if (reqId !== usageReqSeq) return;
+    store.setUsage({ loading: false, error: null, data });
+  } catch (err) {
+    if (reqId !== usageReqSeq) return;
+    store.setUsage({
+      loading: false,
+      error: { code: err.code, message: err.message },
+    });
+  }
+}
+
+async function loadModels({ refresh = false } = {}) {
+  const reqId = ++modelsReqSeq;
+  store.setModelsCatalog({ loading: true, error: null });
+  try {
+    const data = await api.getModels({ refresh });
+    if (reqId !== modelsReqSeq) return;
+    store.setModelsCatalog({ loading: false, error: null, data });
+  } catch (err) {
+    if (reqId !== modelsReqSeq) return;
+    store.setModelsCatalog({
+      loading: false,
+      error: { code: err.code, message: err.message },
+    });
+  }
+}
+
+async function loadSessions(agentId, q = '') {
+  if (!agentId) return;
+  const reqId = ++historyReqSeq;
+  store.setHistory({ agentId, loading: true, error: null, query: q });
+  try {
+    const res = await api.listSessions(agentId, { q });
+    if (reqId !== historyReqSeq) return;
+    store.setHistory({
+      agentId,
+      loading: false,
+      error: null,
+      sessions: Array.isArray(res.items) ? res.items : [],
+    });
+  } catch (err) {
+    if (reqId !== historyReqSeq) return;
+    store.setHistory({
+      agentId,
+      loading: false,
+      error: { code: err.code, message: err.message },
+    });
+  }
+}
+
+async function loadFsList(path = '') {
+  const reqId = ++fsReqSeq;
+  fsPathInputDirty = false;
+  store.setFsBrowser({ loading: true, error: null, submitError: null });
+  try {
+    const res = await api.listFs({ path: path || undefined, include_hidden: false });
+    if (reqId !== fsReqSeq) return;
+    const patch = {
+      loading: false,
+      error: null,
+      current_path: res.current_path || '',
+      parent_path: res.parent_path || null,
+      entries: Array.isArray(res.entries) ? res.entries : [],
+      projectName: '',
+      submitError: null,
+    };
+    if (!fsPathInputDirty) {
+      patch.pathInput = res.current_path || '';
+    }
+    store.setFsBrowser(patch);
+  } catch (err) {
+    if (reqId !== fsReqSeq) return;
+    store.setFsBrowser({
+      loading: false,
+      error: { code: err.code, message: err.message },
+    });
+  }
+}
+
+function openCreateAgentDrawer({
+  presetId = '',
+  projectId = null,
+  cwd = '',
+  projectName = '',
+  lockCwd = false,
+} = {}) {
   const st = store.getState();
   const preset = presetId ? st.presets.find((p) => p.preset_id === presetId) : null;
-  const initialCwd =
-    st.filters.cwd !== 'ALL' ? st.filters.cwd : st.projects[0] || st.meta?.known_projects?.[0] || '';
+  const fallbackCwd =
+    st.projects[0]?.cwd || st.meta?.known_projects?.[0] || '';
+  const initialCwd = String(cwd || '').trim() || fallbackCwd;
 
   const form = {
     preset_id: preset ? preset.preset_id : '',
@@ -150,6 +272,9 @@ function openCreateAgentDrawer(presetId = '') {
 
   store.setDrawer({
     type: 'create',
+    lockCwd: Boolean(lockCwd),
+    projectId: isRealProjectId(projectId) ? projectId : null,
+    projectName: projectName || '',
     form,
     submitting: false,
     error: null,
@@ -165,6 +290,10 @@ function openEditAgentDrawer(agentId) {
       ? st.selectedAgentDetail
       : st.agents.find((a) => a.agent_id === agentId);
   if (!agent) return;
+  if (agent.status === 'closed') {
+    store.showErrorToast('已关闭的 Agent 需先重新激活才可编辑配置');
+    return;
+  }
 
   const form = {
     agent_id: agent.agent_id,
@@ -201,8 +330,7 @@ function openPresetsDrawer() {
 function openPresetFormDrawer(presetId = '') {
   const st = store.getState();
   const existing = presetId ? st.presets.find((p) => p.preset_id === presetId) : null;
-  const previewCwd =
-    st.filters.cwd !== 'ALL' ? st.filters.cwd : st.projects[0] || st.meta?.known_projects?.[0] || '';
+  const previewCwd = st.projects[0]?.cwd || st.meta?.known_projects?.[0] || '';
 
   const form = existing
     ? {
@@ -243,18 +371,54 @@ function openPresetFormDrawer(presetId = '') {
   loadMcpCatalog(previewCwd);
 }
 
+function openHistoryDrawer(agentId) {
+  if (!agentId) return;
+  store.setDrawer({
+    type: 'history',
+    agentId,
+    query: '',
+    error: null,
+    confirmDeleteSessionId: null,
+  });
+  loadSessions(agentId, '');
+}
+
+function openQuotaDrawer() {
+  store.setDrawer({
+    type: 'quota',
+    modelQuery: '',
+  });
+  const st = store.getState();
+  if (!st.usage.loading && (!st.usage.data || st.usage.error)) {
+    void loadUsage({ refresh: false });
+  }
+  if (!st.modelsCatalog.loading) {
+    void loadModels({ refresh: false });
+  }
+}
+
+function openFsBrowserDrawer(initialPath = '') {
+  store.setDrawer({
+    type: 'fs-browser',
+    error: null,
+  });
+  loadFsList(initialPath);
+}
+
 async function resyncSnapshot({ includeMeta = false } = {}) {
   if (resyncInFlight) return resyncInFlight;
   resyncInFlight = (async () => {
     try {
       const needMeta = includeMeta || !store.getState().meta;
-      const [meta, agentList, presetList] = await Promise.all([
+      const [meta, projectList, agentList, presetList] = await Promise.all([
         needMeta ? api.getMeta() : Promise.resolve(null),
+        api.listProjects(),
         api.listAgents(),
         api.listPresets(),
       ]);
       store.applySnapshot({
         meta: meta || undefined,
+        projectList,
         agentList,
         presetList,
         preserveSelection: true,
@@ -264,10 +428,10 @@ async function resyncSnapshot({ includeMeta = false } = {}) {
         await loadAgentDetail(selectedId, { silentLoading: true });
       }
     } catch (err) {
-      if (store.getState().agents.length === 0) {
+      if (store.getState().agents.length === 0 && store.getState().projects.length === 0) {
         store.setBootstrapError(err);
       } else {
-        store.showToast(`刷新快照失败：${formatErrorBrief(err)}`);
+        store.showErrorToast(`刷新快照失败：${formatErrorBrief(err)}`);
       }
     } finally {
       resyncInFlight = null;
@@ -296,6 +460,10 @@ const sseClient = createSseClient({
     }
     if (outcome.selectionChanged && outcome.nextSelectedId) {
       loadAgentDetail(outcome.nextSelectedId);
+      return;
+    }
+    if (outcome.reloadDetailForAgentId) {
+      loadAgentDetail(outcome.reloadDetailForAgentId, { silentLoading: true });
     }
   },
 });
@@ -303,12 +471,20 @@ const sseClient = createSseClient({
 async function bootstrap({ reconnectStream = false } = {}) {
   store.setBootstrapLoading(true);
   try {
-    const [meta, agentList, presetList] = await Promise.all([
+    // Critical path: NEVER await /api/usage here (can take 10-22s on cold CLI call).
+    const [meta, projectList, agentList, presetList] = await Promise.all([
       api.getMeta(),
+      api.listProjects(),
       api.listAgents(),
       api.listPresets(),
     ]);
-    store.applySnapshot({ meta, agentList, presetList, preserveSelection: true });
+    store.applySnapshot({
+      meta,
+      projectList,
+      agentList,
+      presetList,
+      preserveSelection: true,
+    });
 
     const selectedId = store.getState().selectedAgentId;
     if (selectedId) {
@@ -320,6 +496,9 @@ async function bootstrap({ reconnectStream = false } = {}) {
     } else {
       sseClient.connect();
     }
+
+    // Background non-blocking Quota warm-up
+    void loadUsage({ refresh: false });
   } catch (err) {
     store.setBootstrapError(err);
   }
@@ -334,7 +513,75 @@ async function handleReconnect() {
   await resyncSnapshot({ includeMeta: true });
 }
 
-async function handleSendMessage(agentId, { prompt, interrupt, wait }) {
+// ---------------------------------------------------------------------------
+// Project Actions (Zero Success Toast)
+// ---------------------------------------------------------------------------
+
+async function handleDropProjectPath(cwd) {
+  const cleaned = String(cwd || '').trim();
+  if (!cleaned) {
+    openFsBrowserDrawer();
+    return;
+  }
+  try {
+    const res = await api.ensureProject({ cwd: cleaned });
+    if (res?.project) {
+      store.upsertProjectRecord(res.project);
+      store.expandProject(res.project.project_id);
+    }
+  } catch (err) {
+    store.showErrorToast(`添加项目失败：${formatErrorBrief(err)}`);
+  }
+}
+
+async function handleConfirmAddProject({ cwd, name }) {
+  store.setFsBrowser({ submitting: true, submitError: null });
+  try {
+    const res = await api.ensureProject({ cwd, name });
+    if (res?.project) {
+      store.upsertProjectRecord(res.project);
+      store.expandProject(res.project.project_id);
+    }
+    store.setFsBrowser({ submitting: false, submitError: null });
+    store.setDrawer(null);
+  } catch (err) {
+    store.setFsBrowser({
+      submitting: false,
+      submitError: { code: err.code, message: err.message },
+    });
+    store.showErrorToast(`添加项目失败：${formatErrorBrief(err)}`);
+  }
+}
+
+async function handleCommitRenameProject(projectId, nextName) {
+  const st = store.getState();
+  const current = st.projects.find((p) => p.project_id === projectId);
+  store.setRenamingProjectId(null);
+  const trimmed = String(nextName || '').trim();
+  if (!current || !trimmed || trimmed === current.name) return;
+  try {
+    const updated = await api.updateProject(projectId, { name: trimmed });
+    store.upsertProjectRecord(updated);
+  } catch (err) {
+    store.showErrorToast(`重命名项目失败：${formatErrorBrief(err)}`);
+  }
+}
+
+async function handleDeleteProject(projectId) {
+  if (!isRealProjectId(projectId)) return;
+  try {
+    await api.deleteProject(projectId);
+    store.removeProjectRecord(projectId);
+  } catch (err) {
+    store.showErrorToast(`删除项目失败：${formatErrorBrief(err)}`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Messaging, Strict Dual-State Stop, Model Switch & Temp File Upload
+// ---------------------------------------------------------------------------
+
+async function handleSendMessage(agentId, { prompt }) {
   const cleaned = String(prompt || '').trim();
   if (!cleaned) {
     store.setComposerError({ code: 'EMPTY_PROMPT', message: '请先输入指令内容。' });
@@ -343,24 +590,13 @@ async function handleSendMessage(agentId, { prompt, interrupt, wait }) {
   store.setComposerError(null);
   store.setComposerSending(true);
   try {
-    const res = await api.sendMessage(agentId, {
-      prompt: cleaned,
-      source: 'human',
-      interrupt: interrupt !== false,
-      wait: Boolean(wait),
-    });
+    // Hard rule (Decision #9): api.sendMessage strictly sends interrupt: false, wait: false.
+    const res = await api.sendMessage(agentId, { prompt: cleaned });
     store.clearDraft(agentId);
     store.recordDispatchedTurn(agentId, res);
-    if (res.interrupted_turn_id) {
-      store.showToast(`已打断 ${res.interrupted_turn_id} 并派发 ${res.turn_id}`);
-    } else if (wait && !res.timed_out) {
-      store.showToast(`轮次 ${res.turn_id} 已完成`);
-    } else {
-      store.showToast(`已派发 ${res.turn_id}（可复制 wait 命令）`);
-    }
   } catch (err) {
     store.setComposerError(err);
-    store.showToast(`发送失败：${formatErrorBrief(err)}`);
+    store.showErrorToast(`发送失败：${formatErrorBrief(err)}`);
   } finally {
     store.setComposerSending(false);
   }
@@ -368,15 +604,10 @@ async function handleSendMessage(agentId, { prompt, interrupt, wait }) {
 
 async function handleCancelAgent(agentId) {
   try {
-    const res = await api.cancelAgent(agentId, '用户在控制台点击立即打断');
-    if (res.cancelled_turn_id) {
-      store.showToast(`已发送打断信号 (${res.cancelled_turn_id})`);
-    } else {
-      store.showToast('当前无运行中轮次');
-    }
+    await api.cancelAgent(agentId, '用户在控制台点击停止');
   } catch (err) {
     store.setComposerError(err);
-    store.showToast(`打断失败：${formatErrorBrief(err)}`);
+    store.showErrorToast(`停止失败：${formatErrorBrief(err)}`);
   }
 }
 
@@ -384,21 +615,119 @@ async function handleRetryTurn(agentId, turnId) {
   store.setComposerError(null);
   store.setComposerSending(true);
   try {
-    const opts = store.getState().composerOptions;
-    const res = await api.retryTurn(agentId, turnId, {
-      source: 'human',
-      interrupt: opts.interrupt !== false,
-      wait: Boolean(opts.wait),
-    });
+    // Hard rule (Decision #9): api.retryTurn strictly sends interrupt: false, wait: false.
+    const res = await api.retryTurn(agentId, turnId);
     store.recordDispatchedTurn(agentId, res);
-    store.showToast(`已重试并派发 ${res.turn_id}`);
   } catch (err) {
     store.setComposerError(err);
-    store.showToast(`重试失败：${formatErrorBrief(err)}`);
+    store.showErrorToast(`重试失败：${formatErrorBrief(err)}`);
   } finally {
     store.setComposerSending(false);
   }
 }
+
+async function handleSwitchAgentModel(agentId, modelId) {
+  const cleaned = String(modelId || '').trim();
+  if (!agentId || !cleaned) return;
+  const st = store.getState();
+  const agent =
+    st.selectedAgentDetail?.agent_id === agentId
+      ? st.selectedAgentDetail
+      : st.agents.find((a) => a.agent_id === agentId);
+  if (agent && agent.model === cleaned) return;
+
+  store.setSwitchingModel(agentId, true);
+  try {
+    const detail = await api.updateAgent(agentId, { model: cleaned });
+    store.setAgentDetail(detail);
+  } catch (err) {
+    store.showErrorToast(`切换模型失败：${formatErrorBrief(err)}`);
+    // Force UI select re-sync back to authoritative agent.model on error
+    store.setSwitchingModel(agentId, false);
+    return;
+  }
+  store.setSwitchingModel(agentId, false);
+}
+
+async function handleUploadFiles(agentId, rawFiles, selection) {
+  const targetAgentId = agentId;
+  const files = Array.from(rawFiles || []).filter(Boolean);
+  if (!targetAgentId || files.length === 0) return;
+
+  const insertSelection = {
+    selectionStart: selection?.selectionStart,
+    selectionEnd: selection?.selectionEnd,
+  };
+
+  store.beginUpload(targetAgentId, files.length);
+  const uploadedPaths = [];
+  try {
+    for (const file of files) {
+      try {
+        const res = await api.uploadAttachment(targetAgentId, file);
+        if (res && res.path) {
+          uploadedPaths.push(res.path);
+        }
+      } catch (err) {
+        store.showErrorToast(
+          `上传附件「${file?.name || '文件'}」失败：${formatErrorBrief(err)}`,
+        );
+      }
+    }
+  } finally {
+    // Safe against mid-upload agent switch: splices strictly into targetAgentId's draft!
+    store.completeUpload(targetAgentId, files.length, uploadedPaths, insertSelection);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Session Actions (Zero Success Toast)
+// ---------------------------------------------------------------------------
+
+async function handleNewSession(agentId) {
+  if (!agentId) return;
+  try {
+    await api.createSession(agentId);
+    if (store.getState().drawer?.type === 'history') {
+      store.setDrawer(null);
+    }
+    await loadAgentDetail(agentId, { silentLoading: true });
+  } catch (err) {
+    store.showErrorToast(`新建对话失败：${formatErrorBrief(err)}`);
+  }
+}
+
+async function handleSwitchSession(agentId, sessionId) {
+  if (!agentId || !sessionId) return;
+  try {
+    const detail = await api.activateSession(agentId, sessionId);
+    store.setAgentDetail(detail);
+    store.setDrawer(null);
+  } catch (err) {
+    store.patchDrawer({ error: { code: err.code, message: err.message } });
+    store.showErrorToast(`切换历史对话失败：${formatErrorBrief(err)}`);
+  }
+}
+
+async function handleConfirmDeleteSession(agentId, sessionId) {
+  if (!agentId || !sessionId) return;
+  try {
+    await api.deleteSession(agentId, sessionId);
+    store.applyEvent({
+      type: 'session.deleted',
+      agent_id: agentId,
+      payload: { agent_id: agentId, session_id: sessionId },
+    });
+    store.patchDrawer({ confirmDeleteSessionId: null, error: null });
+  } catch (err) {
+    store.patchDrawer({ error: { code: err.code, message: err.message } });
+    store.showErrorToast(`删除历史对话失败：${formatErrorBrief(err)}`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Agent & Preset CRUD Actions (Zero Success Toast)
+// ---------------------------------------------------------------------------
 
 async function handleCloseAgent(agentId) {
   try {
@@ -408,10 +737,9 @@ async function handleCloseAgent(agentId) {
       agent_id: summary.agent_id,
       payload: { agent: summary },
     });
-    store.showToast(`已关闭 Agent：${summary.name}`);
   } catch (err) {
     store.patchDrawer({ error: { code: err.code, message: err.message } });
-    store.showToast(`关闭失败：${formatErrorBrief(err)}`);
+    store.showErrorToast(`关闭失败：${formatErrorBrief(err)}`);
   }
 }
 
@@ -424,24 +752,25 @@ async function handleReopenAgent(agentId) {
       payload: { agent: summary },
     });
     store.setComposerError(null);
-    store.showToast(`已重新激活 Agent：${summary.name}`);
   } catch (err) {
     store.patchDrawer({ error: { code: err.code, message: err.message } });
     store.setComposerError(err);
-    store.showToast(`激活失败：${formatErrorBrief(err)}`);
+    store.showErrorToast(`激活失败：${formatErrorBrief(err)}`);
   }
 }
 
 async function handleCloneAgent(agentId) {
   try {
     const detail = await api.cloneAgent(agentId, { created_by: 'human' });
+    if (detail.project_id) {
+      store.expandProject(detail.project_id);
+    }
     store.setSelectedAgent(detail.agent_id);
     store.setAgentDetail(detail);
     store.setDrawer(null);
-    store.showToast(`已克隆 Agent：${detail.name}`);
   } catch (err) {
     store.patchDrawer({ error: { code: err.code, message: err.message } });
-    store.showToast(`克隆失败：${formatErrorBrief(err)}`);
+    store.showErrorToast(`克隆失败：${formatErrorBrief(err)}`);
   }
 }
 
@@ -457,10 +786,9 @@ async function handleConfirmDeleteAgent(agentId) {
     if (outcome.selectionChanged && outcome.nextSelectedId) {
       loadAgentDetail(outcome.nextSelectedId);
     }
-    store.showToast('已删除常驻 Agent');
   } catch (err) {
     store.patchDrawer({ error: { code: err.code, message: err.message } });
-    store.showToast(`删除失败：${formatErrorBrief(err)}`);
+    store.showErrorToast(`删除失败：${formatErrorBrief(err)}`);
   }
 }
 
@@ -472,21 +800,39 @@ async function handleConfirmDeletePreset(presetId) {
       payload: { preset_id: presetId },
     });
     store.patchDrawer({ confirmDeletePresetId: null, error: null });
-    store.showToast('已删除角色预设');
   } catch (err) {
     store.patchDrawer({ error: { code: err.code, message: err.message } });
-    store.showToast(`删除预设失败：${formatErrorBrief(err)}`);
+    store.showErrorToast(`删除预设失败：${formatErrorBrief(err)}`);
   }
 }
 
 async function handleSubmitAgentCreate(payload) {
+  const drawer = store.getState().drawer;
+  const reqBody = { ...payload };
+  if (isRealProjectId(drawer?.projectId)) {
+    reqBody.project_id = drawer.projectId;
+  }
+
   store.patchDrawer({ submitting: true, error: null, validationError: null });
   try {
-    const detail = await api.createAgent(payload);
+    const detail = await api.createAgent(reqBody);
+    if (detail.project_id) {
+      const hasProj = store.getState().projects.some((p) => p.project_id === detail.project_id);
+      if (!hasProj) {
+        try {
+          const projectList = await api.listProjects();
+          for (const proj of projectList.items || []) {
+            store.upsertProjectRecord(proj);
+          }
+        } catch (_err) {
+          // SSE project.created will reconcile if list refresh fails.
+        }
+      }
+      store.expandProject(detail.project_id);
+    }
     store.setSelectedAgent(detail.agent_id);
     store.setAgentDetail(detail);
     store.setDrawer(null);
-    store.showToast(`已创建常驻 Agent：${detail.name}`);
   } catch (err) {
     store.patchDrawer({
       submitting: false,
@@ -501,7 +847,6 @@ async function handleSubmitAgentUpdate(agentId, payload) {
     const detail = await api.updateAgent(agentId, payload);
     store.setAgentDetail(detail);
     store.setDrawer(null);
-    store.showToast(`已更新配置：${detail.name}`);
   } catch (err) {
     store.patchDrawer({
       submitting: false,
@@ -516,7 +861,6 @@ async function handleSubmitPresetCreate(payload) {
     const created = await api.createPreset(payload);
     store.applyEvent({ type: 'preset.created', payload: { preset: created } });
     openPresetsDrawer();
-    store.showToast(`已新建预设：${created.name}`);
   } catch (err) {
     store.patchDrawer({
       submitting: false,
@@ -531,7 +875,6 @@ async function handleSubmitPresetUpdate(presetId, payload) {
     const updated = await api.updatePreset(presetId, payload);
     store.applyEvent({ type: 'preset.updated', payload: { preset: updated } });
     openPresetsDrawer();
-    store.showToast(`已更新预设：${updated.name}`);
   } catch (err) {
     store.patchDrawer({
       submitting: false,
@@ -540,13 +883,47 @@ async function handleSubmitPresetUpdate(presetId, payload) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Pure-UI Callback Wiring
+// ---------------------------------------------------------------------------
+
 const railCallbacks = {
+  onOpenPresets() {
+    openPresetsDrawer();
+  },
+  onOpenFsBrowser() {
+    openFsBrowserDrawer();
+  },
+  onDropProjectPath(cwd) {
+    handleDropProjectPath(cwd);
+  },
+  onToggleProjectCollapse(projectId) {
+    store.toggleProjectCollapse(projectId);
+  },
+  onOpenCreateInProject(projectId, cwd, projectName) {
+    store.expandProject(projectId);
+    openCreateAgentDrawer({
+      projectId,
+      cwd,
+      projectName,
+      lockCwd: true,
+    });
+  },
+  onStartRenameProject(projectId) {
+    store.setRenamingProjectId(projectId);
+  },
+  onCommitRenameProject(projectId, name) {
+    handleCommitRenameProject(projectId, name);
+  },
+  onCancelRenameProject() {
+    store.setRenamingProjectId(null);
+  },
+  onDeleteProject(projectId) {
+    handleDeleteProject(projectId);
+  },
   onSelectAgent(agentId) {
     store.setSelectedAgent(agentId);
     loadAgentDetail(agentId);
-  },
-  onFilterProject(cwd) {
-    store.setFilter({ cwd });
   },
   onFilterOrigin(origin) {
     store.setFilter({ origin });
@@ -554,11 +931,11 @@ const railCallbacks = {
   onSearchChange(search) {
     store.setFilter({ search });
   },
-  onOpenCreate() {
-    openCreateAgentDrawer();
+  onResetFilters() {
+    store.resetFilters();
   },
-  onOpenPresets() {
-    openPresetsDrawer();
+  onOpenQuota() {
+    openQuotaDrawer();
   },
   onReconnect() {
     handleReconnect();
@@ -569,8 +946,14 @@ const workspaceCallbacks = {
   onToggleMobileRail() {
     store.setMobileRailOpen(!store.getState().mobileRailOpen);
   },
+  onOpenFsBrowser() {
+    openFsBrowserDrawer();
+  },
   onOpenCreate() {
     openCreateAgentDrawer();
+  },
+  onRevealProject(projectId) {
+    store.expandProject(projectId);
   },
   onOpenInspector(agentId) {
     store.setDrawer({
@@ -579,6 +962,12 @@ const workspaceCallbacks = {
       error: null,
       confirmDeleteAgentId: null,
     });
+  },
+  onOpenHistory(agentId) {
+    openHistoryDrawer(agentId);
+  },
+  onNewSession(agentId) {
+    handleNewSession(agentId);
   },
   onCancelAgent(agentId) {
     handleCancelAgent(agentId);
@@ -602,14 +991,14 @@ const workspaceCallbacks = {
     const activeId = store.getState().selectedAgentId;
     if (activeId) store.setDraft(activeId, value);
   },
-  onToggleInterrupt(checked) {
-    store.setComposerOptions({ interrupt: checked });
-  },
-  onToggleWait(checked) {
-    store.setComposerOptions({ wait: checked });
-  },
   onSendMessage(agentId, opts) {
     handleSendMessage(agentId, opts);
+  },
+  onSwitchAgentModel(agentId, modelId) {
+    handleSwitchAgentModel(agentId, modelId);
+  },
+  onUploadFiles(agentId, files, selection) {
+    handleUploadFiles(agentId, files, selection);
   },
   onDismissComposerError() {
     store.setComposerError(null);
@@ -648,7 +1037,7 @@ const drawerCallbacks = {
     handleConfirmDeleteAgent(agentId);
   },
   onUsePreset(presetId) {
-    openCreateAgentDrawer(presetId);
+    openCreateAgentDrawer({ presetId });
   },
   onNewPreset() {
     openPresetFormDrawer();
@@ -711,24 +1100,85 @@ const drawerCallbacks = {
   onSubmitPresetUpdate(presetId, payload) {
     handleSubmitPresetUpdate(presetId, payload);
   },
+
+  // History sub-drawer callbacks
+  onNewSession(agentId) {
+    handleNewSession(agentId);
+  },
+  onRefreshHistory(agentId) {
+    const query = store.getState().history?.query || '';
+    loadSessions(agentId, query);
+  },
+  onSwitchSession(agentId, sessionId) {
+    handleSwitchSession(agentId, sessionId);
+  },
+  onHistorySearchChange(query) {
+    const agentId = store.getState().drawer?.agentId || store.getState().selectedAgentId;
+    store.setHistory({ query });
+    if (historySearchTimer !== null) clearTimeout(historySearchTimer);
+    historySearchTimer = setTimeout(() => {
+      historySearchTimer = null;
+      if (agentId && store.getState().drawer?.type === 'history') {
+        loadSessions(agentId, query);
+      }
+    }, 180);
+  },
+  onRequestDeleteSession(sessionId) {
+    store.patchDrawer({ confirmDeleteSessionId: sessionId });
+  },
+  onCancelDeleteSession() {
+    store.patchDrawer({ confirmDeleteSessionId: null });
+  },
+  onConfirmDeleteSession(agentId, sessionId) {
+    handleConfirmDeleteSession(agentId, sessionId);
+  },
+
+  // Quota & Models sub-drawer callbacks
+  onRefreshQuota({ force = true } = {}) {
+    loadUsage({ refresh: Boolean(force) });
+  },
+  onRefreshModels({ force = true } = {}) {
+    loadModels({ refresh: Boolean(force) });
+  },
+  onQuotaModelSearchChange(modelQuery) {
+    store.patchDrawer({ modelQuery });
+  },
+  onSwitchAgentModel(agentId, modelId) {
+    handleSwitchAgentModel(agentId, modelId);
+  },
+
+  // Local Directory Browser sub-drawer callbacks
+  onBrowseFs(path) {
+    loadFsList(path);
+  },
+  onFsPathInputChange(pathInput) {
+    fsPathInputDirty = true;
+    store.setFsBrowser({ pathInput }, { rerender: false });
+  },
+  onFsProjectNameChange(projectName) {
+    store.setFsBrowser({ projectName }, { rerender: false });
+  },
+  onConfirmAddProject(payload) {
+    handleConfirmAddProject(payload);
+  },
 };
 
-function renderToast(toast) {
-  if (!toastEl || !toast || toast.id === lastToastId) return;
-  lastToastId = toast.id;
-  toastEl.textContent = toast.message;
-  toastEl.classList.add('show');
-  if (toastTimer !== null) clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => {
-    toastEl.classList.remove('show');
-    toastTimer = null;
-  }, 2400);
+function renderErrorToast(errorToast) {
+  if (!errorToastEl || !errorToast || errorToast.id === lastErrorToastId) return;
+  lastErrorToastId = errorToast.id;
+  errorToastEl.innerHTML = `${ICONS.alert}<span>${esc(errorToast.message)}</span>`;
+  errorToastEl.classList.add('show');
+  if (errorToastTimer !== null) clearTimeout(errorToastTimer);
+  errorToastTimer = setTimeout(() => {
+    errorToastEl.classList.remove('show');
+    errorToastTimer = null;
+  }, 3800);
 }
 
 function render(reason) {
   const st = store.getState();
-  if (reason === 'toast') {
-    renderToast(st.toast);
+  if (reason === 'error-toast') {
+    renderErrorToast(st.errorToast);
     return;
   }
 
@@ -736,18 +1186,47 @@ function render(reason) {
     railBackdropEl.classList.toggle('open', Boolean(st.mobileRailOpen));
   }
 
-  if (reason === 'mobile-rail') {
+  if (reason === 'mobile-rail' || reason === 'filter' || reason === 'project-tree') {
     renderRail(railEl, store.getRailState(), railCallbacks);
     return;
   }
 
-  if (reason === 'filter') {
+  if (reason === 'usage') {
     renderRail(railEl, store.getRailState(), railCallbacks);
+    if (st.drawer?.type === 'quota') {
+      renderDrawer(drawerBackdropEl, store.getDrawerState(), drawerCallbacks);
+    }
     return;
   }
 
-  if (reason === 'drawer' || reason === 'drawer-form' || reason === 'mcp-catalog') {
+  if (
+    reason === 'drawer' ||
+    reason === 'drawer-form' ||
+    reason === 'mcp-catalog' ||
+    reason === 'history' ||
+    reason === 'fs-browser'
+  ) {
     renderDrawer(drawerBackdropEl, store.getDrawerState(), drawerCallbacks);
+    return;
+  }
+
+  if (
+    reason === 'upload-state' ||
+    reason === 'composer-sending' ||
+    reason === 'composer-error' ||
+    reason === 'clear-draft' ||
+    reason === 'copied-wait' ||
+    reason === 'toggle-trace'
+  ) {
+    renderWorkspace(workspaceEl, store.getWorkspaceState(), workspaceCallbacks);
+    return;
+  }
+
+  if (reason === 'switching-model') {
+    renderWorkspace(workspaceEl, store.getWorkspaceState(), workspaceCallbacks);
+    if (st.drawer?.type === 'quota' || st.drawer?.type === 'inspector') {
+      renderDrawer(drawerBackdropEl, store.getDrawerState(), drawerCallbacks);
+    }
     return;
   }
 
@@ -760,7 +1239,7 @@ function render(reason) {
   renderRail(railEl, store.getRailState(), railCallbacks);
   renderWorkspace(workspaceEl, store.getWorkspaceState(), workspaceCallbacks);
   renderDrawer(drawerBackdropEl, store.getDrawerState(), drawerCallbacks);
-  renderToast(st.toast);
+  renderErrorToast(st.errorToast);
 }
 
 store.subscribe((_state, reason) => {
@@ -772,6 +1251,14 @@ if (railBackdropEl) {
     store.setMobileRailOpen(false);
   });
 }
+
+// Prevent missed file/folder drops anywhere on the page from navigating away from the SPA.
+window.addEventListener('dragover', (event) => {
+  event.preventDefault();
+});
+window.addEventListener('drop', (event) => {
+  event.preventDefault();
+});
 
 document.addEventListener('keydown', (event) => {
   if (event.key === 'Escape') {
@@ -792,6 +1279,9 @@ const tickerId = setInterval(() => {
 
 window.addEventListener('beforeunload', () => {
   clearInterval(tickerId);
+  if (historySearchTimer !== null) clearTimeout(historySearchTimer);
+  if (errorToastTimer !== null) clearTimeout(errorToastTimer);
+  if (copiedWaitTimer !== null) clearTimeout(copiedWaitTimer);
   sseClient.close();
 });
 

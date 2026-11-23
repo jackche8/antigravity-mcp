@@ -16,7 +16,7 @@ from typing import Any
 
 import httpx
 import uvicorn
-from fastapi import FastAPI, Request, Response
+from fastapi import FastAPI, Request, Response, UploadFile
 from fastapi.routing import APIRoute
 
 from agy_hub.api.app import create_app
@@ -24,6 +24,7 @@ from agy_hub.config import HubConfig
 from agy_hub.logic.hub_client import HubClient
 from agy_hub.logic.models import HubEvent
 from agy_sdk.catalog import DEFAULT_MODEL, ModelCatalog
+from agy_sdk.usage import UsageClient
 
 FAKE_ACP_SCRIPT = Path(__file__).resolve().parents[1] / "helpers" / "fake_acp.py"
 
@@ -49,6 +50,21 @@ def _fake_catalog() -> ModelCatalog:
         )
 
     return ModelCatalog("agy", runner=_runner)
+
+
+def _fake_usage_client() -> UsageClient:
+    sample = (
+        "Quota:\n"
+        "Gemini Models          Weekly Limit Remaining     66%   2026-11-29 07:08 EST\n"
+        "Gemini Models          Five Hour Limit Remaining  78%   2026-11-23 09:21 EST\n"
+        "Claude and GPT models  Weekly Limit Remaining     48%   2026-11-30 00:19 EST\n"
+        "Claude and GPT models  Five Hour Limit Remaining  100%  2026-11-23 13:35 EST\n"
+    )
+
+    def _runner(cmd: Sequence[str], _timeout: float) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(list(cmd), 0, stdout=sample, stderr="")
+
+    return UsageClient("agy", runner=_runner)
 
 
 def _make_workspace(tmp_path: Path) -> tuple[Path, Path]:
@@ -100,6 +116,7 @@ async def _live_server(
     web_dir: Path | None = None,
     heartbeat_sec: float = 0.2,
     model_catalog: ModelCatalog | None = None,
+    usage_client: UsageClient | None = None,
     app_out: list[FastAPI] | None = None,
     asgi_wrapper: Callable[[FastAPI], Any] | None = None,
 ) -> AsyncIterator[tuple[str, Path, Path]]:
@@ -118,6 +135,7 @@ async def _live_server(
         cfg,
         acp_command_override=[sys.executable, "-u", str(FAKE_ACP_SCRIPT)],
         model_catalog=model_catalog or _fake_catalog(),
+        usage_client=usage_client or _fake_usage_client(),
         web_dir=web_dir if web_dir is not None else tmp_path / "missing_web",
         heartbeat_sec=heartbeat_sec,
     )
@@ -164,12 +182,21 @@ def test_route_mount_table_and_endpoint_signatures(tmp_path: Path) -> None:
             assert sig.parameters["request"].annotation is Request, full_path
         if "response" in sig.parameters:
             assert sig.parameters["response"].annotation is Response, full_path
+        if "file" in sig.parameters:
+            assert sig.parameters["file"].annotation is UploadFile, full_path
 
     expected = {
         ("GET", "/api/health"),
         ("GET", "/api/meta"),
         ("GET", "/api/mcp-catalog"),
+        ("GET", "/api/usage"),
+        ("GET", "/api/models"),
         ("GET", "/api/events"),
+        ("GET", "/api/projects"),
+        ("POST", "/api/projects"),
+        ("PATCH", "/api/projects/{project_id}"),
+        ("DELETE", "/api/projects/{project_id}"),
+        ("GET", "/api/fs/list"),
         ("GET", "/api/agents"),
         ("POST", "/api/agents"),
         ("GET", "/api/agents/{agent_id}"),
@@ -181,8 +208,13 @@ def test_route_mount_table_and_endpoint_signatures(tmp_path: Path) -> None:
         ("POST", "/api/agents/{agent_id}/reopen"),
         ("DELETE", "/api/agents/{agent_id}"),
         ("GET", "/api/agents/{agent_id}/messages"),
+        ("POST", "/api/agents/{agent_id}/uploads"),
         ("POST", "/api/agents/{agent_id}/turns/{turn_id}/retry"),
         ("GET", "/api/agents/{agent_id}/wait"),
+        ("GET", "/api/agents/{agent_id}/sessions"),
+        ("POST", "/api/agents/{agent_id}/sessions"),
+        ("POST", "/api/agents/{agent_id}/sessions/{session_id}/activate"),
+        ("DELETE", "/api/agents/{agent_id}/sessions/{session_id}"),
         ("GET", "/api/presets"),
         ("GET", "/api/presets/{preset_id}"),
         ("POST", "/api/presets"),
@@ -548,3 +580,169 @@ async def test_sse_eager_subscription_clean_disconnect_and_nonblocking_meta(
         await asyncio.wait_for(unsub_done.wait(), timeout=5.0)
         assert bus.subscriber_count == 0
         assert spy.server_errors == []
+
+
+async def test_v2_projects_fs_sessions_uploads_usage_models_real_chain(tmp_path: Path) -> None:
+    """Real-chain HTTP + SSE verification for all v2 backend endpoints & loopback guard."""
+    extra_dir = tmp_path / "extra_proj"
+    extra_dir.mkdir()
+    (extra_dir / ".mcp.json").write_text('{"mcpServers":{}}', encoding="utf-8")
+
+    apps: list[FastAPI] = []
+    async with (
+        _live_server(tmp_path / "v2_live", app_out=apps) as (base_url, _gemini, proj),
+        httpx.AsyncClient(base_url=base_url) as client,
+    ):
+        # 1. Projects REST (201 new -> 200 idempotent non-overwrite -> PATCH -> 409 non-empty)
+        r_p1 = await client.post("/api/projects", json={"cwd": str(proj), "name": "Workspace A"})
+        assert r_p1.status_code == 201
+        p1_body = r_p1.json()
+        assert p1_body["created"] is True and p1_body["project"]["name"] == "Workspace A"
+        pid = p1_body["project"]["project_id"]
+
+        r_ren = await client.patch(f"/api/projects/{pid}", json={"name": "Workspace Renamed"})
+        assert r_ren.status_code == 200 and r_ren.json()["name"] == "Workspace Renamed"
+
+        r_imm = await client.patch(f"/api/projects/{pid}", json={"cwd": str(extra_dir)})
+        assert r_imm.status_code == 422 and r_imm.json()["error"]["code"] == "CWD_IMMUTABLE"
+
+        r_p1_dup = await client.post(
+            "/api/projects", json={"cwd": str(proj), "name": "Must Not Overwrite"}
+        )
+        assert r_p1_dup.status_code == 200
+        assert r_p1_dup.json()["created"] is False
+        assert r_p1_dup.json()["project"]["name"] == "Workspace Renamed"
+
+        # 2. FS browser loopback success (incl. .mcp.json probe) + non-loopback 403 guard
+        r_fs = await client.get("/api/fs/list", params={"path": str(tmp_path)})
+        assert r_fs.status_code == 200
+        fs_entries = {e["name"]: e for e in r_fs.json()["entries"]}
+        assert fs_entries["extra_proj"]["has_mcp_config"] is True
+
+        # Verify non-loopback & missing client are rejected with 403 FORBIDDEN_NON_LOOPBACK
+        app_obj = apps[0]
+        for spoof_client in (("192.0.2.55", 50000), None):
+            async def _spoof_asgi(
+                scope: dict[str, Any],
+                receive: Any,
+                send: Any,
+                _c: tuple[str, int] | None = spoof_client,
+            ) -> None:
+                patched = dict(scope)
+                patched["client"] = _c
+                await app_obj(patched, receive, send)
+
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=_spoof_asgi),
+                base_url="http://127.0.0.1",
+            ) as remote_client:
+                r_forb = await remote_client.get("/api/fs/list", params={"path": str(tmp_path)})
+                assert r_forb.status_code == 403
+                assert r_forb.json()["error"]["code"] == "FORBIDDEN_NON_LOOPBACK"
+
+        # 3. Create agent by project_id only -> sessions, auto-title, retry mismatch, uploads
+        r_agt = await client.post("/api/agents", json={"project_id": pid, "name": "V2 Agent"})
+        assert r_agt.status_code == 201
+        aid = r_agt.json()["agent_id"]
+        ses1_id = r_agt.json()["active_session_id"]
+        assert r_agt.json()["session_count"] == 1
+
+        r_del_ne = await client.delete(f"/api/projects/{pid}")
+        assert r_del_ne.status_code == 409
+        assert r_del_ne.json()["error"]["code"] == "PROJECT_NOT_EMPTY"
+
+        # Send turn 1 (auto-titles session + emits session.updated)
+        r_send = await client.post(
+            f"/api/agents/{aid}/send",
+            json={"prompt": "首轮自动标题测试", "wait": True, "interrupt": False},
+        )
+        assert r_send.status_code == 200
+        t1_id = r_send.json()["turn_id"]
+
+        # Create session 2 -> activate -> cross-session retry 409 -> delete inactive session
+        r_ses2 = await client.post(f"/api/agents/{aid}/sessions", json={"title": "Session Two"})
+        assert r_ses2.status_code == 201
+        ses2_id = r_ses2.json()["session_id"]
+
+        r_retry_bad = await client.post(
+            f"/api/agents/{aid}/turns/{t1_id}/retry", json={"wait": False}
+        )
+        assert r_retry_bad.status_code == 409
+        assert r_retry_bad.json()["error"]["code"] == "SESSION_MISMATCH"
+
+        r_ses_list = await client.get(f"/api/agents/{aid}/sessions")
+        assert r_ses_list.status_code == 200 and r_ses_list.json()["total"] == 2
+
+        r_act = await client.post(f"/api/agents/{aid}/sessions/{ses1_id}/activate")
+        assert r_act.status_code == 200 and r_act.json()["active_session_id"] == ses1_id
+
+        r_del_ses = await client.delete(f"/api/agents/{aid}/sessions/{ses2_id}")
+        assert r_del_ses.status_code == 200 and r_del_ses.json()["deleted"] is True
+
+        # 4. Streaming multipart upload (201) + 0-byte 400 + delete cleanup
+        r_up = await client.post(
+            f"/api/agents/{aid}/uploads",
+            files={"file": ("说明文档.txt", b"v2-upload-content", "text/plain")},
+        )
+        assert r_up.status_code == 201
+        up_path = Path(r_up.json()["path"])
+        assert up_path.is_file() and up_path.read_bytes() == b"v2-upload-content"
+
+        r_up_empty = await client.post(
+            f"/api/agents/{aid}/uploads",
+            files={"file": ("empty.txt", b"", "text/plain")},
+        )
+        assert r_up_empty.status_code == 400
+        assert r_up_empty.json()["error"]["code"] == "EMPTY_ATTACHMENT"
+
+        # 5. Usage & Models endpoints (cached + refresh)
+        r_u1 = await client.get("/api/usage")
+        assert r_u1.status_code == 200 and r_u1.json()["cached"] is False
+        assert len(r_u1.json()["buckets"]) == 2
+        r_u2 = await client.get("/api/usage")
+        assert r_u2.status_code == 200 and r_u2.json()["cached"] is True
+        r_u3 = await client.get("/api/usage", params={"refresh": "true"})
+        assert r_u3.status_code == 200 and r_u3.json()["cached"] is False
+
+        r_m1 = await client.get("/api/models")
+        assert r_m1.status_code == 200 and r_m1.json()["default_model"] == DEFAULT_MODEL
+        r_m2 = await client.get("/api/models")
+        assert r_m2.status_code == 200 and r_m2.json()["cached"] is True
+
+        # 6. Verify session.* durable events BEFORE delete_agent cascades agent-scoped rows
+        pre_delete_events = {e.type for e in apps[0].state.hub.store.list_events_after(0)}
+        assert {
+            "project.created",
+            "project.updated",
+            "session.created",
+            "session.updated",
+            "session.activated",
+            "session.deleted",
+        } <= pre_delete_events
+
+        # Delete agent -> uploads dir cleaned -> delete project -> project.deleted durable
+        assert (await client.delete(f"/api/agents/{aid}")).status_code == 200
+        assert not up_path.exists()
+        assert (await client.delete(f"/api/projects/{pid}")).status_code == 200
+
+        post_delete_events = {e.type for e in apps[0].state.hub.store.list_events_after(0)}
+        assert "project.deleted" in post_delete_events
+
+    # 7. Fail-loud /api/usage -> 504 USAGE_QUERY_TIMEOUT & 502 USAGE_QUERY_FAILED
+    def _timeout_runner(cmd: Sequence[str], timeout: float) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(list(cmd), timeout)
+
+    async with _live_server(
+        tmp_path / "v2_usage_to", usage_client=UsageClient("agy", runner=_timeout_runner)
+    ) as (base_url_to, _, _), httpx.AsyncClient(base_url=base_url_to) as c_to:
+        r_to = await c_to.get("/api/usage")
+        assert r_to.status_code == 504 and r_to.json()["error"]["code"] == "USAGE_QUERY_TIMEOUT"
+
+    def _fail_runner(cmd: Sequence[str], _timeout: float) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(list(cmd), 1, stdout="", stderr="auth expired")
+
+    async with _live_server(
+        tmp_path / "v2_usage_fail", usage_client=UsageClient("agy", runner=_fail_runner)
+    ) as (base_url_f, _, _), httpx.AsyncClient(base_url=base_url_f) as c_f:
+        r_fail = await c_f.get("/api/usage")
+        assert r_fail.status_code == 502 and r_fail.json()["error"]["code"] == "USAGE_QUERY_FAILED"

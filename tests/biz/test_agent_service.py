@@ -221,6 +221,10 @@ async def test_send_interrupt_busy_closed_reopen_retry_and_wait_timeout(tmp_path
         with pytest.raises(HubError) as closed_exc:
             await agent_svc.send_message(agent.agent_id, SendMessageRequest(prompt="blocked"))
         assert closed_exc.value.code == "AGENT_CLOSED"
+        with pytest.raises(HubError) as patch_closed_exc:
+            await agent_svc.update_agent(agent.agent_id, UpdateAgentRequest(name="Blocked"))
+        assert patch_closed_exc.value.code == "AGENT_CLOSED"
+        assert patch_closed_exc.value.status_code == 409
         assert closed_exc.value.status_code == 409
 
         reopened = await agent_svc.reopen_agent(agent.agent_id)

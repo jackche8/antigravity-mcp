@@ -18,8 +18,12 @@ from agy_hub.logic.models import (
     HubEvent,
     McpCatalogResponse,
     MetaResponse,
+    ModelsResponse,
     Origin,
     TurnStatus,
+    UsageBucketModel,
+    UsageResponse,
+    UsageWindowModel,
 )
 from agy_hub.logic.sdk_adapter import (
     sdk_builtin_tool_to_hub,
@@ -29,6 +33,7 @@ from agy_hub.logic.sdk_adapter import (
 )
 from agy_sdk.catalog import BUILTIN_TOOLS, DEFAULT_MODEL, TOOL_PROFILES
 from agy_sdk.mcp_catalog import discover_mcp_catalog
+from agy_sdk.types import UsageReport, UsageWindow
 
 if TYPE_CHECKING:
     from agy_hub.api.app import HubAppState
@@ -83,6 +88,33 @@ async def get_meta(request: Request) -> MetaResponse:
     )
 
 
+def _usage_window_to_model(window: UsageWindow | None) -> UsageWindowModel | None:
+    if window is None:
+        return None
+    return UsageWindowModel(
+        remaining_pct=window.remaining_pct,
+        resets_at=window.resets_at,
+        depleted=window.depleted,
+    )
+
+
+def _usage_report_to_response(report: UsageReport) -> UsageResponse:
+    return UsageResponse(
+        fetched_at=report.fetched_at,
+        cached=report.cached,
+        buckets=[
+            UsageBucketModel(
+                group=b.group,
+                short_label=b.short_label,
+                window_5h=_usage_window_to_model(b.window_5h),
+                window_weekly=_usage_window_to_model(b.window_weekly),
+            )
+            for b in report.buckets
+        ],
+        raw_lines=list(report.raw_lines),
+    )
+
+
 @router.get("/mcp-catalog", response_model=McpCatalogResponse)
 async def get_mcp_catalog(
     request: Request,
@@ -91,6 +123,33 @@ async def get_mcp_catalog(
     st = _state(request)
     cwd_path = Path(cwd) if cwd else None
     return sdk_catalog_result_to_hub(discover_mcp_catalog(st.config.global_gemini_dir, cwd_path))
+
+
+@router.get("/usage", response_model=UsageResponse)
+async def get_usage(
+    request: Request,
+    refresh: Annotated[bool, Query()] = False,
+) -> UsageResponse:
+    st = _state(request)
+    report = await asyncio.to_thread(st.usage_client.get_usage, force_refresh=refresh)
+    return _usage_report_to_response(report)
+
+
+@router.get("/models", response_model=ModelsResponse)
+async def get_models(
+    request: Request,
+    refresh: Annotated[bool, Query()] = False,
+) -> ModelsResponse:
+    st = _state(request)
+    models, models_error, cached = await asyncio.to_thread(
+        st.model_catalog.get_models_with_status, force_refresh=refresh
+    )
+    return ModelsResponse(
+        default_model=DEFAULT_MODEL,
+        models=[sdk_model_to_hub(m) for m in models],
+        models_error=models_error,
+        cached=cached,
+    )
 
 
 @router.get("/events")

@@ -112,6 +112,8 @@ def test_sqlite_store_fk_cascades_unique_presets_and_seed_once(tmp_path: Path) -
         active_step="Ready",
     )
     assert "agent-secret-xyz" not in agent.model_dump_json()
+    assert agent.project_id
+    assert agent.active_session_id is not None
     with_sec = store.get_agent_with_secrets("agt_1")
     assert with_sec is not None
     assert with_sec.stored_mcp_servers[0].env == {"API_KEY": "agent-secret-xyz"}
@@ -128,7 +130,8 @@ def test_sqlite_store_fk_cascades_unique_presets_and_seed_once(tmp_path: Path) -
         user_prompt="hi",
         assistant_markdown="hello",
     )
-    store.create_turn(turn)
+    created_turn = store.create_turn(turn)
+    assert created_turn.session_id == agent.active_session_id
     ev = store.append_event(HubEvent(type="agent.created", agent_id="agt_1", payload={"ok": True}))
     assert ev.seq is not None and ev.seq >= 1
 
@@ -138,9 +141,10 @@ def test_sqlite_store_fk_cascades_unique_presets_and_seed_once(tmp_path: Path) -
     assert after_preset_del is not None
     assert after_preset_del.preset_id is None
 
-    # Deleting agent cascades to turns & events (ON DELETE CASCADE)
+    # Deleting agent cascades to sessions, turns & events (ON DELETE CASCADE, no circular FK lock)
     assert store.delete_agent("agt_1") is True
     assert store.get_turn("agt_1", "trn_1") is None
+    assert store.list_sessions("agt_1") == []
     assert store.list_events_after(0, agent_id="agt_1") == []
 
 

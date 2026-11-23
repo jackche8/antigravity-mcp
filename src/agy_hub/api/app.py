@@ -12,17 +12,27 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from agy_hub.api import routes_agents, routes_meta, routes_presets
+from agy_hub.api import (
+    routes_agents,
+    routes_meta,
+    routes_presets,
+    routes_projects,
+    routes_sessions,
+)
 from agy_hub.biz.agent_service import AgentService
 from agy_hub.biz.preset_service import PresetService
+from agy_hub.biz.project_service import ProjectService
+from agy_hub.biz.session_service import SessionService
 from agy_hub.config import HubConfig
 from agy_hub.logic.event_bus import EventBus
 from agy_hub.logic.models import ErrorBody, ErrorEnvelope, HubError, utc_now_iso
 from agy_hub.logic.sdk_adapter import sdk_error_to_hub_error
 from agy_hub.logic.sqlite_store import SQLiteStore
+from agy_hub.logic.upload_store import UploadStore
 from agy_sdk.catalog import ModelCatalog
 from agy_sdk.errors import AgySdkError
 from agy_sdk.profile_store import ProfileStore
+from agy_sdk.usage import UsageClient
 
 _STATIC_MEDIA_TYPES: dict[str, str] = {
     ".js": "text/javascript; charset=utf-8",
@@ -42,9 +52,13 @@ class HubAppState:
     store: SQLiteStore
     event_bus: EventBus
     profile_store: ProfileStore
+    upload_store: UploadStore
     model_catalog: ModelCatalog
+    usage_client: UsageClient
     preset_service: PresetService
+    project_service: ProjectService
     agent_service: AgentService
+    session_service: SessionService
     started_at: str
     web_dir: Path
     heartbeat_sec: float
@@ -64,6 +78,7 @@ def create_app(
     *,
     acp_command_override: Sequence[str] | None = None,
     model_catalog: ModelCatalog | None = None,
+    usage_client: UsageClient | None = None,
     web_dir: Path | None = None,
     heartbeat_sec: float = 15.0,
     subscriber_queue_size: int = 256,
@@ -73,14 +88,17 @@ def create_app(
     store = SQLiteStore(cfg.db_path)
     event_bus = EventBus(store, subscriber_queue_size=subscriber_queue_size)
     profile_store = ProfileStore(cfg.profiles_dir, cfg.global_gemini_dir)
+    upload_store = UploadStore(cfg.uploads_dir)
     catalog = model_catalog or ModelCatalog(
         cfg.agy_bin, cache_ttl_sec=cfg.models_cache_ttl_sec
     )
+    usage = usage_client or UsageClient(cfg.agy_bin)
     preset_service = PresetService(
         store=store,
         event_bus=event_bus,
         global_gemini_dir=cfg.global_gemini_dir,
     )
+    project_service = ProjectService(store=store, event_bus=event_bus)
     agent_service = AgentService(
         store=store,
         profile_store=profile_store,
@@ -90,6 +108,12 @@ def create_app(
         control_rpc_timeout_sec=cfg.control_rpc_timeout_sec,
         cancel_grace_timeout_sec=cfg.cancel_grace_timeout_sec,
         acp_command_override=acp_command_override,
+        upload_store=upload_store,
+    )
+    session_service = SessionService(
+        store=store,
+        event_bus=event_bus,
+        agent_service=agent_service,
     )
     resolved_web_dir = (
         web_dir if web_dir is not None else Path(__file__).resolve().parent.parent / "web"
@@ -99,9 +123,13 @@ def create_app(
         store=store,
         event_bus=event_bus,
         profile_store=profile_store,
+        upload_store=upload_store,
         model_catalog=catalog,
+        usage_client=usage,
         preset_service=preset_service,
+        project_service=project_service,
         agent_service=agent_service,
+        session_service=session_service,
         started_at=utc_now_iso(),
         web_dir=resolved_web_dir,
         heartbeat_sec=heartbeat_sec,
@@ -158,7 +186,9 @@ def create_app(
 
     # Mount all API routers (single registration source)
     app.include_router(routes_meta.router)
+    app.include_router(routes_projects.router)
     app.include_router(routes_agents.router)
+    app.include_router(routes_sessions.router)
     app.include_router(routes_presets.router)
 
     # Explicit Phase 1-safe Web Console & /static/* endpoints (NEVER shadow /api/* 404s)

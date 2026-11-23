@@ -1,4 +1,4 @@
-"""SQLite WAL persistent store for agents, turns, durable events, and presets."""
+"""SQLite WAL persistent store for projects, agents, sessions, turns, durable events & presets."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from agy_hub.logic.migrations import DEFAULT_SESSION_TITLE, migrate_to_v2
 from agy_hub.logic.models import (
     AgentStatus,
     AgentSummary,
@@ -22,6 +23,8 @@ from agy_hub.logic.models import (
     McpServerStored,
     Origin,
     Preset,
+    Project,
+    SessionSummary,
     ThinkingBlock,
     TokenDelta,
     TokenUsage,
@@ -29,85 +32,83 @@ from agy_hub.logic.models import (
     ToolCallStatus,
     Turn,
     TurnStatus,
+    new_id,
     utc_now_iso,
 )
 from agy_sdk.catalog import DEFAULT_MODEL, TOOL_PROFILES
 
-_SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS meta_flags (
-    key TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-);
+_AGENT_SELECT_SQL = """
+SELECT
+    a.agent_id,
+    a.project_id,
+    a.active_session_id,
+    a.name,
+    a.cwd,
+    a.status,
+    a.model,
+    a.preset_id,
+    a.preset_name,
+    a.exclude_default_components,
+    a.system_prompt,
+    a.tools_json,
+    a.inherit_mcp,
+    a.catalog_refs_json,
+    a.mcp_servers_json,
+    s.agy_session_id AS conversation_id,
+    a.active_turn_id,
+    a.active_step,
+    a.elapsed_ms,
+    a.created_at,
+    a.last_activity_at,
+    a.created_by,
+    COALESCE(s.token_usage_json, '{}') AS session_token_usage_json
+FROM agents a
+LEFT JOIN sessions s ON a.active_session_id = s.session_id
+"""
 
-CREATE TABLE IF NOT EXISTS presets (
-    preset_id TEXT PRIMARY KEY,
-    name TEXT NOT NULL UNIQUE,
-    description TEXT NOT NULL,
-    model TEXT NOT NULL,
-    exclude_default_components INTEGER NOT NULL,
-    system_prompt TEXT NOT NULL,
-    tools_json TEXT NOT NULL,
-    inherit_mcp INTEGER NOT NULL,
-    catalog_refs_json TEXT NOT NULL,
-    mcp_servers_json TEXT NOT NULL,
-    created_by TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
+_PROJECT_SELECT_SQL = """
+SELECT
+    p.project_id,
+    p.name,
+    p.cwd,
+    p.created_at,
+    p.updated_at,
+    COUNT(a.agent_id) AS agent_count,
+    COALESCE(SUM(CASE WHEN a.status = 'running' THEN 1 ELSE 0 END), 0) AS running_count
+FROM projects p
+LEFT JOIN agents a ON a.project_id = p.project_id
+"""
 
-CREATE TABLE IF NOT EXISTS agents (
-    agent_id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    cwd TEXT NOT NULL,
-    status TEXT NOT NULL,
-    model TEXT NOT NULL,
-    preset_id TEXT REFERENCES presets(preset_id) ON DELETE SET NULL,
-    preset_name TEXT NOT NULL,
-    exclude_default_components INTEGER NOT NULL,
-    system_prompt TEXT NOT NULL,
-    tools_json TEXT NOT NULL,
-    inherit_mcp INTEGER NOT NULL,
-    catalog_refs_json TEXT NOT NULL,
-    mcp_servers_json TEXT NOT NULL,
-    conversation_id TEXT,
-    active_turn_id TEXT,
-    active_step TEXT NOT NULL,
-    elapsed_ms INTEGER NOT NULL,
-    created_at TEXT NOT NULL,
-    last_activity_at TEXT NOT NULL,
-    created_by TEXT NOT NULL,
-    token_usage_json TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS turns (
-    turn_id TEXT PRIMARY KEY,
-    agent_id TEXT NOT NULL REFERENCES agents(agent_id) ON DELETE CASCADE,
-    source TEXT NOT NULL,
-    status TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    finished_at TEXT,
-    duration_ms INTEGER NOT NULL,
-    wait_command TEXT NOT NULL,
-    user_prompt TEXT NOT NULL,
-    thinking_json TEXT NOT NULL,
-    tool_calls_json TEXT NOT NULL,
-    assistant_markdown TEXT NOT NULL,
-    error_detail_json TEXT,
-    token_delta_json TEXT NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_turns_agent_created ON turns(agent_id, created_at);
-
-CREATE TABLE IF NOT EXISTS events (
-    seq INTEGER PRIMARY KEY AUTOINCREMENT,
-    type TEXT NOT NULL,
-    agent_id TEXT REFERENCES agents(agent_id) ON DELETE CASCADE,
-    turn_id TEXT,
-    timestamp TEXT NOT NULL,
-    payload_json TEXT NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_events_agent_seq ON events(agent_id, seq);
+_SESSION_SELECT_SQL = """
+SELECT
+    s.session_id,
+    s.agent_id,
+    s.agy_session_id,
+    s.title,
+    s.token_usage_json,
+    s.created_at,
+    s.last_activity_at,
+    CASE WHEN a.active_session_id = s.session_id THEN 1 ELSE 0 END AS is_active,
+    (
+        SELECT COUNT(*) FROM turns t
+        WHERE t.agent_id = s.agent_id AND t.session_id = s.session_id
+    ) AS turn_count,
+    COALESCE(
+        (
+            SELECT t.assistant_markdown FROM turns t
+            WHERE t.agent_id = s.agent_id AND t.session_id = s.session_id
+              AND t.assistant_markdown != ''
+            ORDER BY t.rowid DESC LIMIT 1
+        ),
+        (
+            SELECT t.user_prompt FROM turns t
+            WHERE t.agent_id = s.agent_id AND t.session_id = s.session_id
+            ORDER BY t.rowid DESC LIMIT 1
+        ),
+        ''
+    ) AS raw_preview
+FROM sessions s
+JOIN agents a ON a.agent_id = s.agent_id
 """
 
 
@@ -135,6 +136,40 @@ def _parse_stored_mcps(raw: str) -> list[McpServerStored]:
     return [McpServerStored.model_validate(item) for item in json.loads(raw)]
 
 
+def _summarize_preview(raw: str, *, max_len: int = 120) -> str:
+    collapsed = " ".join(raw.split())
+    if len(collapsed) <= max_len:
+        return collapsed
+    return collapsed[:max_len] + "…"
+
+
+def _row_to_project(row: sqlite3.Row) -> Project:
+    return Project(
+        project_id=row["project_id"],
+        name=row["name"],
+        cwd=row["cwd"],
+        agent_count=int(row["agent_count"]),
+        running_count=int(row["running_count"]),
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+    )
+
+
+def _row_to_session(row: sqlite3.Row) -> SessionSummary:
+    return SessionSummary(
+        session_id=row["session_id"],
+        agent_id=row["agent_id"],
+        agy_session_id=row["agy_session_id"],
+        title=row["title"],
+        preview=_summarize_preview(str(row["raw_preview"] or "")),
+        turn_count=int(row["turn_count"]),
+        is_active=bool(row["is_active"]),
+        token_usage=TokenUsage.model_validate_json(row["token_usage_json"]),
+        created_at=row["created_at"],
+        last_activity_at=row["last_activity_at"],
+    )
+
+
 def _row_to_preset_with_secrets(row: sqlite3.Row) -> PresetRecordWithSecrets:
     stored = _parse_stored_mcps(row["mcp_servers_json"])
     preset = Preset(
@@ -159,6 +194,8 @@ def _row_to_agent_with_secrets(row: sqlite3.Row) -> AgentRecordWithSecrets:
     stored = _parse_stored_mcps(row["mcp_servers_json"])
     summary = AgentSummary(
         agent_id=row["agent_id"],
+        project_id=row["project_id"],
+        active_session_id=row["active_session_id"],
         name=row["name"],
         cwd=row["cwd"],
         status=AgentStatus(row["status"]),
@@ -178,7 +215,7 @@ def _row_to_agent_with_secrets(row: sqlite3.Row) -> AgentRecordWithSecrets:
         created_at=row["created_at"],
         last_activity_at=row["last_activity_at"],
         created_by=Origin(row["created_by"]),
-        token_usage=TokenUsage.model_validate_json(row["token_usage_json"]),
+        token_usage=TokenUsage.model_validate_json(row["session_token_usage_json"]),
     )
     return AgentRecordWithSecrets(summary=summary, stored_mcp_servers=stored)
 
@@ -188,6 +225,7 @@ def _row_to_turn(row: sqlite3.Row) -> Turn:
     return Turn(
         turn_id=row["turn_id"],
         agent_id=row["agent_id"],
+        session_id=row["session_id"],
         source=Origin(row["source"]),
         status=TurnStatus(row["status"]),
         created_at=row["created_at"],
@@ -253,7 +291,7 @@ class SQLiteStore:
 
     def _init_schema(self) -> None:
         with self._tx() as conn:
-            conn.executescript(_SCHEMA_SQL)
+            migrate_to_v2(conn)
 
     def seed_default_presets_if_empty(self) -> list[Preset]:
         """Seed 3 starter presets once on a brand-new database (never re-seeds if user deletes)."""
@@ -474,8 +512,271 @@ class SQLiteStore:
             return cur.rowcount > 0
 
     # ------------------------------------------------------------------
+    # Projects CRUD
+    # ------------------------------------------------------------------
+
+    def _get_project_conn(self, conn: sqlite3.Connection, project_id: str) -> Project | None:
+        row = conn.execute(
+            f"{_PROJECT_SELECT_SQL} WHERE p.project_id = ? GROUP BY p.project_id",
+            (project_id,),
+        ).fetchone()
+        return _row_to_project(row) if row is not None else None
+
+    def _ensure_project_conn(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        cwd: str,
+        name: str | None = None,
+        project_id: str | None = None,
+    ) -> tuple[Project, bool]:
+        existing = conn.execute(
+            "SELECT project_id FROM projects WHERE cwd = ?", (cwd,)
+        ).fetchone()
+        if existing is not None:
+            proj = self._get_project_conn(conn, str(existing["project_id"]))
+            assert proj is not None
+            return proj, False
+
+        now = utc_now_iso()
+        pid = project_id or new_id("prj")
+        resolved_name = name.strip() if name and name.strip() else (Path(cwd).name or cwd)
+        try:
+            conn.execute(
+                """
+                INSERT INTO projects (project_id, name, cwd, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (pid, resolved_name, cwd, now, now),
+            )
+            proj = self._get_project_conn(conn, pid)
+            assert proj is not None
+            return proj, True
+        except sqlite3.IntegrityError:
+            existing = conn.execute(
+                "SELECT project_id FROM projects WHERE cwd = ?", (cwd,)
+            ).fetchone()
+            assert existing is not None
+            proj = self._get_project_conn(conn, str(existing["project_id"]))
+            assert proj is not None
+            return proj, False
+
+    def ensure_project(
+        self,
+        *,
+        cwd: str,
+        name: str | None = None,
+        project_id: str | None = None,
+    ) -> tuple[Project, bool]:
+        """Idempotently ensure a project for `cwd`; NEVER overwrites an existing project's name."""
+        with self._tx() as conn:
+            return self._ensure_project_conn(conn, cwd=cwd, name=name, project_id=project_id)
+
+    def get_project(self, project_id: str) -> Project | None:
+        with self._tx() as conn:
+            return self._get_project_conn(conn, project_id)
+
+    def get_project_by_cwd(self, cwd: str) -> Project | None:
+        with self._tx() as conn:
+            row = conn.execute(
+                f"{_PROJECT_SELECT_SQL} WHERE p.cwd = ? GROUP BY p.project_id", (cwd,)
+            ).fetchone()
+            return _row_to_project(row) if row is not None else None
+
+    def list_projects(self) -> list[Project]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                f"{_PROJECT_SELECT_SQL} GROUP BY p.project_id "
+                "ORDER BY p.updated_at DESC, p.created_at DESC"
+            ).fetchall()
+            return [_row_to_project(r) for r in rows]
+
+    def update_project(self, project_id: str, *, name: str) -> Project | None:
+        now = utc_now_iso()
+        with self._tx() as conn:
+            cur = conn.execute(
+                "UPDATE projects SET name = ?, updated_at = ? WHERE project_id = ?",
+                (name, now, project_id),
+            )
+            if cur.rowcount == 0:
+                return None
+            return self._get_project_conn(conn, project_id)
+
+    def delete_project(self, project_id: str) -> bool:
+        try:
+            with self._tx() as conn:
+                cur = conn.execute("DELETE FROM projects WHERE project_id = ?", (project_id,))
+                return cur.rowcount > 0
+        except sqlite3.IntegrityError as exc:
+            raise HubError(
+                "PROJECT_NOT_EMPTY",
+                f"Project '{project_id}' still contains agents; delete or move them first.",
+                status_code=409,
+                details={"project_id": project_id},
+            ) from exc
+
+    # ------------------------------------------------------------------
+    # Sessions CRUD (sole authoritative write path for agy_session_id & token_usage)
+    # ------------------------------------------------------------------
+
+    def _get_session_conn(
+        self, conn: sqlite3.Connection, agent_id: str, session_id: str
+    ) -> SessionSummary | None:
+        row = conn.execute(
+            f"{_SESSION_SELECT_SQL} WHERE s.agent_id = ? AND s.session_id = ?",
+            (agent_id, session_id),
+        ).fetchone()
+        return _row_to_session(row) if row is not None else None
+
+    def create_session(
+        self,
+        *,
+        agent_id: str,
+        session_id: str | None = None,
+        title: str | None = None,
+        activate: bool = True,
+        status: AgentStatus | None = None,
+        active_step: str | None = None,
+    ) -> SessionSummary:
+        now = utc_now_iso()
+        sid = session_id or new_id("ses")
+        clean_title = title.strip() if title and title.strip() else DEFAULT_SESSION_TITLE
+        with self._tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO sessions (
+                    session_id, agent_id, agy_session_id, title,
+                    token_usage_json, created_at, last_activity_at
+                ) VALUES (?, ?, NULL, ?, ?, ?, ?)
+                """,
+                (sid, agent_id, clean_title, TokenUsage().model_dump_json(), now, now),
+            )
+            if activate:
+                sets = ["active_session_id = ?", "last_activity_at = ?", "elapsed_ms = 0"]
+                params: list[Any] = [sid, now]
+                if status is not None:
+                    sets.append("status = ?")
+                    params.append(status.value)
+                if active_step is not None:
+                    sets.append("active_step = ?")
+                    params.append(active_step)
+                params.append(agent_id)
+                conn.execute(f"UPDATE agents SET {', '.join(sets)} WHERE agent_id = ?", params)
+            created = self._get_session_conn(conn, agent_id, sid)
+            assert created is not None
+            return created
+
+    def get_session(self, agent_id: str, session_id: str) -> SessionSummary | None:
+        with self._tx() as conn:
+            return self._get_session_conn(conn, agent_id, session_id)
+
+    def count_sessions(self, agent_id: str) -> int:
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM sessions WHERE agent_id = ?", (agent_id,)
+            ).fetchone()
+            return int(row[0]) if row is not None else 0
+
+    def list_sessions(self, agent_id: str, *, q: str | None = None) -> list[SessionSummary]:
+        clauses = ["s.agent_id = ?"]
+        params: list[Any] = [agent_id]
+        if q and q.strip():
+            like = f"%{q.strip().lower()}%"
+            clauses.append(
+                "(LOWER(s.title) LIKE ? OR EXISTS ("
+                "SELECT 1 FROM turns t "
+                "WHERE t.agent_id = s.agent_id AND t.session_id = s.session_id "
+                "AND (LOWER(t.user_prompt) LIKE ? OR LOWER(t.assistant_markdown) LIKE ?)"
+                "))"
+            )
+            params.extend([like, like, like])
+        sql = (
+            f"{_SESSION_SELECT_SQL} WHERE {' AND '.join(clauses)} "
+            "ORDER BY is_active DESC, s.last_activity_at DESC, s.created_at DESC"
+        )
+        with self._tx() as conn:
+            rows = conn.execute(sql, params).fetchall()
+            return [_row_to_session(r) for r in rows]
+
+    def update_session_title(
+        self, agent_id: str, session_id: str, title: str
+    ) -> SessionSummary | None:
+        cleaned = title.strip() or DEFAULT_SESSION_TITLE
+        with self._tx() as conn:
+            cur = conn.execute(
+                "UPDATE sessions SET title = ? WHERE agent_id = ? AND session_id = ?",
+                (cleaned, agent_id, session_id),
+            )
+            if cur.rowcount == 0:
+                return None
+            return self._get_session_conn(conn, agent_id, session_id)
+
+    def activate_session(
+        self,
+        agent_id: str,
+        session_id: str,
+        *,
+        status: AgentStatus | None = None,
+        active_step: str | None = None,
+    ) -> SessionSummary | None:
+        now = utc_now_iso()
+        with self._tx() as conn:
+            exists = conn.execute(
+                "SELECT 1 FROM sessions WHERE agent_id = ? AND session_id = ?",
+                (agent_id, session_id),
+            ).fetchone()
+            if exists is None:
+                return None
+            sets = ["active_session_id = ?", "last_activity_at = ?", "elapsed_ms = 0"]
+            params: list[Any] = [session_id, now]
+            if status is not None:
+                sets.append("status = ?")
+                params.append(status.value)
+            if active_step is not None:
+                sets.append("active_step = ?")
+                params.append(active_step)
+            params.append(agent_id)
+            conn.execute(f"UPDATE agents SET {', '.join(sets)} WHERE agent_id = ?", params)
+            conn.execute(
+                "UPDATE sessions SET last_activity_at = ? WHERE session_id = ?",
+                (now, session_id),
+            )
+            return self._get_session_conn(conn, agent_id, session_id)
+
+    def delete_session(self, agent_id: str, session_id: str) -> bool:
+        """Atomically delete turns + session inside a single transaction (rejects active)."""
+        with self._tx() as conn:
+            agent_row = conn.execute(
+                "SELECT active_session_id FROM agents WHERE agent_id = ?", (agent_id,)
+            ).fetchone()
+            if agent_row is not None and agent_row["active_session_id"] == session_id:
+                raise HubError(
+                    "SESSION_ACTIVE",
+                    f"Session '{session_id}' is currently active and cannot be deleted.",
+                    status_code=409,
+                    details={"agent_id": agent_id, "session_id": session_id},
+                )
+            conn.execute(
+                "DELETE FROM turns WHERE agent_id = ? AND session_id = ?",
+                (agent_id, session_id),
+            )
+            cur = conn.execute(
+                "DELETE FROM sessions WHERE agent_id = ? AND session_id = ?",
+                (agent_id, session_id),
+            )
+            return cur.rowcount > 0
+
+    # ------------------------------------------------------------------
     # Agents CRUD
     # ------------------------------------------------------------------
+
+    def _get_agent_row_conn(
+        self, conn: sqlite3.Connection, agent_id: str
+    ) -> sqlite3.Row | None:
+        row: sqlite3.Row | None = conn.execute(
+            f"{_AGENT_SELECT_SQL} WHERE a.agent_id = ?", (agent_id,)
+        ).fetchone()
+        return row
 
     def create_agent(
         self,
@@ -494,21 +795,32 @@ class SQLiteStore:
         mcp_servers: list[McpServerStored],
         created_by: Origin,
         active_step: str,
+        project_id: str | None = None,
+        initial_session_id: str | None = None,
     ) -> AgentSummary:
         now = utc_now_iso()
+        session_id = initial_session_id or new_id("ses")
         with self._tx() as conn:
+            if project_id is None:
+                proj, _created = self._ensure_project_conn(conn, cwd=cwd)
+                resolved_project_id = proj.project_id
+            else:
+                resolved_project_id = project_id
+
             conn.execute(
                 """
                 INSERT INTO agents (
-                    agent_id, name, cwd, status, model, preset_id, preset_name,
-                    exclude_default_components, system_prompt, tools_json, inherit_mcp,
-                    catalog_refs_json, mcp_servers_json, conversation_id, active_turn_id,
-                    active_step, elapsed_ms, created_at, last_activity_at, created_by,
-                    token_usage_json
+                    agent_id, project_id, active_session_id, name, cwd, status, model,
+                    preset_id, preset_name, exclude_default_components, system_prompt,
+                    tools_json, inherit_mcp, catalog_refs_json, mcp_servers_json,
+                    active_turn_id, active_step, elapsed_ms, created_at,
+                    last_activity_at, created_by
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     agent_id,
+                    resolved_project_id,
+                    session_id,
                     name,
                     cwd,
                     AgentStatus.IDLE.value,
@@ -522,22 +834,40 @@ class SQLiteStore:
                     _dump_json([r.model_dump(mode="json") for r in catalog_refs]),
                     _dump_json([s.model_dump(mode="json") for s in mcp_servers]),
                     None,
-                    None,
                     active_step,
                     0,
                     now,
                     now,
                     created_by.value,
-                    TokenUsage().model_dump_json(),
                 ),
             )
-            row = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (agent_id,)).fetchone()
+            conn.execute(
+                """
+                INSERT INTO sessions (
+                    session_id, agent_id, agy_session_id, title,
+                    token_usage_json, created_at, last_activity_at
+                ) VALUES (?, ?, NULL, ?, ?, ?, ?)
+                """,
+                (
+                    session_id,
+                    agent_id,
+                    DEFAULT_SESSION_TITLE,
+                    TokenUsage().model_dump_json(),
+                    now,
+                    now,
+                ),
+            )
+            conn.execute(
+                "UPDATE projects SET updated_at = ? WHERE project_id = ?",
+                (now, resolved_project_id),
+            )
+            row = self._get_agent_row_conn(conn, agent_id)
             assert row is not None
             return _row_to_agent_with_secrets(row).summary
 
     def get_agent_with_secrets(self, agent_id: str) -> AgentRecordWithSecrets | None:
         with self._tx() as conn:
-            row = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (agent_id,)).fetchone()
+            row = self._get_agent_row_conn(conn, agent_id)
             return _row_to_agent_with_secrets(row) if row is not None else None
 
     def get_agent(self, agent_id: str) -> AgentSummary | None:
@@ -547,6 +877,7 @@ class SQLiteStore:
     def list_agents(
         self,
         *,
+        project_id: str | None = None,
         cwd: str | None = None,
         status: AgentStatus | None = None,
         created_by: Origin | None = None,
@@ -554,32 +885,39 @@ class SQLiteStore:
     ) -> list[AgentSummary]:
         clauses: list[str] = []
         params: list[Any] = []
+        if project_id:
+            clauses.append("a.project_id = ?")
+            params.append(project_id)
         if cwd:
-            clauses.append("cwd = ?")
+            clauses.append("a.cwd = ?")
             params.append(cwd)
         if status is not None:
-            clauses.append("status = ?")
+            clauses.append("a.status = ?")
             params.append(status.value)
         if created_by is not None:
-            clauses.append("created_by = ?")
+            clauses.append("a.created_by = ?")
             params.append(created_by.value)
         if q and q.strip():
             like = f"%{q.strip().lower()}%"
             clauses.append(
-                "(LOWER(name) LIKE ? OR LOWER(agent_id) LIKE ? "
-                "OR LOWER(cwd) LIKE ? OR LOWER(model) LIKE ?)"
+                "(LOWER(a.name) LIKE ? OR LOWER(a.agent_id) LIKE ? "
+                "OR LOWER(a.cwd) LIKE ? OR LOWER(a.model) LIKE ?)"
             )
             params.extend([like, like, like, like])
 
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        sql = f"SELECT * FROM agents {where} ORDER BY last_activity_at DESC, created_at DESC"
+        sql = (
+            f"{_AGENT_SELECT_SQL} {where} "
+            "ORDER BY a.last_activity_at DESC, a.created_at DESC"
+        )
         with self._tx() as conn:
             rows = conn.execute(sql, params).fetchall()
             return [_row_to_agent_with_secrets(r).summary for r in rows]
 
     def list_known_projects(self) -> list[str]:
+        """Single source: project paths derived directly from the `projects` table."""
         with self._tx() as conn:
-            rows = conn.execute("SELECT DISTINCT cwd FROM agents ORDER BY cwd ASC").fetchall()
+            rows = conn.execute("SELECT cwd FROM projects ORDER BY cwd ASC").fetchall()
             return [str(r["cwd"]) for r in rows]
 
     def update_agent_config(
@@ -620,7 +958,7 @@ class SQLiteStore:
             )
             if cur.rowcount == 0:
                 return None
-            row = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (agent_id,)).fetchone()
+            row = self._get_agent_row_conn(conn, agent_id)
             return _row_to_agent_with_secrets(row).summary if row is not None else None
 
     def update_agent_runtime(
@@ -636,14 +974,12 @@ class SQLiteStore:
         elapsed_ms: int | None = None,
         token_usage: TokenUsage | None = None,
     ) -> AgentSummary | None:
+        now = utc_now_iso()
         sets: list[str] = ["last_activity_at = ?"]
-        params: list[Any] = [utc_now_iso()]
+        params: list[Any] = [now]
         if status is not None:
             sets.append("status = ?")
             params.append(status.value)
-        if set_conversation_id:
-            sets.append("conversation_id = ?")
-            params.append(conversation_id)
         if set_active_turn_id:
             sets.append("active_turn_id = ?")
             params.append(active_turn_id)
@@ -653,16 +989,35 @@ class SQLiteStore:
         if elapsed_ms is not None:
             sets.append("elapsed_ms = ?")
             params.append(int(elapsed_ms))
-        if token_usage is not None:
-            sets.append("token_usage_json = ?")
-            params.append(token_usage.model_dump_json())
 
         params.append(agent_id)
         with self._tx() as conn:
             cur = conn.execute(f"UPDATE agents SET {', '.join(sets)} WHERE agent_id = ?", params)
             if cur.rowcount == 0:
                 return None
-            row = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (agent_id,)).fetchone()
+
+            # Sole authoritative write path for agy_session_id & token_usage_json: `sessions`.
+            if set_conversation_id or token_usage is not None:
+                sid_row = conn.execute(
+                    "SELECT active_session_id FROM agents WHERE agent_id = ?", (agent_id,)
+                ).fetchone()
+                active_sid = sid_row["active_session_id"] if sid_row is not None else None
+                if active_sid:
+                    ses_sets: list[str] = ["last_activity_at = ?"]
+                    ses_params: list[Any] = [now]
+                    if set_conversation_id:
+                        ses_sets.append("agy_session_id = ?")
+                        ses_params.append(conversation_id)
+                    if token_usage is not None:
+                        ses_sets.append("token_usage_json = ?")
+                        ses_params.append(token_usage.model_dump_json())
+                    ses_params.append(active_sid)
+                    conn.execute(
+                        f"UPDATE sessions SET {', '.join(ses_sets)} WHERE session_id = ?",
+                        ses_params,
+                    )
+
+            row = self._get_agent_row_conn(conn, agent_id)
             return _row_to_agent_with_secrets(row).summary if row is not None else None
 
     def delete_agent(self, agent_id: str) -> bool:
@@ -671,22 +1026,40 @@ class SQLiteStore:
             return cur.rowcount > 0
 
     # ------------------------------------------------------------------
-    # Turns CRUD
+    # Turns CRUD (session-scoped by explicit session_id or active_session_id)
     # ------------------------------------------------------------------
+
+    def _resolve_session_id_conn(
+        self, conn: sqlite3.Connection, agent_id: str, session_id: str | None
+    ) -> str | None:
+        if session_id is not None:
+            return session_id
+        row = conn.execute(
+            "SELECT active_session_id FROM agents WHERE agent_id = ?", (agent_id,)
+        ).fetchone()
+        if row is None or not row["active_session_id"]:
+            return None
+        return str(row["active_session_id"])
 
     def create_turn(self, turn: Turn) -> Turn:
         with self._tx() as conn:
+            resolved_sid = turn.session_id
+            if not resolved_sid:
+                active_sid = self._resolve_session_id_conn(conn, turn.agent_id, None)
+                resolved_sid = active_sid or ""
+            turn.session_id = resolved_sid
             conn.execute(
                 """
                 INSERT INTO turns (
-                    turn_id, agent_id, source, status, created_at, finished_at, duration_ms,
-                    wait_command, user_prompt, thinking_json, tool_calls_json,
+                    turn_id, agent_id, session_id, source, status, created_at, finished_at,
+                    duration_ms, wait_command, user_prompt, thinking_json, tool_calls_json,
                     assistant_markdown, error_detail_json, token_delta_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     turn.turn_id,
                     turn.agent_id,
+                    resolved_sid,
                     turn.source.value,
                     turn.status.value,
                     turn.created_at,
@@ -701,6 +1074,11 @@ class SQLiteStore:
                     turn.token_delta.model_dump_json(),
                 ),
             )
+            if resolved_sid:
+                conn.execute(
+                    "UPDATE sessions SET last_activity_at = ? WHERE session_id = ?",
+                    (turn.created_at, resolved_sid),
+                )
         return turn
 
     def update_turn(self, turn: Turn) -> bool:
@@ -735,33 +1113,56 @@ class SQLiteStore:
             ).fetchone()
             return _row_to_turn(row) if row is not None else None
 
-    def get_latest_turn(self, agent_id: str) -> Turn | None:
+    def get_latest_turn(
+        self, agent_id: str, *, session_id: str | None = None
+    ) -> Turn | None:
         with self._tx() as conn:
+            target_sid = self._resolve_session_id_conn(conn, agent_id, session_id)
+            if target_sid is None:
+                return None
             row = conn.execute(
-                "SELECT * FROM turns WHERE agent_id = ? ORDER BY rowid DESC LIMIT 1",
-                (agent_id,),
+                """
+                SELECT * FROM turns
+                WHERE agent_id = ? AND session_id = ?
+                ORDER BY rowid DESC LIMIT 1
+                """,
+                (agent_id, target_sid),
             ).fetchone()
             return _row_to_turn(row) if row is not None else None
 
-    def count_turns(self, agent_id: str) -> int:
+    def count_turns(self, agent_id: str, *, session_id: str | None = None) -> int:
         with self._tx() as conn:
+            target_sid = self._resolve_session_id_conn(conn, agent_id, session_id)
+            if target_sid is None:
+                return 0
             row = conn.execute(
-                "SELECT COUNT(*) FROM turns WHERE agent_id = ?", (agent_id,)
+                "SELECT COUNT(*) FROM turns WHERE agent_id = ? AND session_id = ?",
+                (agent_id, target_sid),
             ).fetchone()
             return int(row[0]) if row is not None else 0
 
-    def list_turns(self, agent_id: str, *, limit: int = 50, offset: int = 0) -> list[Turn]:
+    def list_turns(
+        self,
+        agent_id: str,
+        *,
+        session_id: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[Turn]:
         with self._tx() as conn:
+            target_sid = self._resolve_session_id_conn(conn, agent_id, session_id)
+            if target_sid is None:
+                return []
             rows = conn.execute(
                 """
                 SELECT * FROM (
                     SELECT *, rowid AS _rid FROM turns
-                    WHERE agent_id = ?
+                    WHERE agent_id = ? AND session_id = ?
                     ORDER BY rowid DESC
                     LIMIT ? OFFSET ?
                 ) ORDER BY _rid ASC
                 """,
-                (agent_id, limit, offset),
+                (agent_id, target_sid, limit, offset),
             ).fetchall()
             return [_row_to_turn(r) for r in rows]
 

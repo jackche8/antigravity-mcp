@@ -41,6 +41,10 @@ class HubConfig:
     def profiles_dir(self) -> Path:
         return self.data_dir / "profiles"
 
+    @property
+    def uploads_dir(self) -> Path:
+        return self.data_dir / "tmp" / "uploads"
+
     @classmethod
     def from_env(
         cls,

@@ -9,7 +9,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from fastapi import Request, Response
+from fastapi import Request, Response, UploadFile
 from fastapi.routing import APIRoute
 
 from agy_hub.api.app import create_app
@@ -79,8 +79,8 @@ def test_layer_import_direction_and_single_source_daemon() -> None:
     cli_file = SRC_ROOT / "cli.py"
 
     # Non-vacuous scan guard
-    assert len(logic_files) >= 6
-    assert len(biz_files) >= 2
+    assert len(logic_files) >= 9
+    assert len(biz_files) >= 5
     assert len(mcp_files) >= 1
     assert cli_file.is_file()
 
@@ -171,23 +171,28 @@ def test_no_duplicate_sdk_modules_in_hub() -> None:
 
 def test_all_router_modules_mounted_with_concrete_signatures() -> None:
     router_files = sorted((SRC_ROOT / "api").glob("routes_*.py"))
-    assert len(router_files) >= 3
+    assert len(router_files) >= 5
 
     app = create_app()
     mounted = _iter_mounted_api_routes(app.routes)
-    assert len(mounted) >= 20
+    assert len(mounted) >= 32
 
     mounted_modules = {route.endpoint.__module__ for _, route in mounted}
     for rf in router_files:
         mod_name = f"agy_hub.api.{rf.stem}"
         assert mod_name in mounted_modules, f"Orphan unmounted router module: {mod_name}"
 
+    upload_routes_checked = 0
     for full_path, route in mounted:
         sig = inspect.signature(route.endpoint, eval_str=True)
         if "request" in sig.parameters:
             assert sig.parameters["request"].annotation is Request, full_path
         if "response" in sig.parameters:
             assert sig.parameters["response"].annotation is Response, full_path
+        if "file" in sig.parameters:
+            assert sig.parameters["file"].annotation is UploadFile, full_path
+            upload_routes_checked += 1
+    assert upload_routes_checked >= 1
 
 
 def _strip_js_comments(source: str) -> str:
@@ -197,12 +202,12 @@ def _strip_js_comments(source: str) -> str:
 
 def test_frontend_pure_ui_isolation() -> None:
     ui_dir = SRC_ROOT / "web" / "ui"
-    if not ui_dir.exists():
-        # Phase 1: web/ui is built in Phase 2 (Subtask 6).
-        return
+    assert ui_dir.is_dir(), "web/ui/ directory must exist"
 
     js_files = sorted(ui_dir.glob("*.js"))
-    assert len(js_files) > 0, "web/ui/ exists but contains no JS modules"
+    assert len(js_files) >= 8, (
+        f"Expected >=8 pure UI JS modules under {ui_dir}, got {len(js_files)}"
+    )
     for js_file in js_files:
         code = _strip_js_comments(js_file.read_text(encoding="utf-8"))
         assert not re.search(r"\bfetch\s*\(", code), f"Pure UI {js_file.name} calls fetch()"

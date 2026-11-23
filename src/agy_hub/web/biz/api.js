@@ -1,6 +1,7 @@
 /**
  * REST client for Antigravity Agent Hub Daemon (/api/*).
  * Always surfaces unified backend `{error: {code, message, details}}` errors loudly as ApiError.
+ * Hard rule (Decision #9): Web UI sendMessage and retryTurn ALWAYS send `interrupt: false, wait: false`.
  */
 
 export class ApiError extends Error {
@@ -23,24 +24,7 @@ function buildQuery(params) {
   return encoded ? `?${encoded}` : '';
 }
 
-async function requestJson(path, { method = 'GET', body, signal } = {}) {
-  const headers = { Accept: 'application/json' };
-  const init = { method, headers, signal };
-
-  if (body !== undefined) {
-    headers['Content-Type'] = 'application/json';
-    init.body = JSON.stringify(body);
-  }
-
-  let response;
-  try {
-    response = await fetch(path, init);
-  } catch (err) {
-    throw new ApiError('NETWORK_ERROR', err?.message || '无法连接到本地 Antigravity Hub 守护进程。', {
-      status: 0,
-    });
-  }
-
+async function parseJsonResponse(response, method, path) {
   const rawText = await response.text();
   let parsed = null;
   if (rawText) {
@@ -77,6 +61,45 @@ async function requestJson(path, { method = 'GET', body, signal } = {}) {
   return parsed;
 }
 
+async function requestJson(path, { method = 'GET', body, signal } = {}) {
+  const headers = { Accept: 'application/json' };
+  const init = { method, headers, signal };
+
+  if (body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+    init.body = JSON.stringify(body);
+  }
+
+  let response;
+  try {
+    response = await fetch(path, init);
+  } catch (err) {
+    throw new ApiError('NETWORK_ERROR', err?.message || '无法连接到本地 Antigravity Hub 守护进程。', {
+      status: 0,
+    });
+  }
+
+  return parseJsonResponse(response, method, path);
+}
+
+async function requestFormData(path, formData, { method = 'POST', signal } = {}) {
+  let response;
+  try {
+    response = await fetch(path, {
+      method,
+      headers: { Accept: 'application/json' },
+      body: formData,
+      signal,
+    });
+  } catch (err) {
+    throw new ApiError('NETWORK_ERROR', err?.message || '无法连接到本地 Antigravity Hub 守护进程。', {
+      status: 0,
+    });
+  }
+
+  return parseJsonResponse(response, method, path);
+}
+
 export const api = Object.freeze({
   getHealth(options) {
     return requestJson('/api/health', options);
@@ -91,8 +114,54 @@ export const api = Object.freeze({
     return requestJson(`/api/mcp-catalog${query}`, options);
   },
 
-  listAgents({ cwd, status, created_by, q } = {}, options) {
-    const query = buildQuery({ cwd, status, created_by, q });
+  getUsage({ refresh = false } = {}, options) {
+    const query = buildQuery({ refresh: refresh ? 'true' : 'false' });
+    return requestJson(`/api/usage${query}`, options);
+  },
+
+  getModels({ refresh = false } = {}, options) {
+    const query = buildQuery({ refresh: refresh ? 'true' : 'false' });
+    return requestJson(`/api/models${query}`, options);
+  },
+
+  // Projects & Local Directory Browser
+  listProjects(options) {
+    return requestJson('/api/projects', options);
+  },
+
+  ensureProject({ cwd, name } = {}, options) {
+    const body = { cwd };
+    const cleanedName = String(name || '').trim();
+    if (cleanedName) body.name = cleanedName;
+    return requestJson('/api/projects', { ...options, method: 'POST', body });
+  },
+
+  updateProject(projectId, { name } = {}, options) {
+    return requestJson(`/api/projects/${encodeURIComponent(projectId)}`, {
+      ...options,
+      method: 'PATCH',
+      body: { name },
+    });
+  },
+
+  deleteProject(projectId, options) {
+    return requestJson(`/api/projects/${encodeURIComponent(projectId)}`, {
+      ...options,
+      method: 'DELETE',
+    });
+  },
+
+  listFs({ path, include_hidden = false } = {}, options) {
+    const query = buildQuery({
+      path: path ? String(path).trim() : undefined,
+      include_hidden: include_hidden ? 'true' : 'false',
+    });
+    return requestJson(`/api/fs/list${query}`, options);
+  },
+
+  // Agents
+  listAgents({ project_id, cwd, status, created_by, q } = {}, options) {
+    const query = buildQuery({ project_id, cwd, status, created_by, q });
     return requestJson(`/api/agents${query}`, options);
   },
 
@@ -101,8 +170,8 @@ export const api = Object.freeze({
     return requestJson('/api/agents', { ...options, method: 'POST', body });
   },
 
-  getAgent(agentId, { include_turns = true, turn_limit = 50 } = {}, options) {
-    const query = buildQuery({ include_turns, turn_limit });
+  getAgent(agentId, { session_id, include_turns = true, turn_limit = 50 } = {}, options) {
+    const query = buildQuery({ session_id, include_turns, turn_limit });
     return requestJson(`/api/agents/${encodeURIComponent(agentId)}${query}`, options);
   },
 
@@ -124,15 +193,13 @@ export const api = Object.freeze({
   },
 
   sendMessage(agentId, payload, options) {
+    // Hard rule (Decision #9): Web UI ALWAYS dispatches fail-closed (interrupt: false, wait: false).
     const body = {
       prompt: payload.prompt,
-      source: payload.source || 'human',
-      interrupt: payload.interrupt !== false,
-      wait: Boolean(payload.wait),
+      source: 'human',
+      interrupt: false,
+      wait: false,
     };
-    if (payload.timeout_sec !== undefined) {
-      body.timeout_sec = payload.timeout_sec;
-    }
     return requestJson(`/api/agents/${encodeURIComponent(agentId)}/send`, {
       ...options,
       method: 'POST',
@@ -170,26 +237,67 @@ export const api = Object.freeze({
     });
   },
 
-  getMessages(agentId, { turn_id, limit, offset, include_trace } = {}, options) {
-    const query = buildQuery({ turn_id, limit, offset, include_trace });
+  getMessages(agentId, { session_id, turn_id, limit, offset, include_trace } = {}, options) {
+    const query = buildQuery({ session_id, turn_id, limit, offset, include_trace });
     return requestJson(`/api/agents/${encodeURIComponent(agentId)}/messages${query}`, options);
   },
 
-  retryTurn(agentId, turnId, payload = {}, options) {
+  retryTurn(agentId, turnId, _payload = {}, options) {
+    // Hard rule (Decision #9): Web UI retry ALWAYS dispatches fail-closed (interrupt: false, wait: false).
     const body = {
-      source: payload.source || 'human',
-      interrupt: payload.interrupt !== false,
-      wait: Boolean(payload.wait),
+      source: 'human',
+      interrupt: false,
+      wait: false,
     };
-    if (payload.timeout_sec !== undefined) {
-      body.timeout_sec = payload.timeout_sec;
-    }
     return requestJson(
       `/api/agents/${encodeURIComponent(agentId)}/turns/${encodeURIComponent(turnId)}/retry`,
       { ...options, method: 'POST', body },
     );
   },
 
+  uploadAttachment(agentId, file, options) {
+    const formData = new FormData();
+    formData.append('file', file, file?.name || 'attachment.bin');
+    return requestFormData(
+      `/api/agents/${encodeURIComponent(agentId)}/uploads`,
+      formData,
+      { ...options, method: 'POST' },
+    );
+  },
+
+  // Hub Multi-Session History
+  listSessions(agentId, { q } = {}, options) {
+    const query = buildQuery({ q: q ? String(q).trim() : undefined });
+    return requestJson(`/api/agents/${encodeURIComponent(agentId)}/sessions${query}`, options);
+  },
+
+  createSession(agentId, payload = {}, options) {
+    const body = {};
+    if (payload?.title && String(payload.title).trim()) {
+      body.title = String(payload.title).trim();
+    }
+    return requestJson(`/api/agents/${encodeURIComponent(agentId)}/sessions`, {
+      ...options,
+      method: 'POST',
+      body,
+    });
+  },
+
+  activateSession(agentId, sessionId, options) {
+    return requestJson(
+      `/api/agents/${encodeURIComponent(agentId)}/sessions/${encodeURIComponent(sessionId)}/activate`,
+      { ...options, method: 'POST' },
+    );
+  },
+
+  deleteSession(agentId, sessionId, options) {
+    return requestJson(
+      `/api/agents/${encodeURIComponent(agentId)}/sessions/${encodeURIComponent(sessionId)}`,
+      { ...options, method: 'DELETE' },
+    );
+  },
+
+  // Role Presets
   listPresets({ created_by } = {}, options) {
     const query = buildQuery({ created_by });
     return requestJson(`/api/presets${query}`, options);

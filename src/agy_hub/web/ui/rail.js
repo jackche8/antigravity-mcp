@@ -1,15 +1,15 @@
 /**
- * Pure UI component: Left project/agent rail.
- * Data in via `state`, user intents out via `callbacks`. No network or stream code.
+ * Pure UI component: Left rail with MYAI `.mx-tree` collapsible Project -> Agent tree,
+ * drag-and-drop project dropzone, origin/search filters, and footer Quota & Models trigger.
+ * Data in via `state`, user intents out via `callbacks`. Zero network, zero localStorage.
  */
 
 import {
   ICONS,
   ORIGIN_META,
-  formatDurationMs,
-  formatRelativeTime,
-  renderOriginBadge,
-  renderStatusBadge,
+  formatCompactElapsed,
+  formatCompactRelativeTime,
+  renderCompactOriginTag,
   shortProjectName,
 } from './icons.js';
 import { esc } from './markdown.js';
@@ -21,48 +21,116 @@ const ORIGIN_FILTER_OPTIONS = Object.freeze([
 
 const mountedCtx = new WeakMap();
 
-function getHubPillDisplay(hubStatus) {
+function getHubPillDisplay(hubStatus, meta) {
+  const endpoint = String(meta?.hub_endpoint || '');
+  const portMatch = endpoint.match(/:(\d+)(?:\/|$)/);
+  const label = portMatch ? portMatch[1] : '在线';
   if (hubStatus === 'error') {
-    return { dotClass: 'hub-dot error', text: '连接断开' };
+    return { cls: 'hub-pill is-error mono', text: '断连' };
   }
   if (hubStatus === 'connecting' || hubStatus === 'reconnecting') {
-    return { dotClass: 'hub-dot connecting', text: '连接中' };
+    return { cls: 'hub-pill is-connecting mono', text: '连接中' };
   }
-  return { dotClass: 'hub-dot', text: '已连接' };
+  return { cls: 'hub-pill mono', text: label };
 }
 
-function collectProjects(state) {
-  const ordered = [];
-  const seen = new Set();
-  const add = (dir) => {
-    const cleaned = String(dir || '').trim();
-    if (!cleaned || seen.has(cleaned)) return;
-    seen.add(cleaned);
-    ordered.push(cleaned);
-  };
-  for (const dir of state.projects || []) add(dir);
-  for (const dir of state.meta?.known_projects || []) add(dir);
-  for (const agent of state.agents || []) add(agent.cwd);
-  return ordered;
+function isProjectCollapsed(collapsedProjectIds, projectId) {
+  if (!collapsedProjectIds) return false;
+  if (collapsedProjectIds instanceof Set) return collapsedProjectIds.has(projectId);
+  if (Array.isArray(collapsedProjectIds)) return collapsedProjectIds.includes(projectId);
+  return false;
 }
 
-function filterAgents(agents, filters) {
-  const cwdFilter = filters?.cwd || 'ALL';
-  const originFilter = filters?.origin || 'all';
-  const query = String(filters?.search || '').trim().toLowerCase();
+/**
+ * Normalize Project objects from backend `state.projects` and synthesize fallback
+ * entries only for orphan agents whose project record is not yet present.
+ */
+function buildProjectEntries(state) {
+  const projects = [];
+  const byId = new Map();
+  const byCwd = new Map();
 
-  return agents.filter((agent) => {
-    if (cwdFilter !== 'ALL' && agent.cwd !== cwdFilter) return false;
-    if (originFilter !== 'all' && agent.created_by !== originFilter) return false;
-    if (!query) return true;
-    return (
-      String(agent.name || '').toLowerCase().includes(query) ||
-      String(agent.agent_id || '').toLowerCase().includes(query) ||
-      String(agent.cwd || '').toLowerCase().includes(query) ||
-      String(agent.model || '').toLowerCase().includes(query) ||
-      String(agent.active_step || '').toLowerCase().includes(query)
-    );
+  for (const item of state.projects || []) {
+    if (!item) continue;
+    const proj =
+      typeof item === 'string'
+        ? {
+            project_id: `cwd:${item}`,
+            name: shortProjectName(item),
+            cwd: item,
+            agent_count: 0,
+            running_count: 0,
+            synthetic: true,
+          }
+        : {
+            project_id: String(item.project_id || `cwd:${item.cwd || ''}`),
+            name: String(item.name || shortProjectName(item.cwd)),
+            cwd: String(item.cwd || ''),
+            agent_count: Number(item.agent_count) || 0,
+            running_count: Number(item.running_count) || 0,
+            synthetic: false,
+          };
+    if (!proj.project_id || byId.has(proj.project_id)) continue;
+    byId.set(proj.project_id, proj);
+    if (proj.cwd) byCwd.set(proj.cwd, proj);
+    projects.push(proj);
+  }
+
+  for (const agent of state.agents || []) {
+    const pid = agent.project_id ? String(agent.project_id) : '';
+    const cwd = String(agent.cwd || '').trim();
+    if (pid && byId.has(pid)) continue;
+    if (cwd && byCwd.has(cwd)) continue;
+    const synthId = pid || `cwd:${cwd || 'unknown'}`;
+    if (byId.has(synthId)) continue;
+    const synth = {
+      project_id: synthId,
+      name: shortProjectName(cwd),
+      cwd,
+      agent_count: 0,
+      running_count: 0,
+      synthetic: true,
+    };
+    byId.set(synthId, synth);
+    if (cwd) byCwd.set(cwd, synth);
+    projects.push(synth);
+  }
+
+  return projects;
+}
+
+function getAgentsForProject(proj, allAgents) {
+  return allAgents.filter((agent) => {
+    if (agent.project_id && !proj.synthetic) {
+      return String(agent.project_id) === proj.project_id;
+    }
+    if (agent.project_id && proj.project_id === String(agent.project_id)) {
+      return true;
+    }
+    return Boolean(proj.cwd) && agent.cwd === proj.cwd;
   });
+}
+
+function extractDroppedPath(dataTransfer) {
+  if (!dataTransfer) return '';
+  const raw =
+    dataTransfer.getData('text/uri-list') || dataTransfer.getData('text/plain') || '';
+  const firstLine =
+    raw
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find((line) => line && !line.startsWith('#')) || '';
+  if (firstLine.startsWith('file://')) {
+    try {
+      return decodeURIComponent(firstLine.replace(/^file:\/\//, ''));
+    } catch (_err) {
+      return firstLine.replace(/^file:\/\//, '');
+    }
+  }
+  if (firstLine.startsWith('/')) {
+    return firstLine;
+  }
+  return '';
 }
 
 function mountRailShell(container) {
@@ -73,54 +141,75 @@ function mountRailShell(container) {
           <span class="brand-mark">${ICONS.layers}</span>
           <span class="brand-title truncate">Antigravity Hub</span>
         </div>
-        <span class="hub-pill" data-el="hub-pill" title="本地实时状态连接">
-          <span class="hub-dot" data-el="hub-dot"></span>
-          <span data-el="hub-status-text">已连接</span>
-        </span>
+        <div class="brand-actions">
+          <span class="hub-pill mono" data-el="hub-pill" title="本地实时状态连接">
+            <span class="hub-dot" aria-hidden="true"></span>
+            <span data-el="hub-status-text">在线</span>
+          </span>
+          <button class="btn btn-outline btn-xs" data-action="open-presets" type="button" title="角色预设管理">
+            <span>预设</span>
+          </button>
+        </div>
       </div>
-      <div class="rail-actions">
-        <button class="btn btn-outline btn-sm btn-flex" data-action="new-agent" type="button">
-          ${ICONS.plus}<span>新建 Agent</span>
-        </button>
-        <button class="btn btn-ghost btn-sm" data-action="open-presets" type="button" title="角色预设管理">
-          ${ICONS.book}<span>预设</span>
-        </button>
-      </div>
-    </div>
 
-    <div class="rail-filters">
       <div class="search-box">
         ${ICONS.search}
         <input
-          class="input-control"
+          class="input-control input-sm"
           data-el="search-input"
           type="search"
-          placeholder="搜索 Agent 名称、ID 或路径"
-          aria-label="搜索 Agent"
+          placeholder="搜索项目、Agent 或模型…"
+          aria-label="搜索项目或 Agent"
         />
       </div>
-      <select class="select-control" data-el="project-select" aria-label="按项目目录筛选"></select>
+
       <div class="origin-filter-row" data-el="origin-filters" role="group" aria-label="按来源筛选"></div>
     </div>
 
-    <div class="rail-list" data-el="agent-list" role="listbox" aria-label="常驻 Agent 列表"></div>
+    <div class="rail-scroll">
+      <div
+        id="projectDropzone"
+        class="project-dropzone"
+        data-el="project-dropzone"
+        role="button"
+        tabindex="0"
+        aria-label="拖入项目目录或点击打开本地目录浏览器"
+      >
+        <span class="dropzone-left truncate">
+          ${ICONS.folderPlus}
+          <span class="truncate">拖入目录或点击添加项目</span>
+        </span>
+        <span class="dropzone-tag">+ 添加项目</span>
+      </div>
+
+      <div class="mx-tree" data-el="project-tree" role="tree" aria-label="项目与 Agent 目录树"></div>
+    </div>
 
     <div class="rail-footer" data-el="rail-footer"></div>
   `;
+
+  let renameHandled = false;
 
   container.addEventListener('click', (event) => {
     const ctx = mountedCtx.get(container);
     if (!ctx) return;
     const { callbacks } = ctx;
+
+    const dropzone = event.target.closest('[data-el="project-dropzone"]');
+    if (dropzone) {
+      callbacks.onOpenFsBrowser?.();
+      return;
+    }
+
     const btn = event.target.closest('button');
     if (!btn) return;
 
-    if (btn.dataset.action === 'new-agent') {
-      callbacks.onOpenCreate?.();
-      return;
-    }
     if (btn.dataset.action === 'open-presets') {
       callbacks.onOpenPresets?.();
+      return;
+    }
+    if (btn.dataset.action === 'open-quota') {
+      callbacks.onOpenQuota?.();
       return;
     }
     if (btn.dataset.action === 'reconnect') {
@@ -128,17 +217,85 @@ function mountRailShell(container) {
       return;
     }
     if (btn.dataset.action === 'reset-filters') {
-      callbacks.onFilterProject?.('ALL');
-      callbacks.onFilterOrigin?.('all');
-      callbacks.onSearchChange?.('');
+      if (callbacks.onResetFilters) {
+        callbacks.onResetFilters();
+      } else {
+        callbacks.onFilterOrigin?.('all');
+        callbacks.onSearchChange?.('');
+      }
       return;
     }
     if (btn.dataset.originFilter) {
       callbacks.onFilterOrigin?.(btn.dataset.originFilter);
       return;
     }
+    if (btn.dataset.addAgentProject) {
+      event.stopPropagation();
+      callbacks.onOpenCreateInProject?.(
+        btn.dataset.addAgentProject,
+        btn.dataset.projectCwd || '',
+        btn.dataset.projectName || '',
+      );
+      return;
+    }
+    if (btn.dataset.renameProject) {
+      event.stopPropagation();
+      renameHandled = false;
+      callbacks.onStartRenameProject?.(btn.dataset.renameProject);
+      return;
+    }
+    if (btn.dataset.deleteProject) {
+      event.stopPropagation();
+      callbacks.onDeleteProject?.(btn.dataset.deleteProject);
+      return;
+    }
+    // MYAI rule: clicking a project row triggers ONLY expand/collapse!
+    if (btn.dataset.toggleProject) {
+      callbacks.onToggleProjectCollapse?.(btn.dataset.toggleProject);
+      return;
+    }
     if (btn.dataset.selectAgent) {
       callbacks.onSelectAgent?.(btn.dataset.selectAgent);
+    }
+  });
+
+  container.addEventListener('keydown', (event) => {
+    const ctx = mountedCtx.get(container);
+    if (!ctx) return;
+    const { callbacks } = ctx;
+
+    if (event.target.dataset?.el === 'project-dropzone') {
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        callbacks.onOpenFsBrowser?.();
+      }
+      return;
+    }
+
+    if (event.target.dataset?.el === 'inline-rename-input') {
+      const pid = event.target.dataset.renameProjectId;
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        renameHandled = true;
+        callbacks.onCommitRenameProject?.(pid, event.target.value);
+      } else if (event.key === 'Escape') {
+        event.preventDefault();
+        renameHandled = true;
+        callbacks.onCancelRenameProject?.();
+      }
+    }
+  });
+
+  container.addEventListener('focusout', (event) => {
+    const ctx = mountedCtx.get(container);
+    if (!ctx) return;
+    if (event.target.dataset?.el === 'inline-rename-input') {
+      if (renameHandled) {
+        renameHandled = false;
+        return;
+      }
+      const pid = event.target.dataset.renameProjectId;
+      ctx.callbacks.onCommitRenameProject?.(pid, event.target.value);
     }
   });
 
@@ -148,40 +305,55 @@ function mountRailShell(container) {
     ctx?.callbacks.onSearchChange?.(event.target.value);
   });
 
-  const projectSelect = container.querySelector('[data-el="project-select"]');
-  projectSelect.addEventListener('change', (event) => {
-    const ctx = mountedCtx.get(container);
-    ctx?.callbacks.onFilterProject?.(event.target.value);
-  });
+  const dropzoneEl = container.querySelector('[data-el="project-dropzone"]');
+  if (dropzoneEl) {
+    dropzoneEl.addEventListener('dragover', (event) => {
+      event.preventDefault();
+      dropzoneEl.classList.add('is-dragover');
+    });
+    dropzoneEl.addEventListener('dragleave', () => {
+      dropzoneEl.classList.remove('is-dragover');
+    });
+    dropzoneEl.addEventListener('drop', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      dropzoneEl.classList.remove('is-dragover');
+      const ctx = mountedCtx.get(container);
+      if (!ctx) return;
+      const droppedPath = extractDroppedPath(event.dataTransfer);
+      if (droppedPath) {
+        ctx.callbacks.onDropProjectPath?.(droppedPath);
+      } else {
+        ctx.callbacks.onOpenFsBrowser?.();
+      }
+    });
+  }
 }
 
-function renderLoadingList() {
-  return Array.from({ length: 4 })
-    .map(
-      () => `
-      <div class="skel-rail-item">
-        <div class="skel-row-between">
-          <div class="skel skel-title-sm"></div>
-          <div class="skel skel-pill"></div>
-        </div>
-        <div class="skel skel-line-wide"></div>
-        <div class="skel skel-line-xs"></div>
-      </div>
-    `,
-    )
-    .join('');
+function renderLoadingTree() {
+  return `
+    <div class="stack-col-sm skel-tree-wrap">
+      <div class="skel skel-tree-proj"></div>
+      <div class="skel skel-tree-agent"></div>
+      <div class="skel skel-tree-agent skel-tree-agent-short"></div>
+      <div class="skel skel-tree-proj"></div>
+      <div class="skel skel-tree-agent"></div>
+    </div>
+  `;
 }
 
-function renderAgentListHtml(state) {
+function renderProjectTreeHtml(state) {
   if (state.loading) {
-    return renderLoadingList();
+    return renderLoadingTree();
   }
 
   const allAgents = state.agents || [];
-  if (state.error && allAgents.length === 0) {
+  const projects = buildProjectEntries(state);
+
+  if (state.error && projects.length === 0 && allAgents.length === 0) {
     return `
       <div class="rail-empty-note" role="alert">
-        <span>无法加载 Agent 列表</span>
+        <span>无法加载项目与 Agent 树</span>
         <span class="field-hint">${esc(state.error.message || '请检查本地守护进程状态')}</span>
         <button class="btn btn-outline btn-xs" data-action="reconnect" type="button">
           ${ICONS.refresh}<span>重试</span>
@@ -190,23 +362,211 @@ function renderAgentListHtml(state) {
     `;
   }
 
-  const filtered = filterAgents(allAgents, state.filters);
-  if (filtered.length === 0) {
-    const hasFilter =
-      (state.filters?.cwd && state.filters.cwd !== 'ALL') ||
-      (state.filters?.origin && state.filters.origin !== 'all') ||
-      Boolean(String(state.filters?.search || '').trim());
-
-    if (allAgents.length === 0) {
-      return `
-        <div class="rail-empty-note">
-          <span>当前没有任何常驻 Agent</span>
-        </div>
-      `;
-    }
+  if (projects.length === 0 && allAgents.length === 0) {
     return `
       <div class="rail-empty-note">
-        <span>无匹配的常驻 Agent</span>
+        <span>暂无绑定项目，拖入目录或点击上方「+ 添加项目」开始</span>
+      </div>
+    `;
+  }
+
+  const originFilter = state.filters?.origin || 'all';
+  const query = String(state.filters?.search || '').trim().toLowerCase();
+  const hasFilter = originFilter !== 'all' || Boolean(query);
+
+  const selectedAgent = allAgents.find((a) => a.agent_id === state.selectedAgentId) || null;
+  const activeProjId = selectedAgent?.project_id ? String(selectedAgent.project_id) : '';
+  const activeCwd = selectedAgent?.cwd || '';
+
+  const nodesHtml = projects
+    .map((proj) => {
+      const projAgents = getAgentsForProject(proj, allAgents);
+      const filteredAgents = projAgents.filter((agent) => {
+        if (originFilter !== 'all' && agent.created_by !== originFilter) return false;
+        if (!query) return true;
+        return (
+          proj.name.toLowerCase().includes(query) ||
+          proj.cwd.toLowerCase().includes(query) ||
+          String(agent.name || '').toLowerCase().includes(query) ||
+          String(agent.agent_id || '').toLowerCase().includes(query) ||
+          String(agent.model || '').toLowerCase().includes(query)
+        );
+      });
+
+      const projMatchesSearch =
+        !query ||
+        proj.name.toLowerCase().includes(query) ||
+        proj.cwd.toLowerCase().includes(query);
+
+      if (query && !projMatchesSearch && filteredAgents.length === 0) {
+        return '';
+      }
+      if (originFilter !== 'all' && filteredAgents.length === 0) {
+        return '';
+      }
+
+      const isExpanded = !isProjectCollapsed(state.collapsedProjectIds, proj.project_id);
+      const isRenaming = state.renamingProjectId === proj.project_id;
+      const isCurrentProject =
+        (activeProjId && proj.project_id === activeProjId) ||
+        (!activeProjId && activeCwd && proj.cwd === activeCwd);
+
+      const runningCount = projAgents.filter((a) => a.status === 'running').length;
+      const totalCount = projAgents.length;
+
+      const trailHtml =
+        runningCount > 0
+          ? `<span class="proj-trail"><span class="proj-trail-run mono">${runningCount} 在跑</span></span>`
+          : `<span class="proj-trail mono">${totalCount}</span>`;
+
+      const opsHtml = proj.synthetic
+        ? `
+          <div class="proj-ops">
+            <button
+              type="button"
+              class="proj-op-btn"
+              data-add-agent-project="${esc(proj.project_id)}"
+              data-project-cwd="${esc(proj.cwd)}"
+              data-project-name="${esc(proj.name)}"
+              title="在此项目新建 Agent"
+              aria-label="在此项目新建 Agent"
+            >${ICONS.plus}</button>
+          </div>
+        `
+        : `
+          <div class="proj-ops">
+            <button
+              type="button"
+              class="proj-op-btn"
+              data-add-agent-project="${esc(proj.project_id)}"
+              data-project-cwd="${esc(proj.cwd)}"
+              data-project-name="${esc(proj.name)}"
+              title="在此项目新建 Agent"
+              aria-label="在此项目新建 Agent"
+            >${ICONS.plus}</button>
+            <button
+              type="button"
+              class="proj-op-btn"
+              data-rename-project="${esc(proj.project_id)}"
+              title="重命名项目显示名称"
+              aria-label="重命名项目"
+            >${ICONS.edit}</button>
+            ${
+              totalCount === 0
+                ? `<button
+                    type="button"
+                    class="proj-op-btn is-danger"
+                    data-delete-project="${esc(proj.project_id)}"
+                    title="删除空项目"
+                    aria-label="删除空项目"
+                  >${ICONS.trash}</button>`
+                : ''
+            }
+          </div>
+        `;
+
+      const childrenHtml = isExpanded
+        ? `
+          <div class="tree-children" role="group" data-project-children="${esc(proj.project_id)}">
+            ${
+              filteredAgents.length === 0
+                ? `<div class="tree-children-empty">
+                    <span>${totalCount === 0 ? '暂无 Agent' : '无匹配 Agent'}</span>
+                    <button
+                      type="button"
+                      class="tree-empty-add"
+                      data-add-agent-project="${esc(proj.project_id)}"
+                      data-project-cwd="${esc(proj.cwd)}"
+                      data-project-name="${esc(proj.name)}"
+                    >+ 添加</button>
+                  </div>`
+                : filteredAgents
+                    .map((agent) => {
+                      const isActive = state.selectedAgentId === agent.agent_id;
+                      const isRunning = agent.status === 'running';
+                      const isError = agent.status === 'error';
+                      const initial = String(agent.name || '?').slice(0, 1);
+                      const timeText = isRunning
+                        ? formatCompactElapsed(agent.elapsed_ms)
+                        : formatCompactRelativeTime(agent.last_activity_at || agent.created_at);
+
+                      return `
+                        <button
+                          type="button"
+                          class="tree-agent-row ${isActive ? 'active' : ''} ${isRunning ? 'is-running' : ''}"
+                          role="treeitem"
+                          aria-level="2"
+                          aria-selected="${isActive ? 'true' : 'false'}"
+                          data-select-agent="${esc(agent.agent_id)}"
+                          title="${esc(agent.name)} · ${esc(agent.model)}"
+                        >
+                          <span class="tree-agent-ava" aria-hidden="true">${esc(initial)}</span>
+                          <span class="tree-agent-name">${esc(agent.name)}</span>
+                          ${renderCompactOriginTag(agent.created_by)}
+                          <span class="tree-agent-time ${isRunning ? 'is-run' : ''} ${isError ? 'is-err' : ''}">${esc(timeText)}</span>
+                        </button>
+                      `;
+                    })
+                    .join('')
+            }
+          </div>
+        `
+        : '';
+
+      return `
+        <div class="tree-project-node" data-project-node="${esc(proj.project_id)}">
+          <div
+            class="tree-project-row ${isCurrentProject ? 'is-current-project' : ''} ${isRenaming ? 'is-renaming' : ''}"
+            role="treeitem"
+            aria-level="1"
+            aria-expanded="${isExpanded ? 'true' : 'false'}"
+            data-project-row="${esc(proj.project_id)}"
+          >
+            <button
+              type="button"
+              class="tree-twisty"
+              data-toggle-project="${esc(proj.project_id)}"
+              aria-label="${isExpanded ? '收起项目' : '展开项目'}"
+            >${isExpanded ? ICONS.chevronDown : ICONS.chevronRight}</button>
+
+            ${
+              isRenaming
+                ? `<div class="tree-rename-wrap">
+                    <span class="tree-folder-ico" aria-hidden="true">${isExpanded ? ICONS.folderOpen : ICONS.folder}</span>
+                    <input
+                      class="tree-rename-input"
+                      data-el="inline-rename-input"
+                      data-rename-project-id="${esc(proj.project_id)}"
+                      type="text"
+                      value="${esc(proj.name)}"
+                      aria-label="编辑项目显示名称"
+                    />
+                  </div>`
+                : `<button
+                    type="button"
+                    class="tree-project-toggle"
+                    data-toggle-project="${esc(proj.project_id)}"
+                    title="${esc(proj.name)} — ${esc(proj.cwd)}"
+                  >
+                    <span class="tree-folder-ico" aria-hidden="true">${isExpanded ? ICONS.folderOpen : ICONS.folder}</span>
+                    <span class="tree-project-name">${esc(proj.name)}</span>
+                  </button>`
+            }
+
+            ${trailHtml}
+            ${opsHtml}
+          </div>
+          ${childrenHtml}
+        </div>
+      `;
+    })
+    .filter(Boolean)
+    .join('');
+
+  if (!nodesHtml) {
+    return `
+      <div class="rail-empty-note">
+        <span>无匹配的项目或 Agent</span>
         ${
           hasFilter
             ? '<button class="btn btn-ghost btn-xs" data-action="reset-filters" type="button">清空筛选条件</button>'
@@ -216,54 +576,80 @@ function renderAgentListHtml(state) {
     `;
   }
 
-  const groups = new Map();
-  for (const agent of filtered) {
-    const key = agent.cwd || '';
-    if (!groups.has(key)) groups.set(key, []);
-    groups.get(key).push(agent);
-  }
+  return nodesHtml;
+}
 
-  let html = '';
-  for (const [cwd, items] of groups.entries()) {
-    html += `
-      <div class="project-group-label" title="${esc(cwd)}">
-        <span class="meta-item truncate">${ICONS.folder}<span class="truncate">${esc(shortProjectName(cwd))}</span></span>
-        <span class="mono">${items.length}</span>
+function renderRailFooterHtml(state) {
+  const modelsCount =
+    state.modelsCatalog?.data?.models?.length ?? state.meta?.models?.length ?? 0;
+  const usageData = state.usage?.data || null;
+  const buckets = Array.isArray(usageData?.buckets) ? usageData.buckets.slice(0, 2) : [];
+
+  let miniBarsHtml = '';
+  if (buckets.length > 0) {
+    miniBarsHtml = `
+      <div class="quota-mini-bars">
+        ${buckets
+          .map((bucket) => {
+            const w5 = bucket.window_5h;
+            const pct = w5 ? Math.max(0, Math.min(100, Number(w5.remaining_pct) || 0)) : 0;
+            const depleted = Boolean(w5 && (w5.depleted || pct === 0));
+            const fillCls = depleted ? 'is-danger' : pct < 25 ? 'is-warn' : '';
+            const label = bucket.short_label || bucket.group;
+            return `
+              <div class="quota-mini-item">
+                <div class="quota-mini-label">
+                  <span class="truncate">${esc(label)}</span>
+                  <span class="mono ${depleted ? 'is-depleted' : ''}">${w5 ? `${pct}%` : '—'}</span>
+                </div>
+                <div class="quota-track">
+                  <div class="quota-fill ${fillCls}" style="width:${w5 ? (depleted ? 4 : pct) : 0}%"></div>
+                </div>
+              </div>
+            `;
+          })
+          .join('')}
       </div>
     `;
-    for (const agent of items) {
-      const isActive = state.selectedAgentId === agent.agent_id;
-      const timeText =
-        agent.status === 'running'
-          ? formatDurationMs(agent.elapsed_ms)
-          : formatRelativeTime(agent.last_activity_at);
-      const stepText = agent.active_step || '已就绪';
-
-      html += `
-        <button
-          class="agent-item ${isActive ? 'active' : ''}"
-          role="option"
-          aria-selected="${isActive ? 'true' : 'false'}"
-          data-select-agent="${esc(agent.agent_id)}"
-          type="button"
-        >
-          <div class="agent-item-top">
-            <span class="agent-item-name truncate" title="${esc(agent.name)}">${esc(agent.name)}</span>
-            ${renderStatusBadge(agent.status)}
-          </div>
-          <div class="agent-item-meta">
-            <span class="agent-item-meta-left">
-              ${renderOriginBadge(agent.created_by)}
-              <span class="mono truncate" title="${esc(agent.model)}">${esc(agent.model)}</span>
-            </span>
-            <span class="agent-item-time mono">${esc(timeText)}</span>
-          </div>
-          <div class="agent-item-step truncate" title="${esc(stepText)}">${esc(stepText)}</div>
-        </button>
-      `;
-    }
+  } else if (state.usage?.loading) {
+    miniBarsHtml = `<div class="quota-mini-hint">正在读取 agy 额度…</div>`;
+  } else if (state.usage?.error) {
+    miniBarsHtml = `<div class="quota-mini-hint is-err truncate">${esc(state.usage.error.message || '额度查询失败')}</div>`;
+  } else {
+    miniBarsHtml = `<div class="quota-mini-hint">点击查看实时额度与可用模型</div>`;
   }
-  return html;
+
+  return `
+    <button
+      id="btnOpenQuota"
+      class="quota-trigger"
+      data-action="open-quota"
+      type="button"
+      aria-label="查看账号额度与可用模型"
+    >
+      <div class="quota-trigger-top">
+        <span class="quota-trigger-title">
+          ${ICONS.barChart}
+          <span>额度与模型</span>
+        </span>
+        <span class="quota-trigger-count mono">${modelsCount > 0 ? `${modelsCount} 模型 ›` : '查看 ›'}</span>
+      </div>
+      ${miniBarsHtml}
+    </button>
+
+    ${
+      state.hubStatus === 'error'
+        ? `
+      <div class="rail-reconnect-row">
+        <span class="field-hint truncate">实时事件流已断开</span>
+        <button class="btn btn-outline btn-xs" data-action="reconnect" type="button">
+          ${ICONS.refresh}<span>重连</span>
+        </button>
+      </div>
+    `
+        : ''
+    }
+  `;
 }
 
 export function renderRail(container, state, callbacks = {}) {
@@ -277,40 +663,17 @@ export function renderRail(container, state, callbacks = {}) {
   container.classList.toggle('mobile-open', Boolean(state.mobileOpen));
 
   // Hub status pill
-  const hubInfo = getHubPillDisplay(state.hubStatus);
-  const hubDot = container.querySelector('[data-el="hub-dot"]');
+  const hubInfo = getHubPillDisplay(state.hubStatus, state.meta);
+  const hubPill = container.querySelector('[data-el="hub-pill"]');
   const hubText = container.querySelector('[data-el="hub-status-text"]');
-  if (hubDot) hubDot.className = hubInfo.dotClass;
+  if (hubPill) hubPill.className = hubInfo.cls;
   if (hubText) hubText.textContent = hubInfo.text;
 
-  // Keep search input value synced without disturbing typing focus
+  // Keep search input synced without disturbing focus
   const searchInput = container.querySelector('[data-el="search-input"]');
   const desiredSearch = String(state.filters?.search || '');
   if (searchInput && document.activeElement !== searchInput && searchInput.value !== desiredSearch) {
     searchInput.value = desiredSearch;
-  }
-
-  // Project directory dropdown
-  const projectSelect = container.querySelector('[data-el="project-select"]');
-  if (projectSelect) {
-    const allAgents = state.agents || [];
-    const projects = collectProjects(state);
-    const activeCwd = state.filters?.cwd || 'ALL';
-    const optionsHtml =
-      `<option value="ALL" ${activeCwd === 'ALL' ? 'selected' : ''}>全部项目目录 (${allAgents.length})</option>` +
-      projects
-        .map((dir) => {
-          const count = allAgents.filter((a) => a.cwd === dir).length;
-          return `<option value="${esc(dir)}" ${activeCwd === dir ? 'selected' : ''}>${esc(shortProjectName(dir))} (${count}) — ${esc(dir)}</option>`;
-        })
-        .join('');
-    if (projectSelect.dataset.lastHtml !== optionsHtml) {
-      projectSelect.innerHTML = optionsHtml;
-      projectSelect.dataset.lastHtml = optionsHtml;
-    }
-    if (projectSelect.value !== activeCwd) {
-      projectSelect.value = activeCwd;
-    }
   }
 
   // Origin filter pills
@@ -320,7 +683,7 @@ export function renderRail(container, state, callbacks = {}) {
     originWrap.innerHTML = ORIGIN_FILTER_OPTIONS.map(
       (opt) => `
         <button
-          class="origin-pill ${activeOrigin === opt.id ? 'active' : ''}"
+          class="filter-pill ${activeOrigin === opt.id ? 'active' : ''}"
           data-origin-filter="${esc(opt.id)}"
           aria-pressed="${activeOrigin === opt.id ? 'true' : 'false'}"
           type="button"
@@ -329,27 +692,22 @@ export function renderRail(container, state, callbacks = {}) {
     ).join('');
   }
 
-  // Agent list
-  const listEl = container.querySelector('[data-el="agent-list"]');
-  if (listEl) {
-    listEl.innerHTML = renderAgentListHtml(state);
+  // Collapsible MYAI Project -> Agent tree
+  const treeEl = container.querySelector('[data-el="project-tree"]');
+  if (treeEl) {
+    treeEl.innerHTML = renderProjectTreeHtml(state);
+    if (state.renamingProjectId) {
+      const renameInput = treeEl.querySelector('[data-el="inline-rename-input"]');
+      if (renameInput && document.activeElement !== renameInput) {
+        renameInput.focus();
+        renameInput.select();
+      }
+    }
   }
 
-  // Footer (live Hub endpoint & agy version only — zero prototype state bar)
+  // Footer: live Quota & Models summary trigger
   const footerEl = container.querySelector('[data-el="rail-footer"]');
   if (footerEl) {
-    const endpoint = state.meta?.hub_endpoint || '本地守护进程';
-    const agyVersion = state.meta?.agy_version;
-    footerEl.innerHTML = `
-      <div class="rail-footer-meta">
-        <span class="mono truncate" title="${esc(endpoint)}">${esc(endpoint)}</span>
-        ${agyVersion ? `<span class="mono truncate" title="${esc(agyVersion)}">${esc(agyVersion)}</span>` : ''}
-      </div>
-      ${
-        state.hubStatus === 'error'
-          ? `<button class="btn btn-outline btn-xs" data-action="reconnect" type="button">${ICONS.refresh}<span>重连</span></button>`
-          : ''
-      }
-    `;
+    footerEl.innerHTML = renderRailFooterHtml(state);
   }
 }

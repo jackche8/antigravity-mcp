@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Annotated
 
-from fastapi import APIRouter, Body, Query, Request, Response
+from fastapi import APIRouter, Body, Query, Request, Response, UploadFile
 
 from agy_hub.logic.models import (
     MAX_WAIT_TIMEOUT_SEC,
@@ -24,6 +24,7 @@ from agy_hub.logic.models import (
     SendMessageRequest,
     SendMessageResponse,
     UpdateAgentRequest,
+    UploadAttachmentResponse,
     WaitTurnResponse,
 )
 
@@ -41,13 +42,14 @@ def _state(request: Request) -> HubAppState:
 @router.get("", response_model=AgentListResponse)
 async def list_agents(
     request: Request,
+    project_id: Annotated[str | None, Query()] = None,
     cwd: Annotated[str | None, Query()] = None,
     status: Annotated[AgentStatus | None, Query()] = None,
     created_by: Annotated[Origin | None, Query()] = None,
     q: Annotated[str | None, Query()] = None,
 ) -> AgentListResponse:
     return _state(request).agent_service.list_agents(
-        cwd=cwd, status=status, created_by=created_by, q=q
+        project_id=project_id, cwd=cwd, status=status, created_by=created_by, q=q
     )
 
 
@@ -63,11 +65,12 @@ async def create_agent(
 async def get_agent(
     agent_id: str,
     request: Request,
+    session_id: Annotated[str | None, Query()] = None,
     include_turns: Annotated[bool, Query()] = True,
     turn_limit: Annotated[int, Query(ge=1, le=500)] = 50,
 ) -> AgentDetail:
     return _state(request).agent_service.get_agent_detail(
-        agent_id, include_turns=include_turns, turn_limit=turn_limit
+        agent_id, session_id=session_id, include_turns=include_turns, turn_limit=turn_limit
     )
 
 
@@ -130,6 +133,7 @@ async def delete_agent(agent_id: str, request: Request) -> DeleteAgentResponse:
 async def get_messages(
     agent_id: str,
     request: Request,
+    session_id: Annotated[str | None, Query()] = None,
     turn_id: Annotated[str | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=500)] = 20,
     offset: Annotated[int, Query(ge=0)] = 0,
@@ -137,11 +141,49 @@ async def get_messages(
 ) -> MessagesResponse:
     return _state(request).agent_service.get_messages(
         agent_id,
+        session_id=session_id,
         turn_id=turn_id,
         limit=limit,
         offset=offset,
         include_trace=include_trace,
     )
+
+
+@router.post("/{agent_id}/uploads", response_model=UploadAttachmentResponse, status_code=201)
+async def upload_agent_attachment(
+    agent_id: str,
+    file: UploadFile,
+    request: Request,
+) -> UploadAttachmentResponse:
+    st = _state(request)
+    try:
+        # 1. Preflight check under agent_lock
+        async with st.agent_service.agent_lock(agent_id):
+            st.agent_service.assert_idle_and_open_locked(agent_id)
+
+        # 2. Stream 64 KiB chunks into .staging/ OUTSIDE lock (zero lock blocking during I/O)
+        staged = await st.upload_store.stage_async_reader(
+            read_chunk=file.read,
+            filename=file.filename,
+            content_type=file.content_type,
+        )
+
+        # 3. Re-acquire agent_lock, re-verify idle/open/not-deleted, then atomic os.replace
+        try:
+            async with st.agent_service.agent_lock(agent_id):
+                st.agent_service.assert_idle_and_open_locked(agent_id)
+                return st.upload_store.finalize_staged_upload(
+                    staged.staging_path,
+                    agent_id,
+                    staged.safe_filename,
+                    size_bytes=staged.size_bytes,
+                    mime_type=staged.mime_type,
+                )
+        except BaseException:
+            st.upload_store.discard_staged_upload(staged.staging_path)
+            raise
+    finally:
+        await file.close()
 
 
 @router.post("/{agent_id}/turns/{turn_id}/retry", response_model=SendMessageResponse)

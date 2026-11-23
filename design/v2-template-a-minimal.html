@@ -1,0 +1,4299 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>v2 Template A · MYAI 风格可折叠项目树双栏工作台 — Antigravity Agent Hub</title>
+  <style>
+    /* ==========================================================================
+       v2 Template A (Refined with MYAI 晨雾白 · 松石 studio-light & .mx-tree):
+       1. 视觉规范: 对齐 MYAI studio-light 晨雾白·松石色系，便于后续模块化封装为 MYAI 子代理
+       2. 左侧项目树: MYAI .mx-tree 规范 —— 32px 浅底项目行、点击仅展开/收起(支持多项目同展并持久化)、
+          无竖向引导线、子 Agent 单行 S5 无底色松石圆点选中(全屏唯一圆点)、运行中底部 2px 青色流光
+       3. 右侧顶栏: MYAI 紧凑面包屑 (项目 › Agent › 当前会话▾) +「+ 新对话」+ 状态/来源/配置/额度入口
+       4. v2 锁定能力: 零成功 Toast(仅异常提示)、严格双态「发送/停止」主钮、Enter 发送 / Shift+Enter 换行
+          (IME 安全)、本地目录浏览器与拖拽导入、项目内联重命名、Hub 历史会话、额度与模型抽屉、
+          默认展开 Thinking + GFM 表格 + 沙箱 HTML 预览
+       ========================================================================== */
+    :root {
+      /* MYAI studio-light 四层中性底色 */
+      --bg-base: #F4F6F6;
+      --bg-secondary: #F8FAFA;
+      --bg-elevated: #FFFFFF;
+      --bg-surface: #ECEFEF;
+      --bg-primary: #EEF1F1;
+      --bg-hover: #E3E9E9;
+      --bg-active: #DAE2E2;
+      --bg-muted: rgba(85, 98, 96, 0.08);
+      --bg-readonly: #F3F6F6;
+
+      /* 文字 */
+      --text-primary: #131A1C;
+      --text-secondary: #34403F;
+      --text-muted: #556260;
+      --text-disabled: rgba(85, 98, 96, 0.50);
+      --text-on-accent: #FFFFFF;
+
+      /* 边框 */
+      --border: #D5DCDC;
+      --border-subtle: #E4E9E9;
+      --border-default: #B6C1C1;
+      --border-hover: #C6CFCF;
+      --border-strong: #9AA6A4;
+      --border-focus: #0B8284;
+      --input-bg: #FFFFFF;
+      --input-border: #C9D2D2;
+      --ring-glow: rgba(11, 130, 132, 0.18);
+
+      /* 唯一主强调色: 松石 Teal */
+      --accent-primary: #0B8284;
+      --accent-primary-hover: #086C6E;
+      --accent-primary-text: #075F61;
+      --accent-primary-bg: #DDF0EF;
+      --accent-primary-border: #A6D4D3;
+
+      /* 用户消息气泡: MYAI 雾蓝底 · 深蓝字 */
+      --user-bg: rgba(201, 216, 236, 0.55);
+      --user-border: rgba(169, 193, 224, 0.72);
+      --user-text: #15304F;
+
+      /* 语义状态色 (始终配图标+文字双编码) */
+      --status-running: #1D6FB8;
+      --status-running-bg: #E4EFF9;
+      --status-running-border: #AFCBEA;
+      --status-running-text: #175A96;
+
+      --status-success: #1B7F45;
+      --status-success-bg: #E3F2E8;
+      --status-success-border: #AFD6BD;
+      --status-success-text: #176B3B;
+
+      --status-warning: #B56A00;
+      --status-warning-bg: #FBF0DF;
+      --status-warning-border: #EBC98F;
+      --status-warning-text: #8A5100;
+
+      --status-danger: #C8372D;
+      --status-danger-bg: #FBE7E5;
+      --status-danger-border: #EDB3AE;
+      --status-danger-hover: #F5D5D2;
+      --status-danger-text: #9E2A22;
+
+      --status-closed: #556260;
+      --status-closed-bg: #E8ECEC;
+      --status-closed-border: #C9D2D2;
+
+      /* 克制来源标签 (MCP调用 / 人工 / CLI) */
+      --origin-mcp-bg: #E4F2F2;
+      --origin-mcp-fg: #075F61;
+      --origin-mcp-border: #B3D9D8;
+      --origin-human-bg: #EEF1F1;
+      --origin-human-fg: #34403F;
+      --origin-human-border: #CFD8D8;
+      --origin-cli-bg: #F1F4F4;
+      --origin-cli-fg: #485654;
+      --origin-cli-border: #D2DBDB;
+
+      /* 代码与 Markdown */
+      --code-bg: #EDF1F1;
+      --code-block-bg: #F6F8F8;
+      --code-block-border: #DFE5E5;
+      --md-code-color: #075F61;
+      --skel-bg: #E6ECEC;
+      --skel-shine: #EFF4F4;
+      --scrim: rgba(19, 26, 28, 0.28);
+
+      /* 字体与字阶 */
+      --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+      --font-mono: "JetBrains Mono", "Noto Sans Mono CJK SC", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+      --fs-11: 11px;
+      --fs-12: 12px;
+      --fs-125: 12.5px;
+      --fs-13: 13px;
+      --fs-135: 13.5px;
+      --fs-14: 14px;
+      --fs-16: 16px;
+      --fs-18: 18px;
+
+      --lh-tight: 1.25;
+      --lh-snug: 1.4;
+      --lh-body: 1.6;
+
+      /* 间距节奏 */
+      --sp-4: 4px;
+      --sp-6: 6px;
+      --sp-8: 8px;
+      --sp-12: 12px;
+      --sp-16: 16px;
+      --sp-20: 20px;
+      --sp-24: 24px;
+
+      /* 圆角 / 动效 / 层级 */
+      --radius-xs: 4px;
+      --radius-sm: 6px;
+      --radius-base: 8px;
+      --radius-lg: 10px;
+      --radius-pill: 999px;
+
+      --dur-fast: 130ms;
+      --dur-slow: 220ms;
+      --ease-out: cubic-bezier(0.2, 0.7, 0.2, 1);
+
+      --shadow-drawer: -12px 0 32px rgba(19, 26, 28, 0.08);
+      --shadow-toast: 0 8px 24px rgba(19, 26, 28, 0.14);
+
+      --z-drawer: 50;
+      --z-toast: 90;
+
+      --rail-width: 286px;
+      --stream-max: 820px;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background: var(--bg-base);
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: var(--fs-14);
+      line-height: var(--lh-body);
+      -webkit-font-smoothing: antialiased;
+    }
+
+    button, input, textarea, select { font: inherit; color: inherit; }
+    button { cursor: pointer; background: transparent; border: none; padding: 0; }
+
+    button:focus-visible,
+    input:focus-visible,
+    textarea:focus-visible,
+    select:focus-visible,
+    summary:focus-visible,
+    [tabindex]:focus-visible {
+      outline: 2px solid var(--border-focus);
+      outline-offset: 1px;
+    }
+
+    .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+    .truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+
+    /* ==========================================================================
+       2-Pane App Shell (MYAI 晨雾白双栏)
+       ========================================================================== */
+    .app-shell {
+      display: flex;
+      height: 100vh;
+      width: 100%;
+      overflow: hidden;
+      background: var(--bg-base);
+    }
+
+    /* ==========================================================================
+       Left Rail: Brand + Filter + Collapsible Project→Agent Tree + Quota Footer
+       ========================================================================== */
+    .rail {
+      width: var(--rail-width);
+      flex: 0 0 var(--rail-width);
+      background: var(--bg-secondary);
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      z-index: 20;
+    }
+
+    .rail-head {
+      padding: 12px 12px 10px;
+      border-bottom: 1px solid var(--border-subtle);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .brand-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .brand-id {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .brand-mark {
+      width: 22px;
+      height: 22px;
+      border-radius: 5px;
+      background: var(--accent-primary);
+      color: var(--text-on-accent);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    .brand-title {
+      font-size: var(--fs-135);
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      color: var(--text-primary);
+    }
+
+    .brand-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+
+    .hub-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 22px;
+      padding: 0 7px;
+      border-radius: var(--radius-pill);
+      border: 1px solid var(--status-success-border);
+      background: var(--status-success-bg);
+      color: var(--status-success-text);
+      font-size: var(--fs-11);
+      font-weight: 500;
+    }
+
+    .hub-pill.is-error {
+      border-color: var(--status-danger-border);
+      background: var(--status-danger-bg);
+      color: var(--status-danger-text);
+    }
+
+    .hub-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: currentColor;
+      flex-shrink: 0;
+    }
+
+    /* Search box */
+    .search-box {
+      position: relative;
+      display: flex;
+      align-items: center;
+    }
+
+    .search-box svg {
+      position: absolute;
+      left: 9px;
+      color: var(--text-muted);
+      pointer-events: none;
+    }
+
+    .search-input {
+      width: 100%;
+      height: 30px;
+      padding: 0 10px 0 29px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--input-border);
+      background: var(--input-bg);
+      color: var(--text-primary);
+      font-size: var(--fs-125);
+      transition: border-color var(--dur-fast) var(--ease-out), box-shadow var(--dur-fast) var(--ease-out);
+    }
+
+    .search-input::placeholder { color: var(--text-muted); }
+    .search-input:focus {
+      outline: none;
+      border-color: var(--border-focus);
+      box-shadow: 0 0 0 3px var(--ring-glow);
+    }
+
+    /* Origin Filter Pills */
+    .origin-filter-row {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-wrap: nowrap;
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+    .origin-filter-row::-webkit-scrollbar { display: none; }
+
+    .filter-pill {
+      height: 24px;
+      padding: 0 8px;
+      border-radius: var(--radius-sm);
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-muted);
+      font-size: var(--fs-11);
+      font-weight: 500;
+      white-space: nowrap;
+      flex-shrink: 0;
+      transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out);
+    }
+
+    .filter-pill:hover {
+      background: var(--bg-hover);
+      color: var(--text-primary);
+    }
+
+    .filter-pill.active {
+      background: var(--accent-primary-bg);
+      color: var(--accent-primary-text);
+      border-color: var(--accent-primary-border);
+      font-weight: 600;
+    }
+
+    /* Tree scroll area */
+    .rail-scroll {
+      flex: 1 1 auto;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 8px 8px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    /* Drag-drop project zone at top of tree */
+    .project-dropzone {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 7px 10px;
+      border: 1px dashed var(--border-default);
+      border-radius: var(--radius-sm);
+      background: var(--bg-elevated);
+      color: var(--text-secondary);
+      font-size: var(--fs-12);
+      cursor: pointer;
+      transition: background var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+      flex-shrink: 0;
+    }
+
+    .project-dropzone:hover {
+      background: var(--bg-hover);
+      border-color: var(--border-strong);
+      color: var(--text-primary);
+    }
+
+    .project-dropzone.is-dragover {
+      background: var(--accent-primary-bg);
+      border-color: var(--accent-primary);
+      border-style: solid;
+      color: var(--accent-primary-text);
+    }
+
+    .dropzone-left {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 0;
+    }
+
+    .dropzone-tag {
+      font-size: var(--fs-11);
+      color: var(--accent-primary-text);
+      font-weight: 500;
+      flex-shrink: 0;
+    }
+
+    /* ==========================================================================
+       MYAI .mx-tree Collapsible Project -> Agent Tree
+       Strict adherence to MYAI shell.css:366-432:
+       - .tree-project-row: 32px shallow surface band (#ECEFEF), 13.5px semi-bold
+       - Clicking project row ONLY toggles expand/collapse
+       - .tree-children: 22px left indent, ZERO vertical guide lines!
+       - .tree-agent-row: compact 28px single-line row, 18px circular avatar, 12.5px regular
+       - S5 Selected Agent: NO card fill; teal name/avatar + single 6px dot at tail
+       - Running Agent: 2px cyan sweep along bottom edge (.is-running::after)
+       ========================================================================== */
+    .mx-tree {
+      display: flex;
+      flex-direction: column;
+      font-size: var(--fs-13);
+      min-width: 0;
+    }
+
+    .tree-project-node {
+      display: flex;
+      flex-direction: column;
+      margin-top: 4px;
+      min-width: 0;
+    }
+    .tree-project-node:first-child { margin-top: 0; }
+
+    .tree-project-row {
+      position: relative;
+      display: flex;
+      align-items: center;
+      min-height: 32px;
+      padding: 0 10px 0 4px;
+      border-radius: var(--radius-sm);
+      background: var(--bg-surface);
+      transition: background var(--dur-fast) var(--ease-out);
+    }
+
+    .tree-project-row:hover {
+      background: var(--bg-hover);
+    }
+
+    /* Current project (contains active agent): label + folder turn teal, NO dot! */
+    .tree-project-row.is-current-project .tree-project-toggle,
+    .tree-project-row.is-current-project .tree-folder-ico {
+      color: var(--accent-primary);
+    }
+
+    .tree-twisty {
+      width: 20px;
+      height: 22px;
+      flex: 0 0 20px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--text-muted);
+      border-radius: var(--radius-xs);
+    }
+
+    .tree-project-toggle {
+      flex: 1 1 auto;
+      min-width: 0;
+      height: 32px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 0 4px 0 0;
+      text-align: left;
+      color: var(--text-primary);
+      font-size: var(--fs-135);
+      font-weight: 600;
+      border-radius: var(--radius-sm);
+    }
+
+    .tree-folder-ico {
+      width: 16px;
+      height: 16px;
+      flex: 0 0 16px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--text-muted);
+    }
+
+    .tree-project-name {
+      flex: 1 1 auto;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    /* Inline project rename input */
+    .tree-rename-wrap {
+      flex: 1 1 auto;
+      min-width: 0;
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 0;
+    }
+
+    .tree-rename-input {
+      flex: 1 1 auto;
+      min-width: 0;
+      height: 24px;
+      padding: 0 6px;
+      border: 1px solid var(--border-focus);
+      border-radius: var(--radius-xs);
+      background: var(--bg-elevated);
+      color: var(--text-primary);
+      font-size: var(--fs-13);
+      font-weight: 600;
+      box-shadow: 0 0 0 2px var(--ring-glow);
+    }
+
+    .proj-trail {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      flex: 0 0 auto;
+      margin-left: 6px;
+      font-size: var(--fs-11);
+      color: var(--text-muted);
+      white-space: nowrap;
+    }
+
+    .proj-trail-run {
+      color: var(--status-running-text);
+      font-weight: 600;
+    }
+
+    /* Floating hover/focus-within actions — never shifts row height */
+    .proj-ops {
+      position: absolute;
+      right: 6px;
+      top: 50%;
+      transform: translateY(-50%);
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      opacity: 0;
+      pointer-events: none;
+      background: var(--bg-hover);
+      padding-left: 4px;
+      border-radius: var(--radius-xs);
+      transition: opacity var(--dur-fast) var(--ease-out);
+    }
+
+    .tree-project-row:hover .proj-ops,
+    .tree-project-row:focus-within .proj-ops {
+      opacity: 1;
+      pointer-events: auto;
+    }
+
+    .tree-project-row:hover .proj-trail,
+    .tree-project-row:focus-within .proj-trail {
+      visibility: hidden;
+    }
+
+    .tree-project-row.is-renaming .proj-ops,
+    .tree-project-row.is-renaming .proj-trail {
+      display: none;
+    }
+
+    .proj-op-btn {
+      width: 22px;
+      height: 22px;
+      border-radius: var(--radius-xs);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--text-secondary);
+      transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+    }
+
+    .proj-op-btn:hover {
+      background: var(--bg-active);
+      color: var(--text-primary);
+    }
+
+    .proj-op-btn.is-danger:hover {
+      background: var(--status-danger-bg);
+      color: var(--status-danger);
+    }
+
+    /* Child Agents Group: 22px indent, STRICTLY NO vertical guide lines! */
+    .tree-children {
+      padding: 2px 0 8px 22px;
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+    }
+
+    .tree-children-empty {
+      padding: 4px 6px;
+      font-size: var(--fs-11);
+      color: var(--text-muted);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .tree-empty-add {
+      color: var(--accent-primary-text);
+      font-size: var(--fs-11);
+      font-weight: 500;
+      padding: 2px 5px;
+      border-radius: var(--radius-xs);
+    }
+    .tree-empty-add:hover { background: var(--accent-primary-bg); }
+
+    /* Compact Single-Line Child Agent Row */
+    .tree-agent-row {
+      position: relative;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      width: 100%;
+      min-height: 28px;
+      padding: 3px 18px 3px 6px;
+      border-radius: var(--radius-sm);
+      background: transparent;
+      text-align: left;
+      transition: background var(--dur-fast) var(--ease-out);
+    }
+
+    .tree-agent-row:hover {
+      background: var(--bg-hover);
+    }
+
+    /* MYAI S5 Selected Agent: NO card background! Primary teal name & avatar + single 6px dot at tail */
+    .tree-agent-row.active {
+      background: transparent;
+      box-shadow: none;
+    }
+
+    .tree-agent-row.active:hover {
+      background: var(--bg-hover);
+    }
+
+    .tree-agent-row.active::before {
+      content: "";
+      position: absolute;
+      right: 5px;
+      top: 50%;
+      width: 6px;
+      height: 6px;
+      margin-top: -3px;
+      border-radius: 50%;
+      background: var(--accent-primary);
+    }
+
+    .tree-agent-ava {
+      width: 18px;
+      height: 18px;
+      flex: 0 0 18px;
+      border-radius: 50%;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-default);
+      color: var(--text-muted);
+      font-size: 10px;
+      font-weight: 600;
+    }
+
+    .tree-agent-name {
+      flex: 1 1 auto;
+      min-width: 0;
+      font-size: var(--fs-125);
+      font-weight: 400;
+      color: var(--text-secondary);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .tree-agent-row.active .tree-agent-name {
+      color: var(--accent-primary);
+      font-weight: 500;
+    }
+
+    .tree-agent-row.active .tree-agent-ava {
+      color: var(--accent-primary);
+      border-color: var(--accent-primary-border);
+      background: var(--accent-primary-bg);
+    }
+
+    .tree-agent-origin {
+      flex: 0 0 auto;
+      font-size: 10px;
+      line-height: 1;
+      padding: 2px 5px;
+      border-radius: var(--radius-xs);
+      border: 1px solid var(--origin-human-border);
+      background: var(--origin-human-bg);
+      color: var(--origin-human-fg);
+      font-weight: 500;
+    }
+
+    .tree-agent-origin.mcp {
+      background: var(--origin-mcp-bg);
+      color: var(--origin-mcp-fg);
+      border-color: var(--origin-mcp-border);
+    }
+
+    .tree-agent-origin.cli {
+      background: var(--origin-cli-bg);
+      color: var(--origin-cli-fg);
+      border-color: var(--origin-cli-border);
+    }
+
+    .tree-agent-time {
+      flex: 0 0 auto;
+      margin-left: auto;
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+
+    .tree-agent-time.is-run {
+      color: var(--status-running);
+      font-weight: 500;
+    }
+
+    .tree-agent-time.is-err {
+      color: var(--status-danger);
+      font-weight: 500;
+    }
+
+    /* MYAI Running Agent: subtle 2px cyan sweep along bottom edge */
+    .tree-agent-row.is-running::after {
+      content: "";
+      position: absolute;
+      left: 32px;
+      right: 6px;
+      bottom: 1px;
+      height: 2px;
+      border-radius: 2px;
+      background: linear-gradient(90deg, transparent, var(--status-running), transparent) no-repeat;
+      background-size: 50% 100%;
+      animation: mx-sweep 1.8s linear infinite;
+    }
+
+    @keyframes mx-sweep {
+      from { background-position: -50% 0; }
+      to { background-position: 150% 0; }
+    }
+
+    /* Rail Footer: Quota Summary Button + Subtle 4-State Preview Switcher */
+    .rail-foot {
+      padding: 8px 10px 10px;
+      border-top: 1px solid var(--border-subtle);
+      background: var(--bg-secondary);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .quota-trigger {
+      width: 100%;
+      padding: 8px 10px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--bg-elevated);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      text-align: left;
+      transition: border-color var(--dur-fast) var(--ease-out), background var(--dur-fast) var(--ease-out);
+    }
+
+    .quota-trigger:hover {
+      border-color: var(--border-default);
+      background: var(--bg-base);
+    }
+
+    .quota-trigger-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: var(--fs-12);
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .quota-trigger-title {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .quota-mini-bars {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+
+    .quota-mini-item {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      min-width: 0;
+    }
+
+    .quota-mini-label {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 10.5px;
+      color: var(--text-muted);
+    }
+
+    .quota-mini-label .is-depleted {
+      color: var(--status-danger-text);
+      font-weight: 600;
+    }
+
+    .quota-track {
+      height: 4px;
+      border-radius: var(--radius-pill);
+      background: var(--bg-surface);
+      overflow: hidden;
+    }
+
+    .quota-fill {
+      height: 100%;
+      border-radius: var(--radius-pill);
+      background: var(--accent-primary);
+    }
+
+    .quota-fill.is-warn { background: var(--status-warning); }
+    .quota-fill.is-danger { background: var(--status-danger); }
+
+    /* Subtle Preview State Switcher */
+    .preview-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 4px;
+      padding-top: 2px;
+    }
+
+    .preview-label {
+      font-size: 10.5px;
+      color: var(--text-muted);
+      white-space: nowrap;
+    }
+
+    .preview-pills {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      background: var(--bg-surface);
+      padding: 2px;
+      border-radius: var(--radius-sm);
+    }
+
+    .preview-pill {
+      height: 20px;
+      padding: 0 6px;
+      border-radius: var(--radius-xs);
+      font-size: 10.5px;
+      color: var(--text-muted);
+      transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+    }
+
+    .preview-pill:hover { color: var(--text-primary); }
+    .preview-pill.active {
+      background: var(--bg-elevated);
+      color: var(--text-primary);
+      font-weight: 600;
+    }
+
+    /* ==========================================================================
+       Buttons (Strict: ONE solid primary button per screen)
+       ========================================================================== */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      height: 32px;
+      padding: 0 12px;
+      border-radius: var(--radius-sm);
+      border: 1px solid transparent;
+      font-size: var(--fs-13);
+      font-weight: 500;
+      white-space: nowrap;
+      transition: background var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+    }
+
+    .btn-sm { height: 28px; padding: 0 9px; font-size: var(--fs-12); }
+    .btn-xs { height: 24px; padding: 0 7px; font-size: var(--fs-11); }
+
+    .btn-primary {
+      background: var(--accent-primary);
+      color: var(--text-on-accent);
+      border-color: var(--accent-primary);
+    }
+    .btn-primary:hover:not(:disabled) {
+      background: var(--accent-primary-hover);
+      border-color: var(--accent-primary-hover);
+    }
+    .btn-primary:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    .btn-outline {
+      background: var(--bg-elevated);
+      color: var(--text-secondary);
+      border-color: var(--border);
+    }
+    .btn-outline:hover:not(:disabled) {
+      background: var(--bg-hover);
+      border-color: var(--border-default);
+      color: var(--text-primary);
+    }
+
+    .btn-ghost {
+      background: transparent;
+      color: var(--text-secondary);
+    }
+    .btn-ghost:hover:not(:disabled) {
+      background: var(--bg-hover);
+      color: var(--text-primary);
+    }
+
+    .btn-danger-outline {
+      background: var(--status-danger-bg);
+      color: var(--status-danger-text);
+      border-color: var(--status-danger-border);
+      font-weight: 600;
+    }
+    .btn-danger-outline:hover:not(:disabled) {
+      background: var(--status-danger-hover);
+      border-color: var(--status-danger);
+    }
+
+    .icon-btn {
+      width: 28px;
+      height: 28px;
+      border-radius: var(--radius-sm);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--text-secondary);
+      border: 1px solid transparent;
+      transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+    }
+    .icon-btn:hover {
+      background: var(--bg-hover);
+      color: var(--text-primary);
+    }
+
+    /* ==========================================================================
+       Right Workspace: MYAI Breadcrumb Topbar + Stream + Dual-State Composer
+       ========================================================================== */
+    .workspace {
+      flex: 1 1 auto;
+      min-width: 0;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      background: var(--bg-elevated);
+    }
+
+    .ws-topbar {
+      border-bottom: 1px solid var(--border-subtle);
+      background: var(--bg-secondary);
+      padding: 8px 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .ws-topbar-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .ws-topbar-left {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+      flex: 1 1 auto;
+    }
+
+    .mobile-menu-btn {
+      display: none;
+    }
+
+    /* MYAI Compact Breadcrumb: 项目 › Agent › 当前会话▾ */
+    .mx-crumbs {
+      display: flex;
+      align-items: center;
+      gap: 3px;
+      min-width: 0;
+      flex: 0 1 auto;
+      font-size: var(--fs-13);
+    }
+
+    .mx-crumb {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      min-width: 0;
+      height: 26px;
+      padding: 0 7px;
+      border-radius: var(--radius-sm);
+      border: 1px solid transparent;
+      color: var(--text-secondary);
+      font-size: var(--fs-13);
+      transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out);
+    }
+
+    button.mx-crumb:hover {
+      background: var(--bg-hover);
+      color: var(--text-primary);
+    }
+
+    .mx-crumb.is-session {
+      background: var(--bg-elevated);
+      border-color: var(--border);
+      color: var(--text-primary);
+      font-weight: 600;
+    }
+
+    .mx-crumb.is-session:hover {
+      border-color: var(--border-default);
+      background: var(--bg-base);
+    }
+
+    .mx-crumb-label {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      max-width: 190px;
+    }
+
+    .mx-crumb-sep {
+      color: var(--text-disabled);
+      font-size: var(--fs-13);
+      user-select: none;
+      flex-shrink: 0;
+    }
+
+    .mx-crumb-ava {
+      width: 17px;
+      height: 17px;
+      border-radius: 50%;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      background: var(--accent-primary-bg);
+      border: 1px solid var(--accent-primary-border);
+      color: var(--accent-primary-text);
+      font-size: 10px;
+      font-weight: 600;
+      flex-shrink: 0;
+    }
+
+    .ws-topbar-right {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    /* Dual-encoded Status & Origin Badges */
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      height: 22px;
+      padding: 0 8px;
+      border-radius: var(--radius-pill);
+      border: 1px solid transparent;
+      font-size: var(--fs-11);
+      font-weight: 500;
+      white-space: nowrap;
+    }
+
+    .badge.status-running {
+      background: var(--status-running-bg);
+      color: var(--status-running-text);
+      border-color: var(--status-running-border);
+    }
+
+    .badge.status-idle {
+      background: var(--status-success-bg);
+      color: var(--status-success-text);
+      border-color: var(--status-success-border);
+    }
+
+    .badge.status-interrupted {
+      background: var(--status-warning-bg);
+      color: var(--status-warning-text);
+      border-color: var(--status-warning-border);
+    }
+
+    .badge.status-error {
+      background: var(--status-danger-bg);
+      color: var(--status-danger-text);
+      border-color: var(--status-danger-border);
+    }
+
+    .badge.status-closed {
+      background: var(--status-closed-bg);
+      color: var(--status-closed);
+      border-color: var(--status-closed-border);
+    }
+
+    .badge.origin-mcp {
+      background: var(--origin-mcp-bg);
+      color: var(--origin-mcp-fg);
+      border-color: var(--origin-mcp-border);
+    }
+
+    .badge.origin-human {
+      background: var(--origin-human-bg);
+      color: var(--origin-human-fg);
+      border-color: var(--origin-human-border);
+    }
+
+    .badge.origin-cli {
+      background: var(--origin-cli-bg);
+      color: var(--origin-cli-fg);
+      border-color: var(--origin-cli-border);
+    }
+
+    /* Topbar Row 2: Model / CWD / Tools + Token Meter + Wait Command */
+    .ws-meta-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      font-size: var(--fs-12);
+      color: var(--text-muted);
+      min-width: 0;
+    }
+
+    .ws-meta-facts {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+      overflow: hidden;
+    }
+
+    .meta-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      min-width: 0;
+      max-width: 240px;
+    }
+
+    .meta-sep { color: var(--border-default); flex-shrink: 0; }
+
+    .ws-meta-tools {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .token-meter {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: var(--fs-11);
+      color: var(--text-muted);
+    }
+
+    .token-bar {
+      width: 52px;
+      height: 5px;
+      border-radius: var(--radius-pill);
+      background: var(--bg-surface);
+      overflow: hidden;
+    }
+
+    .token-bar-fill {
+      height: 100%;
+      border-radius: var(--radius-pill);
+      background: var(--accent-primary);
+    }
+
+    .wait-copy-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 24px;
+      max-width: 240px;
+      padding: 0 8px;
+      border-radius: var(--radius-xs);
+      border: 1px solid var(--border);
+      background: var(--bg-elevated);
+      color: var(--text-secondary);
+      font-size: var(--fs-11);
+      transition: background var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+    }
+
+    .wait-copy-btn:hover {
+      background: var(--bg-hover);
+      border-color: var(--border-default);
+      color: var(--text-primary);
+    }
+
+    .wait-copy-btn.is-copied {
+      border-color: var(--accent-primary-border);
+      background: var(--accent-primary-bg);
+      color: var(--accent-primary-text);
+    }
+
+    /* ==========================================================================
+       Conversation Stream
+       ========================================================================== */
+    .ws-stream {
+      flex: 1 1 auto;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 20px 24px 28px;
+      background: var(--bg-elevated);
+    }
+
+    .stream-inner {
+      width: 100%;
+      max-width: var(--stream-max);
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+
+    .turn-block {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    /* User message: MYAI frosted mist-blue bubble */
+    .user-msg-wrap {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-end;
+      gap: 4px;
+    }
+
+    .user-msg-meta {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: var(--fs-11);
+      color: var(--text-muted);
+    }
+
+    .user-bubble {
+      max-width: 82%;
+      padding: 10px 14px;
+      border-radius: var(--radius-lg);
+      background: var(--user-bg);
+      border: 1px solid var(--user-border);
+      color: var(--user-text);
+      font-size: var(--fs-14);
+      line-height: var(--lh-body);
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    /* Assistant turn container */
+    .assistant-msg {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      padding-left: 2px;
+    }
+
+    .assistant-head {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: var(--fs-12);
+      color: var(--text-muted);
+    }
+
+    .assistant-name {
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    /* Default-expanded Thinking Block */
+    .thinking-block {
+      border-left: 2px solid var(--accent-primary-border);
+      background: var(--bg-secondary);
+      border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+      overflow: hidden;
+    }
+
+    .thinking-toggle {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 7px 12px;
+      font-size: var(--fs-12);
+      color: var(--text-secondary);
+      text-align: left;
+      transition: background var(--dur-fast) var(--ease-out);
+    }
+
+    .thinking-toggle:hover {
+      background: var(--bg-hover);
+    }
+
+    .thinking-toggle-left {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-weight: 500;
+    }
+
+    .thinking-body {
+      padding: 0 12px 10px 12px;
+      font-size: var(--fs-13);
+      line-height: 1.55;
+      color: var(--text-muted);
+      white-space: pre-wrap;
+      word-break: break-word;
+      border-top: 1px solid var(--border-subtle);
+      padding-top: 8px;
+    }
+
+    /* Tool Call Strip */
+    .tool-strip {
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-sm);
+      background: var(--bg-secondary);
+      overflow: hidden;
+    }
+
+    .tool-strip summary {
+      list-style: none;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 10px;
+      font-size: var(--fs-12);
+      color: var(--text-secondary);
+    }
+    .tool-strip summary::-webkit-details-marker { display: none; }
+    .tool-strip summary:hover { background: var(--bg-hover); }
+
+    .tool-strip-left {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+
+    .tool-strip-body {
+      padding: 8px 10px;
+      border-top: 1px solid var(--border-subtle);
+      background: var(--code-block-bg);
+      font-family: var(--font-mono);
+      font-size: var(--fs-12);
+      color: var(--text-secondary);
+      white-space: pre-wrap;
+      word-break: break-all;
+      margin: 0;
+    }
+
+    /* Markdown Prose + GFM Table + Sandboxed HTML Preview */
+    .md-prose {
+      font-size: var(--fs-14);
+      line-height: var(--lh-body);
+      color: var(--text-primary);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .md-prose p { margin: 0; word-break: break-word; }
+    .md-prose h3 { margin: 4px 0 0; font-size: var(--fs-16); font-weight: 600; color: var(--text-primary); }
+    .md-prose ul { margin: 0; padding-left: 20px; display: flex; flex-direction: column; gap: 4px; }
+    .md-prose code {
+      font-family: var(--font-mono);
+      font-size: 0.9em;
+      padding: 1px 5px;
+      border-radius: var(--radius-xs);
+      background: var(--code-bg);
+      color: var(--md-code-color);
+    }
+
+    .md-table-wrap {
+      width: 100%;
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      background: var(--bg-elevated);
+    }
+
+    .md-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: var(--fs-13);
+    }
+
+    .md-table th, .md-table td {
+      padding: 7px 11px;
+      text-align: left;
+      border-bottom: 1px solid var(--border-subtle);
+      vertical-align: top;
+    }
+
+    .md-table th {
+      background: var(--bg-secondary);
+      color: var(--text-secondary);
+      font-weight: 600;
+      font-size: var(--fs-12);
+      white-space: nowrap;
+    }
+
+    .md-table tr:last-child td { border-bottom: none; }
+
+    /* Sandboxed HTML Preview Card */
+    .html-preview-card {
+      border: 1px solid var(--border);
+      border-radius: var(--radius-base);
+      background: var(--bg-elevated);
+      overflow: hidden;
+    }
+
+    .html-preview-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 6px 12px;
+      background: var(--bg-secondary);
+      border-bottom: 1px solid var(--border-subtle);
+      font-size: var(--fs-12);
+      color: var(--text-secondary);
+    }
+
+    .html-preview-tag {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-weight: 500;
+      color: var(--accent-primary-text);
+    }
+
+    .html-preview-frame {
+      display: block;
+      width: 100%;
+      height: 152px;
+      border: 0;
+      background: var(--bg-elevated);
+    }
+
+    .html-source-details {
+      border-top: 1px solid var(--border-subtle);
+      background: var(--code-block-bg);
+    }
+
+    .html-source-details summary {
+      cursor: pointer;
+      padding: 6px 12px;
+      font-size: var(--fs-12);
+      color: var(--text-muted);
+      user-select: none;
+    }
+
+    .html-source-details pre {
+      margin: 0;
+      padding: 0 12px 10px;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      line-height: 1.5;
+      color: var(--text-secondary);
+      overflow-x: auto;
+    }
+
+    /* Inline Error Banner inside Stream */
+    .inline-error-box {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 12px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--status-danger-border);
+      background: var(--status-danger-bg);
+      color: var(--status-danger-text);
+      font-size: var(--fs-13);
+    }
+
+    .inline-interrupted-note {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 10px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--status-warning-border);
+      background: var(--status-warning-bg);
+      color: var(--status-warning-text);
+      font-size: var(--fs-12);
+      align-self: flex-start;
+    }
+
+    /* Running live stream indicator */
+    .stream-live-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: var(--fs-12);
+      color: var(--status-running-text);
+      padding: 4px 0;
+    }
+
+    .pulse-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--status-running);
+      animation: soft-pulse 1.4s ease-in-out infinite;
+    }
+
+    @keyframes soft-pulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.35; }
+    }
+
+    /* ==========================================================================
+       Bottom Composer: Strict Dual-State 发送 / 停止 (NO web interrupt checkbox)
+       ========================================================================== */
+    .ws-composer-wrap {
+      padding: 12px 24px 16px;
+      border-top: 1px solid var(--border-subtle);
+      background: var(--bg-elevated);
+      flex-shrink: 0;
+    }
+
+    .composer-box {
+      position: relative;
+      width: 100%;
+      max-width: var(--stream-max);
+      margin: 0 auto;
+      border: 1px solid var(--input-border);
+      border-radius: var(--radius-base);
+      background: var(--input-bg);
+      display: flex;
+      flex-direction: column;
+      transition: border-color var(--dur-fast) var(--ease-out), box-shadow var(--dur-fast) var(--ease-out);
+    }
+
+    .composer-box:focus-within {
+      border-color: var(--border-focus);
+      box-shadow: 0 0 0 3px var(--ring-glow);
+    }
+
+    .composer-box.is-running {
+      background: var(--bg-secondary);
+      border-color: var(--status-running-border);
+    }
+
+    .composer-box.is-closed {
+      background: var(--bg-readonly);
+      border-color: var(--border);
+    }
+
+    .composer-box.is-file-dragover {
+      border-color: var(--accent-primary);
+      box-shadow: 0 0 0 3px var(--ring-glow);
+    }
+
+    .composer-drop-overlay {
+      position: absolute;
+      inset: 0;
+      z-index: 4;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      padding: 12px 16px;
+      border: 1.5px dashed var(--accent-primary);
+      border-radius: var(--radius-base);
+      background: rgba(221, 240, 239, 0.94);
+      color: var(--accent-primary-text);
+      font-size: var(--fs-13);
+      font-weight: 600;
+      pointer-events: none;
+    }
+
+    .composer-box.is-file-dragover .composer-drop-overlay {
+      display: flex;
+    }
+
+    .composer-textarea {
+      width: 100%;
+      min-height: 62px;
+      max-height: 180px;
+      padding: 10px 12px 6px;
+      border: 0;
+      background: transparent;
+      resize: none;
+      font-size: var(--fs-14);
+      line-height: var(--lh-body);
+      color: var(--text-primary);
+    }
+
+    .composer-textarea:focus { outline: none; }
+    .composer-textarea::placeholder { color: var(--text-muted); }
+    .composer-textarea:disabled {
+      color: var(--text-muted);
+      cursor: not-allowed;
+    }
+
+    .composer-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 6px 10px 8px 10px;
+      min-width: 0;
+    }
+
+    .composer-foot-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+      flex: 1 1 auto;
+    }
+
+    .composer-foot-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex: 0 0 auto;
+      min-width: 0;
+    }
+
+    /* MYAI .myai-ctl-btn inspired compact footer controls */
+    .composer-ctl-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 28px;
+      padding: 0 8px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--bg-secondary);
+      color: var(--text-secondary);
+      font-size: var(--fs-12);
+      font-weight: 500;
+      white-space: nowrap;
+      flex-shrink: 0;
+      transition: background var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+    }
+
+    .composer-ctl-btn:hover:not(:disabled) {
+      background: var(--bg-hover);
+      border-color: var(--border-default);
+      color: var(--text-primary);
+    }
+
+    .composer-ctl-btn:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+
+    .composer-model-wrap {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      max-width: 198px;
+      min-width: 0;
+    }
+
+    .composer-model-select {
+      appearance: none;
+      -webkit-appearance: none;
+      width: 100%;
+      height: 28px;
+      padding: 0 24px 0 9px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--bg-secondary);
+      color: var(--text-secondary);
+      font-family: var(--font-mono);
+      font-size: var(--fs-11);
+      font-weight: 500;
+      cursor: pointer;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      transition: background var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+    }
+
+    .composer-model-select:hover:not(:disabled) {
+      background: var(--bg-hover);
+      border-color: var(--border-default);
+      color: var(--text-primary);
+    }
+
+    .composer-model-select:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+
+    .composer-model-caret {
+      position: absolute;
+      right: 7px;
+      top: 50%;
+      transform: translateY(-50%);
+      pointer-events: none;
+      color: var(--text-muted);
+      display: inline-flex;
+      align-items: center;
+    }
+
+    .composer-upload-status {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: var(--fs-11);
+      color: var(--accent-primary-text);
+      font-weight: 500;
+      white-space: nowrap;
+    }
+
+    .composer-hint {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: var(--fs-11);
+      color: var(--text-muted);
+      min-width: 0;
+    }
+
+    .composer-hint.is-running {
+      color: var(--status-running-text);
+      font-weight: 500;
+    }
+
+    .kbd {
+      display: inline-flex;
+      align-items: center;
+      padding: 0 5px;
+      height: 18px;
+      border-radius: var(--radius-xs);
+      border: 1px solid var(--border);
+      background: var(--bg-secondary);
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--text-secondary);
+    }
+
+    /* ==========================================================================
+       Empty / Loading / Error Full Workspace States
+       ========================================================================== */
+    .state-panel {
+      margin: auto;
+      max-width: 420px;
+      padding: 28px 24px;
+      text-align: center;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .state-icon {
+      width: 40px;
+      height: 40px;
+      border-radius: var(--radius-base);
+      background: var(--bg-surface);
+      color: var(--text-muted);
+      display: grid;
+      place-items: center;
+    }
+
+    .state-icon.is-err {
+      background: var(--status-danger-bg);
+      color: var(--status-danger);
+    }
+
+    .state-title {
+      margin: 0;
+      font-size: var(--fs-16);
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .state-desc {
+      margin: 0;
+      font-size: var(--fs-13);
+      color: var(--text-muted);
+    }
+
+    .skeleton-line {
+      height: 12px;
+      border-radius: var(--radius-xs);
+      background: linear-gradient(90deg, var(--skel-bg) 25%, var(--skel-shine) 50%, var(--skel-bg) 75%);
+      background-size: 200% 100%;
+      animation: skel-shimmer 1.4s ease-in-out infinite;
+    }
+
+    @keyframes skel-shimmer {
+      0% { background-position: 200% 0; }
+      100% { background-position: -200% 0; }
+    }
+
+    /* ==========================================================================
+       Slide-Over Drawer (History / Quota & Models / Directory Browser / Agent / Inspector / Presets)
+       ========================================================================== */
+    .drawer-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: var(--z-drawer);
+      background: var(--scrim);
+      display: none;
+      justify-content: flex-end;
+    }
+
+    .drawer-backdrop.open { display: flex; }
+
+    .drawer-panel {
+      width: min(500px, 100vw);
+      height: 100%;
+      background: var(--bg-elevated);
+      border-left: 1px solid var(--border);
+      box-shadow: var(--shadow-drawer);
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+    }
+
+    .drawer-head {
+      padding: 14px 18px;
+      border-bottom: 1px solid var(--border-subtle);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-shrink: 0;
+    }
+
+    .drawer-title {
+      margin: 0;
+      font-size: var(--fs-16);
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .drawer-sub {
+      font-size: var(--fs-12);
+      color: var(--text-muted);
+      margin-top: 2px;
+    }
+
+    .drawer-body {
+      flex: 1 1 auto;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 16px 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .drawer-foot {
+      padding: 12px 18px;
+      border-top: 1px solid var(--border-subtle);
+      background: var(--bg-secondary);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-shrink: 0;
+    }
+
+    /* Form Controls inside Drawer */
+    .field-group {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .field-label {
+      font-size: var(--fs-12);
+      font-weight: 600;
+      color: var(--text-secondary);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .field-hint {
+      font-size: var(--fs-11);
+      font-weight: 400;
+      color: var(--text-muted);
+    }
+
+    .field-input, .field-select, .field-textarea {
+      width: 100%;
+      padding: 7px 10px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--input-border);
+      background: var(--input-bg);
+      color: var(--text-primary);
+      font-size: var(--fs-13);
+    }
+
+    .field-input:disabled {
+      background: var(--bg-readonly);
+      color: var(--text-muted);
+      cursor: not-allowed;
+    }
+
+    .field-textarea { min-height: 82px; resize: vertical; }
+
+    /* Drawer List Rows */
+    .drawer-section-title {
+      font-size: var(--fs-12);
+      font-weight: 600;
+      color: var(--text-secondary);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin: 0;
+    }
+
+    .list-box {
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      overflow: hidden;
+      background: var(--bg-elevated);
+    }
+
+    .list-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      width: 100%;
+      padding: 9px 12px;
+      border-bottom: 1px solid var(--border-subtle);
+      text-align: left;
+      transition: background var(--dur-fast) var(--ease-out);
+    }
+    .list-row:last-child { border-bottom: none; }
+    .list-row:hover { background: var(--bg-hover); }
+    .list-row.is-active { background: var(--accent-primary-bg); }
+
+    .list-row-main {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+      flex: 1 1 auto;
+    }
+
+    .list-row-title {
+      font-size: var(--fs-13);
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .list-row-sub {
+      font-size: var(--fs-12);
+      color: var(--text-muted);
+    }
+
+    .quota-card {
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      background: var(--bg-secondary);
+    }
+
+    .quota-row {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .quota-row-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: var(--fs-12);
+      color: var(--text-secondary);
+    }
+
+    .quota-bar-lg {
+      height: 6px;
+      border-radius: var(--radius-pill);
+      background: var(--bg-surface);
+      overflow: hidden;
+    }
+
+    .check-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 6px;
+    }
+
+    .check-item {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      padding: 6px 8px;
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-sm);
+      background: var(--bg-secondary);
+      font-size: var(--fs-12);
+      cursor: pointer;
+    }
+    .check-item:hover { background: var(--bg-hover); }
+
+    .kv-grid {
+      display: grid;
+      grid-template-columns: 96px minmax(0, 1fr);
+      gap: 8px 12px;
+      font-size: var(--fs-125);
+    }
+    .kv-key { color: var(--text-muted); }
+    .kv-val { color: var(--text-primary); word-break: break-all; }
+
+    /* ==========================================================================
+       Error-Only Toast (NEVER shown for send / stop / complete / switch)
+       ========================================================================== */
+    .error-toast {
+      position: fixed;
+      right: 20px;
+      bottom: 20px;
+      z-index: var(--z-toast);
+      max-width: 380px;
+      display: none;
+      align-items: center;
+      gap: 8px;
+      padding: 10px 14px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--status-danger-border);
+      background: var(--status-danger-bg);
+      color: var(--status-danger-text);
+      font-size: var(--fs-13);
+      font-weight: 500;
+      box-shadow: var(--shadow-toast);
+    }
+
+    .error-toast.show { display: inline-flex; }
+
+    /* Mobile / Narrow Responsive */
+    .rail-scrim {
+      display: none;
+      position: fixed;
+      inset: 0;
+      z-index: 15;
+      background: var(--scrim);
+    }
+
+    @media (max-width: 900px) {
+      .rail {
+        position: fixed;
+        top: 0;
+        left: 0;
+        bottom: 0;
+        transform: translateX(-100%);
+        transition: transform var(--dur-slow) var(--ease-out);
+      }
+      .rail.mobile-open { transform: translateX(0); }
+      .rail-scrim.open { display: block; }
+      .mobile-menu-btn { display: inline-flex; }
+      .ws-topbar { padding: 8px 12px; }
+      .ws-stream { padding: 14px 12px 20px; }
+      .ws-composer-wrap { padding: 10px 12px 12px; }
+      .mx-crumb-label { max-width: 110px; }
+      .wait-copy-btn { max-width: 150px; }
+      .composer-hint-kbd { display: none; }
+      .composer-foot { gap: 6px; flex-wrap: wrap; }
+      .composer-model-wrap { max-width: 150px; }
+    }
+  </style>
+</head>
+<body>
+  <div class="app-shell">
+    <div id="railScrim" class="rail-scrim" aria-hidden="true"></div>
+
+    <!-- Left Rail: Brand + Filters + Collapsible MYAI Project Tree + Quota Footer -->
+    <aside id="rail" class="rail" aria-label="项目与 Agent 树">
+      <div class="rail-head">
+        <div class="brand-row">
+          <div class="brand-id">
+            <span class="brand-mark" aria-hidden="true">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+            </span>
+            <span class="brand-title truncate">Antigravity Hub</span>
+          </div>
+          <div class="brand-actions">
+            <span id="hubPill" class="hub-pill mono"><span class="hub-dot"></span><span>4319</span></span>
+            <button id="btnOpenPresets" class="btn btn-outline btn-xs" type="button" title="管理角色预设">预设</button>
+          </div>
+        </div>
+
+        <div class="search-box">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          <input id="railSearch" class="search-input" type="search" placeholder="搜索项目、Agent 或模型..." aria-label="搜索项目或 Agent" />
+        </div>
+
+        <div id="originFilterRow" class="origin-filter-row" role="group" aria-label="按来源筛选"></div>
+      </div>
+
+      <div class="rail-scroll">
+        <div id="projectDropzone" class="project-dropzone" role="button" tabindex="0" aria-label="拖入项目目录或点击打开本地目录浏览器">
+          <div class="dropzone-left truncate">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/><line x1="12" y1="11" x2="12" y2="17"/><line x1="9" y1="14" x2="15" y2="14"/></svg>
+            <span class="truncate">拖入目录或点击添加项目</span>
+          </div>
+          <span class="dropzone-tag">+ 添加项目</span>
+        </div>
+
+        <div id="projectTree" class="mx-tree" role="tree" aria-label="项目与 Agent 目录树"></div>
+      </div>
+
+      <div class="rail-foot">
+        <button id="btnOpenQuota" class="quota-trigger" type="button" aria-label="查看额度与可用模型">
+          <div class="quota-trigger-top">
+            <span class="quota-trigger-title">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
+              <span>额度与模型</span>
+            </span>
+            <span class="mono" style="font-size:11px; color:var(--accent-primary-text);">12 模型 ›</span>
+          </div>
+          <div id="quotaMiniBars" class="quota-mini-bars"></div>
+        </button>
+
+        <div class="preview-bar" aria-label="界面四态预览切换">
+          <span class="preview-label">状态预览</span>
+          <div id="previewPills" class="preview-pills"></div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Right Workspace: Breadcrumb Header + Conversation Stream + Strict Dual-State Composer -->
+    <main id="workspace" class="workspace"></main>
+  </div>
+
+  <!-- Slide-Over Drawer Backdrop -->
+  <div id="drawerBackdrop" class="drawer-backdrop" aria-hidden="true">
+    <section class="drawer-panel" role="dialog" aria-modal="true" aria-labelledby="drawerTitle">
+      <header class="drawer-head">
+        <div style="min-width:0;">
+          <h2 id="drawerTitle" class="drawer-title truncate"></h2>
+          <div id="drawerSub" class="drawer-sub truncate"></div>
+        </div>
+        <button id="btnCloseDrawer" class="icon-btn" type="button" aria-label="关闭抽屉">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </header>
+      <div id="drawerBody" class="drawer-body"></div>
+      <footer id="drawerFoot" class="drawer-foot"></footer>
+    </section>
+  </div>
+
+  <!-- Error-Only Toast (Strictly forbidden for send/stop/complete) -->
+  <div id="errorToast" class="error-toast" role="alert" aria-live="assertive"></div>
+
+  <script>
+    (function () {
+      'use strict';
+
+      const STORAGE_COLLAPSED_KEY = 'agy_v2_tpl_a_collapsed_projects';
+
+      const ICONS = {
+        chevronRight: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>',
+        chevronDown: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>',
+        folder: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>',
+        folderOpen: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2v1H3"/><path d="M3 10h19l-2 9H4z"/></svg>',
+        plus: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>',
+        edit: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>',
+        trash: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>',
+        sliders: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>',
+        copy: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>',
+        check: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>',
+        send: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>',
+        stop: '<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>',
+        pulse: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>',
+        alert: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>',
+        slash: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/></svg>',
+        terminal: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>',
+        spark: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v4"/><path d="M12 17v4"/><path d="M3 12h4"/><path d="M17 12h4"/><path d="m5.6 5.6 2.8 2.8"/><path d="m15.6 15.6 2.8 2.8"/><path d="m18.4 5.6-2.8 2.8"/><path d="m8.4 15.6-2.8 2.8"/></svg>',
+        history: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><polyline points="12 7 12 12 15 14"/></svg>',
+        refresh: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>',
+        menu: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>',
+        arrowUp: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>',
+        code: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>',
+        cpu: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><line x1="9" y1="1" x2="9" y2="4"/><line x1="15" y1="1" x2="15" y2="4"/><line x1="9" y1="20" x2="9" y2="23"/><line x1="15" y1="20" x2="15" y2="23"/></svg>',
+        user: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>',
+        power: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/></svg>',
+        paperclip: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>',
+        upload: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>'
+      };
+
+      const STATUS_META = {
+        running: { label: '运行中', icon: 'pulse' },
+        idle: { label: '空闲', icon: 'check' },
+        interrupted: { label: '已停止', icon: 'slash' },
+        error: { label: '异常', icon: 'alert' },
+        closed: { label: '已关闭', icon: 'power' }
+      };
+
+      const ORIGIN_META = {
+        mcp: { label: 'MCP调用', short: 'MCP', icon: 'cpu' },
+        human: { label: '人工', short: '人工', icon: 'user' },
+        cli: { label: 'CLI', short: 'CLI', icon: 'terminal' }
+      };
+
+      const BUILTIN_TOOLS = ['read_file', 'edit_file', 'write_file', 'run_command', 'search_web', 'list_dir'];
+
+      const MCP_CATALOG = [
+        { name: 'filesystem', source: 'global', command: 'npx -y @modelcontextprotocol/server-filesystem' },
+        { name: 'postgres-readonly', source: 'project', command: 'uvx mcp-server-postgres --readonly' },
+        { name: 'myai-bridge', source: 'global', command: 'node /home/spp/桌面/MYAI/bridge/mcp.js' },
+        { name: 'github', source: 'global', command: 'npx -y @modelcontextprotocol/server-github' }
+      ];
+
+      const LOCAL_FS_MOCK = {
+        '/home/spp/桌面': {
+          parent: '/home/spp',
+          entries: [
+            { name: 'antigravity-mcp', path: '/home/spp/桌面/antigravity-mcp', is_git: true, has_mcp: true },
+            { name: 'MYAI', path: '/home/spp/桌面/MYAI', is_git: true, has_mcp: true },
+            { name: 'sandbox-lab', path: '/home/spp/桌面/sandbox-lab', is_git: false, has_mcp: false },
+            { name: 'agent-sdk-demo', path: '/home/spp/桌面/agent-sdk-demo', is_git: true, has_mcp: false },
+            { name: 'docs-portal', path: '/home/spp/桌面/docs-portal', is_git: true, has_mcp: true }
+          ]
+        },
+        '/home/spp': {
+          parent: '/home',
+          entries: [
+            { name: '桌面', path: '/home/spp/桌面', is_git: false, has_mcp: false },
+            { name: 'projects', path: '/home/spp/projects', is_git: false, has_mcp: false }
+          ]
+        },
+        '/home/spp/projects': {
+          parent: '/home/spp',
+          entries: [
+            { name: 'billing-core', path: '/home/spp/projects/billing-core', is_git: true, has_mcp: true },
+            { name: 'telemetry-worker', path: '/home/spp/projects/telemetry-worker', is_git: true, has_mcp: false }
+          ]
+        }
+      };
+
+      const SAMPLE_HTML_SNIPPET = `<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><style>
+  body { margin: 0; padding: 12px 14px; font-family: -apple-system, sans-serif; background: #F8FAFA; color: #131A1C; }
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .cell { background: #FFFFFF; border: 1px solid #D5DCDC; border-radius: 6px; padding: 8px 10px; }
+  .k { font-size: 11px; color: #556260; }
+  .v { font-size: 17px; font-weight: 700; color: #0B8284; margin-top: 2px; font-variant-numeric: tabular-nums; }
+  .note { margin-top: 8px; font-size: 11.5px; color: #34403F; }
+</style></head>
+<body>
+  <div class="grid">
+    <div class="cell"><div class="k">独立数据库</div><div class="v">SQLite</div></div>
+    <div class="cell"><div class="k">MCP 工具数</div><div class="v">12 项</div></div>
+    <div class="cell"><div class="k">UI 主强调色</div><div class="v">#0B8284</div></div>
+  </div>
+  <div class="note">沙箱 iframe (sandbox="" 无脚本权限) 已与 MYAI studio-light 晨雾白·松石变量对齐。</div>
+</body>
+</html>`;
+
+      function loadCollapsedSet() {
+        try {
+          const raw = window.localStorage.getItem(STORAGE_COLLAPSED_KEY);
+          if (!raw) return new Set(['p_sandbox']);
+          const arr = JSON.parse(raw);
+          return Array.isArray(arr) ? new Set(arr) : new Set(['p_sandbox']);
+        } catch (_e) {
+          return new Set(['p_sandbox']);
+        }
+      }
+
+      function saveCollapsedSet(set) {
+        try {
+          window.localStorage.setItem(STORAGE_COLLAPSED_KEY, JSON.stringify(Array.from(set)));
+        } catch (_e) {
+          /* ignore file:// storage restrictions */
+        }
+      }
+
+      const state = {
+        previewMode: 'normal', // normal | empty | loading | error | overflow
+        searchQuery: '',
+        originFilter: 'all', // all | mcp | human | cli
+        collapsedProjects: loadCollapsedSet(),
+        renamingProjectId: null,
+        selectedAgentId: 'ag_arch',
+        selectedSessionByAgent: {
+          ag_arch: 's_arch_1',
+          ag_rev: 's_rev_1',
+          ag_myai_sub: 's_myai_1',
+          ag_cli_doc: 's_cli_1'
+        },
+        thinkingExpanded: {}, // turn_id -> boolean (default true!)
+        copiedWaitTurnId: null,
+        composerDraftByAgent: {},
+        uploadingByAgent: {},
+        drawer: null, // null | { kind, ... }
+        quotaErrorPreview: false,
+        defaultModelId: 'gemini-4-neon-xhigh',
+        isComposing: false,
+        runningTimers: {},
+
+        projects: [
+          { project_id: 'p_hub', name: 'antigravity-mcp', cwd: '/home/spp/桌面/antigravity-mcp' },
+          { project_id: 'p_myai', name: 'MYAI 主控台', cwd: '/home/spp/桌面/MYAI' },
+          { project_id: 'p_sandbox', name: '未绑定实验区', cwd: '/home/spp/桌面/sandbox-lab' }
+        ],
+
+        agents: [
+          {
+            agent_id: 'ag_arch',
+            project_id: 'p_hub',
+            name: '控制台架构联调助手',
+            origin: 'human',
+            status: 'idle',
+            model: 'gemini-4-neon-xhigh',
+            cwd: '/home/spp/桌面/antigravity-mcp',
+            tools: ['read_file', 'edit_file', 'write_file', 'run_command'],
+            mcp_servers: ['filesystem', 'myai-bridge'],
+            exclude_default_components: true,
+            system_prompt: '你是 Antigravity Hub 架构联调助手，遵循 MYAI studio-light 与分层约束输出清晰可验证的方案。',
+            last_activity: '2m',
+            tokens_used: 24800,
+            tokens_limit: 200000,
+            last_turn_id: 't_204',
+            sessions: [
+              {
+                session_id: 's_arch_1',
+                title: '控制台 v2 与可折叠项目树联调',
+                preview: '对齐 MYAI 晨雾白·松石色板、.mx-tree 树状结构与严格发送/停止双态',
+                turn_count: 2,
+                last_activity: '2 分钟前',
+                turns: [
+                  {
+                    turn_id: 't_204',
+                    origin: 'human',
+                    time: '16:48',
+                    user_text: '请按 MYAI 的晨雾白·松石主题与可折叠项目树重构 v2 控制台方案，并给出模块边界对比和 HTML 卡片预览。',
+                    thinking: '1. 核对 MYAI studio-light.css 的四层中性色 (#F4F6F6 / #F8FAFA / #FFFFFF / #ECEFEF) 与唯一松石主色 #0B8284。\n2. 左侧树状分布遵循 .mx-tree：项目行 32px 浅色底带，点击仅展开/收起；子 Agent 缩进 22px 且无竖线；S5 选中态采用无底色 + 6px 松石尾点，全屏仅一个圆点。\n3. 确认发送/停止严格双态且移除全部成功 Toast，仅保留异常提示。',
+                    thinking_sec: '2.4s',
+                    tool_call: {
+                      name: 'read_file',
+                      summary: 'MYAI/frontend/app/styles/shell.css (L366-432)',
+                      duration: '14ms',
+                      output: '.mx-tree-project { min-height: 32px; background: var(--theme-bg-surface); }\n.mx-tree-group { padding: 2px 0 8px 22px; } /* 无竖向引导线 */\n.myai-agent-prow.active::before { right: 5px; width: 6px; height: 6px; background: #0B8284; }'
+                    },
+                    markdown_blocks: [
+                      {
+                        type: 'p',
+                        text: '已完成与 MYAI 桌面壳视觉语言及模块化规范的对齐，后续可直接作为子代理模块嵌入 MYAI 主控台：'
+                      },
+                      {
+                        type: 'table',
+                        headers: ['视觉与交互要素', 'MYAI 参考基准', 'v2 Template A 实现'],
+                        rows: [
+                          ['主题色板', 'studio-light (#F4F6F6 / #0B8284)', '全量 :root 变量，零硬编码'],
+                          ['项目折叠树', '32px 浅底带 · 22px 缩进无竖线', '支持多项目同时展开 + localStorage 持久化'],
+                          ['Agent 选中与运行', 'S5 无底色松石尾点 + 2px 青色底边流光', '全屏唯一圆点；运行态底部扫光动画'],
+                          ['消息发送与提示', '严格发送/停止互斥 · 失败才弹窗', 'Enter 发送 / Shift+Enter 换行，零成功 Toast']
+                        ]
+                      },
+                      {
+                        type: 'html',
+                        title: '模块化核心指标沙箱预览',
+                        html: SAMPLE_HTML_SNIPPET
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                session_id: 's_arch_2',
+                title: 'SSE 去重与流式事件排查',
+                preview: '核实 WHATWG EventSource lastEventId 粘性行为与 ephemeral delta 放行逻辑',
+                turn_count: 1,
+                last_activity: '昨天 21:14',
+                turns: [
+                  {
+                    turn_id: 't_188',
+                    origin: 'human',
+                    time: '昨天 21:14',
+                    user_text: '核查为什么首个 durable 事件之后，turn.message_delta 没有更新页面？',
+                    thinking: '检查 sse.js 对 messageEvent.lastEventId 与 parsed.seq 的优先级：ephemeral 事件刻意省略 id: 且 seq 为 null，不能复用浏览器粘性 lastEventId。',
+                    thinking_sec: '1.1s',
+                    markdown_blocks: [
+                      { type: 'p', text: '根因已确认：仅当 <code>parsed.seq !== null</code> 时才参与去重与推进游标，临时流式 delta 事件直接透传。' }
+                    ]
+                  }
+                ]
+              },
+              {
+                session_id: 's_arch_3',
+                title: 'SQLite 独立库 Schema 审查',
+                preview: 'projects / agents / sessions / turns 四表外键与级联约束确认',
+                turn_count: 1,
+                last_activity: '3 天前',
+                turns: [
+                  {
+                    turn_id: 't_142',
+                    origin: 'human',
+                    time: '3 天前',
+                    user_text: '确认项目重命名时绝对不会修改底层 cwd 字段。',
+                    thinking: '检查 PATCH /api/projects/{project_id} 仅允许修改 name 字段，cwd 作为目录唯一键只读。',
+                    thinking_sec: '0.8s',
+                    markdown_blocks: [
+                      { type: 'p', text: '已锁定单源规则：<code>projects.name</code> 可内联重命名，<code>projects.cwd</code> 持久化后保持只读不可变。' }
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            agent_id: 'ag_rev',
+            project_id: 'p_hub',
+            name: '只读代码审计员',
+            origin: 'mcp',
+            status: 'running',
+            model: 'gemini-4-neon-high',
+            cwd: '/home/spp/桌面/antigravity-mcp',
+            tools: ['read_file', 'list_dir'],
+            mcp_servers: ['filesystem'],
+            exclude_default_components: true,
+            system_prompt: '你是严格只读的代码审查 Agent，仅输出带 file:line 证据的缺陷与架构风险。',
+            last_activity: '00:42',
+            tokens_used: 41200,
+            tokens_limit: 200000,
+            last_turn_id: 't_309',
+            sessions: [
+              {
+                session_id: 's_rev_1',
+                title: '全量 MCP 工具契约审计',
+                preview: '正在校验 project / session / quota / models 12 项 MCP 工具入参一致性...',
+                turn_count: 1,
+                last_activity: '正在运行',
+                turns: [
+                  {
+                    turn_id: 't_309',
+                    origin: 'mcp',
+                    time: '16:51',
+                    user_text: '审查 src/agy_hub/mcp/server.py 新增的项目与额度查询工具，确认全部字段与 REST API 单源一致。',
+                    thinking: '正在逐项比对 mcp_create_project、mcp_rename_project、mcp_get_quota 的返回结构，确认没有前端派生字段或静默降级默认值...',
+                    thinking_sec: '持续思考中',
+                    is_streaming: true,
+                    markdown_blocks: [
+                      { type: 'p', text: '已完成前 8 项 MCP 工具入参核对，正在校验 <code>get_quota</code> 在 CLI 超时下的显式错误码返回。' }
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            agent_id: 'ag_myai_sub',
+            project_id: 'p_myai',
+            name: 'MYAI 子代理桥接',
+            origin: 'mcp',
+            status: 'idle',
+            model: 'gemini-4-neon-xhigh',
+            cwd: '/home/spp/桌面/MYAI',
+            tools: ['read_file', 'search_web'],
+            mcp_servers: ['myai-bridge', 'filesystem'],
+            exclude_default_components: false,
+            system_prompt: '协助将 antigravity-mcp 封装为 MYAI 主窗口可插拔子代理。',
+            last_activity: '14m',
+            tokens_used: 12600,
+            tokens_limit: 200000,
+            last_turn_id: 't_501',
+            sessions: [
+              {
+                session_id: 's_myai_1',
+                title: '子代理接口与主题变量映射',
+                preview: '将 --accent-primary 与 .mx-tree 结构对齐至 MYAI 插件宿主契约',
+                turn_count: 1,
+                last_activity: '14 分钟前',
+                turns: [
+                  {
+                    turn_id: 't_501',
+                    origin: 'mcp',
+                    time: '16:36',
+                    user_text: '列出把 Antigravity Hub 嵌入 MYAI 子代理宿主需要保持一致的 3 组样式 Token。',
+                    thinking: '核对 MYAI studio-light.css 的底色、强调色与面包屑高度，确认子模块零冲突。',
+                    thinking_sec: '1.2s',
+                    markdown_blocks: [
+                      { type: 'p', text: '已对齐三组核心变量：四层中性底色（<code>#F4F6F6</code> / <code>#F8FAFA</code> / <code>#FFFFFF</code> / <code>#ECEFEF</code>）、松石主色（<code>#0B8284</code>）以及雾蓝用户气泡。' }
+                    ]
+                  }
+                ]
+              },
+              {
+                session_id: 's_myai_2',
+                title: 'MCP Stdio 生命周期联调',
+                preview: '确认守护进程按需拉起与优雅退出信号处理',
+                turn_count: 1,
+                last_activity: '昨天',
+                turns: [
+                  {
+                    turn_id: 't_490',
+                    origin: 'mcp',
+                    time: '昨天',
+                    user_text: '检查 MCP bridge 与 daemon 4319 的健康探针策略。',
+                    thinking: '验证 GET /api/health 返回 200 与库版本号。',
+                    thinking_sec: '0.9s',
+                    markdown_blocks: [
+                      { type: 'p', text: '健康探针已统一通过 <code>GET /api/health</code> 校验，不额外起第二份状态源。' }
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            agent_id: 'ag_cli_doc',
+            project_id: 'p_myai',
+            name: '主题对比度检查',
+            origin: 'cli',
+            status: 'interrupted',
+            model: 'gemini-3.8-flash-high',
+            cwd: '/home/spp/桌面/MYAI',
+            tools: ['read_file', 'run_command'],
+            mcp_servers: [],
+            exclude_default_components: true,
+            system_prompt: '核验 WCAG AA 文本对比度与亮暗主题 Token 覆盖率。',
+            last_activity: '1h',
+            tokens_used: 8400,
+            tokens_limit: 128000,
+            last_turn_id: 't_412',
+            sessions: [
+              {
+                session_id: 's_cli_1',
+                title: 'studio-light 对比度抽检',
+                preview: '已手动停止：#075F61 on #DDF0EF 对比度 6.4:1 通过 AA',
+                turn_count: 1,
+                last_activity: '1 小时前',
+                turns: [
+                  {
+                    turn_id: 't_412',
+                    origin: 'cli',
+                    time: '15:40',
+                    user_text: '跑一遍 studio-light 关键按钮与标签对比度检查。',
+                    thinking: '计算 #FFFFFF on #0B8284 (= 4.71:1) 与 #131A1C on #F4F6F6 (= 16.1:1)...',
+                    thinking_sec: '0.7s',
+                    interrupted: true,
+                    markdown_blocks: [
+                      { type: 'p', text: '已完成核心按钮与正文抽检，均满足 WCAG AA 标准（用户随后主动点击停止）。' }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ],
+
+        presets: [
+          {
+            preset_id: 'pre_coder',
+            name: '全栈工程助手',
+            origin: 'human',
+            model: 'gemini-4-neon-xhigh',
+            tools: ['read_file', 'edit_file', 'write_file', 'run_command'],
+            mcp_servers: ['filesystem'],
+            system_prompt: '严谨阅读代码后最小化修改并给出实测验证结果。'
+          },
+          {
+            preset_id: 'pre_reviewer',
+            name: '只读架构审查员',
+            origin: 'mcp',
+            model: 'gemini-4-neon-high',
+            tools: ['read_file', 'list_dir'],
+            mcp_servers: ['filesystem', 'myai-bridge'],
+            system_prompt: '严格只读审查，所有结论附 file:line 证据。'
+          },
+          {
+            preset_id: 'pre_chat',
+            name: '纯对话顾问（零工具）',
+            origin: 'human',
+            model: 'gemini-4-neon-xhigh',
+            tools: [],
+            mcp_servers: [],
+            system_prompt: '不调用任何文件与命令工具，仅做结构化方案推演。'
+          }
+        ],
+
+        quota: {
+          fetched_at: '16:50:12',
+          buckets: [
+            {
+              group: 'Gemini Models',
+              short_label: 'Gemini 5h',
+              window_5h: { remaining_pct: 98, resets_at: '今天 19:20' },
+              window_weekly: { remaining_pct: 71, resets_at: '11-28 08:00' }
+            },
+            {
+              group: 'Claude and GPT models',
+              short_label: 'Claude 5h',
+              window_5h: { remaining_pct: 0, resets_at: '今天 16:45', depleted: true },
+              window_weekly: { remaining_pct: 48, resets_at: '11-28 08:00' }
+            }
+          ]
+        },
+
+        models: [
+          { id: 'gemini-4-neon-xhigh', name: 'Gemini 4 Neon (XHigh)', family: 'Gemini', context: '200k', is_default: true },
+          { id: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)', family: 'Gemini', context: '200k', is_default: false },
+          { id: 'gemini-4-carbon-high', name: 'Gemini 4 Carbon (High)', family: 'Gemini', context: '200k', is_default: false },
+          { id: 'gemini-3.8-flash-high', name: 'Gemini 3.8 Flash (High)', family: 'Gemini', context: '128k', is_default: false },
+          { id: 'claude-opus-5-5-high', name: 'Claude Opus 5.5 (High)', family: 'Claude/GPT', context: '200k', is_default: false },
+          { id: 'claude-sonnet-5-5-high', name: 'Claude Sonnet 5.5 (High)', family: 'Claude/GPT', context: '200k', is_default: false },
+          { id: 'gpt-5-4-high', name: 'GPT-5.4 (High)', family: 'Claude/GPT', context: '200k', is_default: false }
+        ]
+      };
+
+      const esc = (s) => String(s == null ? '' : s)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+
+      let toastTimer = null;
+      function showErrorToast(msg) {
+        const el = document.getElementById('errorToast');
+        el.innerHTML = `${ICONS.alert}<span>${esc(msg)}</span>`;
+        el.classList.add('show');
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => { el.classList.remove('show'); }, 3600);
+      }
+
+      function getSelectedAgent() {
+        if (state.previewMode === 'empty') return null;
+        return state.agents.find((a) => a.agent_id === state.selectedAgentId) || state.agents[0] || null;
+      }
+
+      function getAgentProject(agent) {
+        if (!agent) return null;
+        return state.projects.find((p) => p.project_id === agent.project_id) || null;
+      }
+
+      function getActiveSession(agent) {
+        if (!agent || !agent.sessions.length) return null;
+        const sid = state.selectedSessionByAgent[agent.agent_id];
+        return agent.sessions.find((s) => s.session_id === sid) || agent.sessions[0];
+      }
+
+      function renderStatusBadge(status) {
+        const meta = Object.prototype.hasOwnProperty.call(STATUS_META, status) ? STATUS_META[status] : null;
+        if (!meta) return `<span class="badge">${esc(status || '—')}</span>`;
+        return `<span class="badge status-${esc(status)}">${ICONS[meta.icon]}<span>${esc(meta.label)}</span></span>`;
+      }
+
+      function renderOriginBadge(origin) {
+        const meta = Object.prototype.hasOwnProperty.call(ORIGIN_META, origin) ? ORIGIN_META[origin] : null;
+        if (!meta) return `<span class="badge">${esc(origin || '—')}</span>`;
+        return `<span class="badge origin-${esc(origin)}">${ICONS[meta.icon]}<span>${esc(meta.label)}</span></span>`;
+      }
+
+      function formatTokens(n) {
+        if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
+        return String(n);
+      }
+
+      /* ======================================================================
+         Render Left Rail
+         ====================================================================== */
+      function renderOriginFilters() {
+        const el = document.getElementById('originFilterRow');
+        const opts = [
+          { key: 'all', label: '全部' },
+          { key: 'mcp', label: ORIGIN_META.mcp.label },
+          { key: 'human', label: ORIGIN_META.human.label },
+          { key: 'cli', label: ORIGIN_META.cli.label }
+        ];
+        el.innerHTML = opts.map((o) => `
+          <button type="button" class="filter-pill ${state.originFilter === o.key ? 'active' : ''}" data-origin-filter="${o.key}">${esc(o.label)}</button>
+        `).join('');
+      }
+
+      function renderPreviewPills() {
+        const el = document.getElementById('previewPills');
+        const modes = [
+          { key: 'normal', label: '正常' },
+          { key: 'empty', label: '空态' },
+          { key: 'loading', label: '加载' },
+          { key: 'error', label: '异常' },
+          { key: 'overflow', label: '超长' }
+        ];
+        el.innerHTML = modes.map((m) => `
+          <button type="button" class="preview-pill ${state.previewMode === m.key ? 'active' : ''}" data-preview-mode="${m.key}">${esc(m.label)}</button>
+        `).join('');
+      }
+
+      function renderQuotaMini() {
+        const el = document.getElementById('quotaMiniBars');
+        const hubPill = document.getElementById('hubPill');
+        if (state.previewMode === 'error') {
+          hubPill.className = 'hub-pill is-error mono';
+          hubPill.innerHTML = '<span class="hub-dot"></span><span>断连</span>';
+        } else {
+          hubPill.className = 'hub-pill mono';
+          hubPill.innerHTML = '<span class="hub-dot"></span><span>4319</span>';
+        }
+        el.innerHTML = state.quota.buckets.map((b) => {
+          const pct = b.window_5h.remaining_pct;
+          const cls = pct === 0 ? 'is-danger' : (pct < 25 ? 'is-warn' : '');
+          return `
+            <div class="quota-mini-item">
+              <div class="quota-mini-label">
+                <span class="truncate">${esc(b.short_label)}</span>
+                <span class="mono ${pct === 0 ? 'is-depleted' : ''}">${pct === 0 ? '0%' : pct + '%'}</span>
+              </div>
+              <div class="quota-track"><div class="quota-fill ${cls}" style="width:${Math.max(pct, pct === 0 ? 4 : pct)}%"></div></div>
+            </div>
+          `;
+        }).join('');
+      }
+
+      function renderProjectTree() {
+        const treeEl = document.getElementById('projectTree');
+        if (state.previewMode === 'loading') {
+          treeEl.innerHTML = `
+            <div style="display:flex; flex-direction:column; gap:8px; padding:4px 2px;">
+              <div class="skeleton-line" style="height:30px; width:100%;"></div>
+              <div class="skeleton-line" style="height:24px; width:82%; margin-left:22px;"></div>
+              <div class="skeleton-line" style="height:24px; width:74%; margin-left:22px;"></div>
+              <div class="skeleton-line" style="height:30px; width:100%; margin-top:4px;"></div>
+              <div class="skeleton-line" style="height:24px; width:78%; margin-left:22px;"></div>
+            </div>
+          `;
+          return;
+        }
+
+        if (state.previewMode === 'empty') {
+          treeEl.innerHTML = `
+            <div style="padding:20px 10px; text-align:center; color:var(--text-muted); font-size:var(--fs-12);">
+              暂无绑定项目，拖入目录或点击上方「+ 添加项目」开始
+            </div>
+          `;
+          return;
+        }
+
+        const q = state.searchQuery.trim().toLowerCase();
+        const activeAgent = getSelectedAgent();
+        const activeProjId = activeAgent ? activeAgent.project_id : null;
+        const isOverflow = state.previewMode === 'overflow';
+
+        const html = state.projects.map((proj) => {
+          const allAgents = state.agents.filter((a) => a.project_id === proj.project_id);
+          const filteredAgents = allAgents.filter((a) => {
+            if (state.originFilter !== 'all' && a.origin !== state.originFilter) return false;
+            if (!q) return true;
+            return (
+              proj.name.toLowerCase().includes(q) ||
+              proj.cwd.toLowerCase().includes(q) ||
+              a.name.toLowerCase().includes(q) ||
+              a.model.toLowerCase().includes(q)
+            );
+          });
+
+          const projMatchesSearch = !q || proj.name.toLowerCase().includes(q) || proj.cwd.toLowerCase().includes(q);
+          if (q && !projMatchesSearch && filteredAgents.length === 0) return '';
+
+          const isExpanded = !state.collapsedProjects.has(proj.project_id);
+          const isRenaming = state.renamingProjectId === proj.project_id;
+          const isCurrentProj = proj.project_id === activeProjId;
+          const runningCount = allAgents.filter((a) => a.status === 'running').length;
+          const displayProjName = isOverflow && proj.project_id === 'p_hub'
+            ? 'antigravity-persistent-agent-hub-enterprise-monorepo-workspace-v2'
+            : proj.name;
+
+          const trailHtml = runningCount > 0
+            ? `<span class="proj-trail"><span class="proj-trail-run mono">${runningCount} 在跑</span></span>`
+            : `<span class="proj-trail mono">${allAgents.length}</span>`;
+
+          const opsHtml = `
+            <div class="proj-ops">
+              <button type="button" class="proj-op-btn" data-add-agent-proj="${esc(proj.project_id)}" title="在此项目新建 Agent" aria-label="在此项目新建 Agent">${ICONS.plus}</button>
+              <button type="button" class="proj-op-btn" data-rename-proj="${esc(proj.project_id)}" title="重命名项目" aria-label="重命名项目">${ICONS.edit}</button>
+              ${allAgents.length === 0 ? `<button type="button" class="proj-op-btn is-danger" data-delete-proj="${esc(proj.project_id)}" title="删除空项目" aria-label="删除空项目">${ICONS.trash}</button>` : ''}
+            </div>
+          `;
+
+          const childrenHtml = isExpanded ? `
+            <div class="tree-children" role="group" data-project-children="${esc(proj.project_id)}">
+              ${filteredAgents.length === 0
+                ? `<div class="tree-children-empty">
+                    <span>${allAgents.length === 0 ? '暂无 Agent' : '无匹配 Agent'}</span>
+                    <button type="button" class="tree-empty-add" data-add-agent-proj="${esc(proj.project_id)}">+ 添加</button>
+                  </div>`
+                : filteredAgents.map((a) => {
+                    const isActive = activeAgent && a.agent_id === activeAgent.agent_id;
+                    const isRun = a.status === 'running';
+                    const isErr = a.status === 'error';
+                    const originMeta = ORIGIN_META[a.origin] || { short: a.origin };
+                    const displayName = isOverflow && a.agent_id === 'ag_arch'
+                      ? '控制台架构联调与跨项目长链路审查子代理-超长名称截断验证'
+                      : a.name;
+                    const initial = displayName.slice(0, 1);
+                    return `
+                      <button
+                        type="button"
+                        class="tree-agent-row ${isActive ? 'active' : ''} ${isRun ? 'is-running' : ''}"
+                        role="treeitem"
+                        aria-level="2"
+                        aria-selected="${isActive ? 'true' : 'false'}"
+                        data-select-agent="${esc(a.agent_id)}"
+                        title="${esc(displayName)} · ${esc(a.model)}"
+                      >
+                        <span class="tree-agent-ava" aria-hidden="true">${esc(initial)}</span>
+                        <span class="tree-agent-name">${esc(displayName)}</span>
+                        <span class="tree-agent-origin ${esc(a.origin)}">${esc(originMeta.short)}</span>
+                        <span class="tree-agent-time ${isRun ? 'is-run' : ''} ${isErr ? 'is-err' : ''}">${esc(a.last_activity)}</span>
+                      </button>
+                    `;
+                  }).join('')
+              }
+            </div>
+          ` : '';
+
+          return `
+            <div class="tree-project-node" data-project-node="${esc(proj.project_id)}">
+              <div
+                class="tree-project-row ${isCurrentProj ? 'is-current-project' : ''} ${isRenaming ? 'is-renaming' : ''}"
+                role="treeitem"
+                aria-level="1"
+                aria-expanded="${isExpanded ? 'true' : 'false'}"
+                data-project-row="${esc(proj.project_id)}"
+              >
+                <button
+                  type="button"
+                  class="tree-twisty"
+                  data-toggle-project="${esc(proj.project_id)}"
+                  aria-label="${isExpanded ? '收起项目' : '展开项目'}"
+                >${isExpanded ? ICONS.chevronDown : ICONS.chevronRight}</button>
+
+                ${isRenaming
+                  ? `<div class="tree-rename-wrap">
+                      <span class="tree-folder-ico">${isExpanded ? ICONS.folderOpen : ICONS.folder}</span>
+                      <input
+                        id="inlineRenameInput"
+                        class="tree-rename-input"
+                        type="text"
+                        value="${esc(proj.name)}"
+                        data-rename-input="${esc(proj.project_id)}"
+                        aria-label="编辑项目显示名称"
+                      />
+                    </div>`
+                  : `<button
+                      type="button"
+                      class="tree-project-toggle"
+                      data-toggle-project="${esc(proj.project_id)}"
+                      title="${esc(proj.name)} — ${esc(proj.cwd)}"
+                    >
+                      <span class="tree-folder-ico" aria-hidden="true">${isExpanded ? ICONS.folderOpen : ICONS.folder}</span>
+                      <span class="tree-project-name">${esc(displayProjName)}</span>
+                    </button>`
+                }
+
+                ${trailHtml}
+                ${opsHtml}
+              </div>
+              ${childrenHtml}
+            </div>
+          `;
+        }).join('');
+
+        treeEl.innerHTML = html || `<div style="padding:18px 10px; text-align:center; color:var(--text-muted); font-size:var(--fs-12);">没有匹配的项目或 Agent</div>`;
+
+        if (state.renamingProjectId) {
+          const inp = document.getElementById('inlineRenameInput');
+          if (inp) {
+            inp.focus();
+            inp.select();
+          }
+        }
+      }
+
+      /* ======================================================================
+         Render Right Workspace
+         ====================================================================== */
+      function renderMarkdownBlocks(blocks) {
+        return (blocks || []).map((blk) => {
+          if (blk.type === 'p') return `<p>${blk.text}</p>`;
+          if (blk.type === 'table') {
+            return `
+              <div class="md-table-wrap">
+                <table class="md-table">
+                  <thead><tr>${blk.headers.map((h) => `<th>${esc(h)}</th>`).join('')}</tr></thead>
+                  <tbody>${blk.rows.map((r) => `<tr>${r.map((c) => `<td>${esc(c)}</td>`).join('')}</tr>`).join('')}</tbody>
+                </table>
+              </div>
+            `;
+          }
+          if (blk.type === 'html') {
+            return `
+              <div class="html-preview-card">
+                <div class="html-preview-head">
+                  <span class="html-preview-tag">${ICONS.code}<span>${esc(blk.title || 'HTML 安全预览')}</span></span>
+                  <span class="mono" style="font-size:11px; color:var(--text-muted);">sandbox=""</span>
+                </div>
+                <iframe class="html-preview-frame" sandbox="" referrerpolicy="no-referrer" title="${esc(blk.title || 'HTML 预览')}" srcdoc="${esc(blk.html)}"></iframe>
+                <details class="html-source-details">
+                  <summary>查看 HTML 源码</summary>
+                  <pre><code>${esc(blk.html)}</code></pre>
+                </details>
+              </div>
+            `;
+          }
+          return '';
+        }).join('');
+      }
+
+      function renderWorkspace() {
+        const ws = document.getElementById('workspace');
+
+        if (state.previewMode === 'loading') {
+          ws.innerHTML = `
+            <div class="ws-topbar">
+              <div class="skeleton-line" style="height:22px; width:360px;"></div>
+              <div class="skeleton-line" style="height:14px; width:260px;"></div>
+            </div>
+            <div class="ws-stream">
+              <div class="stream-inner">
+                <div class="skeleton-line" style="height:48px; width:64%; align-self:flex-end; border-radius:10px;"></div>
+                <div class="skeleton-line" style="height:76px; width:100%;"></div>
+                <div class="skeleton-line" style="height:120px; width:100%;"></div>
+              </div>
+            </div>
+          `;
+          return;
+        }
+
+        if (state.previewMode === 'empty') {
+          ws.innerHTML = `
+            <div class="state-panel">
+              <div class="state-icon">${ICONS.folder}</div>
+              <h2 class="state-title">尚未选择项目或 Agent</h2>
+              <p class="state-desc">将本地项目目录拖入左侧，或点击下方按钮通过本地目录浏览器绑定第一个项目并创建常驻 Agent。</p>
+              <button type="button" class="btn btn-primary" data-open-dir-browser="true">${ICONS.plus}<span>浏览并添加项目</span></button>
+            </div>
+          `;
+          return;
+        }
+
+        const agent = getSelectedAgent();
+        const proj = getAgentProject(agent);
+        const session = getActiveSession(agent);
+
+        if (!agent || !proj || !session) {
+          ws.innerHTML = `
+            <div class="state-panel">
+              <div class="state-icon">${ICONS.spark}</div>
+              <h2 class="state-title">选择一个 Agent 开始协作</h2>
+              <p class="state-desc">展开左侧项目树中的任一项目，即可切换常驻 Agent 或新建会话。</p>
+            </div>
+          `;
+          return;
+        }
+
+        const isOverflow = state.previewMode === 'overflow';
+        const isRunning = agent.status === 'running';
+        const isClosed = agent.status === 'closed';
+        const isLocked = isRunning || isClosed;
+        const uploadState = state.uploadingByAgent[agent.agent_id] || null;
+        const isUploading = Boolean(uploadState);
+        const modelOptions = state.models.some((m) => m.id === agent.model)
+          ? state.models
+          : [{ id: agent.model, name: agent.model }].concat(state.models);
+        const projTitle = isOverflow
+          ? 'antigravity-persistent-agent-hub-enterprise-monorepo-workspace-v2'
+          : proj.name;
+        const agentTitle = isOverflow
+          ? '控制台架构联调与跨项目长链路审查子代理-超长名称截断验证'
+          : agent.name;
+        const sessionTitle = isOverflow
+          ? '超长历史会话标题：验证面包屑省略号截断、零横向滚动条与多端布局稳定性'
+          : session.title;
+        const cwdText = isOverflow
+          ? '/home/spp/桌面/very-long-workspace-root/nested/packages/antigravity-mcp-daemon-hub/services/web'
+          : agent.cwd;
+        const waitCmd = `agy-agent wait ${agent.agent_id} --turn ${agent.last_turn_id || 't_001'}`;
+        const pct = Math.min(100, Math.round((agent.tokens_used / agent.tokens_limit) * 100));
+        const isCopied = state.copiedWaitTurnId === waitCmd;
+
+        const errorBannerHtml = state.previewMode === 'error' ? `
+          <div class="inline-error-box" role="alert">
+            <div style="display:flex; align-items:flex-start; gap:8px;">
+              ${ICONS.alert}
+              <div>
+                <strong>SSE 实时连接中断（http://127.0.0.1:4319/api/events）</strong>
+                <div style="font-size:12px; margin-top:2px;">本地守护进程未响应，当前显示最近一次已持久化快照。</div>
+              </div>
+            </div>
+            <button type="button" class="btn btn-outline btn-xs" data-preview-mode="normal">${ICONS.refresh}<span>重连</span></button>
+          </div>
+        ` : '';
+
+        const turnsHtml = session.turns.length === 0
+          ? `<div class="state-panel" style="padding:48px 16px;">
+               <div class="state-icon">${ICONS.spark}</div>
+               <h3 class="state-title" style="font-size:15px;">全新对话已就绪</h3>
+               <p class="state-desc">当前对话归属 Hub 独立会话库，输入消息后按 Enter 即可直接派发给 ${esc(agent.name)}。</p>
+             </div>`
+          : session.turns.map((turn) => {
+              const expanded = Object.prototype.hasOwnProperty.call(state.thinkingExpanded, turn.turn_id)
+                ? state.thinkingExpanded[turn.turn_id]
+                : true; // Default-expanded Thinking prose!
+              const userOrigin = ORIGIN_META[turn.origin] ? ORIGIN_META[turn.origin].label : turn.origin;
+              return `
+                <article class="turn-block" data-turn-id="${esc(turn.turn_id)}">
+                  <div class="user-msg-wrap">
+                    <div class="user-msg-meta">
+                      <span>${esc(userOrigin)}</span>
+                      <span>·</span>
+                      <span class="mono">${esc(turn.time)}</span>
+                    </div>
+                    <div class="user-bubble">${esc(turn.user_text)}</div>
+                  </div>
+
+                  <div class="assistant-msg">
+                    <div class="assistant-head">
+                      <span class="assistant-name">${esc(agent.name)}</span>
+                      <span class="mono">${esc(agent.model)}</span>
+                      <span class="mono">${esc(turn.turn_id)}</span>
+                    </div>
+
+                    ${turn.thinking ? `
+                      <div class="thinking-block">
+                        <button type="button" class="thinking-toggle" data-toggle-thinking="${esc(turn.turn_id)}" aria-expanded="${expanded ? 'true' : 'false'}">
+                          <span class="thinking-toggle-left">
+                            ${expanded ? ICONS.chevronDown : ICONS.chevronRight}
+                            <span>思考过程</span>
+                            <span class="mono" style="color:var(--text-muted); font-weight:400;">(${esc(turn.thinking_sec || '1.2s')})</span>
+                          </span>
+                          <span style="font-size:11px; color:var(--text-muted);">${expanded ? '收起' : '展开'}</span>
+                        </button>
+                        ${expanded ? `<div class="thinking-body">${esc(turn.thinking)}</div>` : ''}
+                      </div>
+                    ` : ''}
+
+                    ${turn.tool_call ? `
+                      <details class="tool-strip">
+                        <summary>
+                          <span class="tool-strip-left truncate">
+                            ${ICONS.terminal}
+                            <strong class="mono">${esc(turn.tool_call.name)}</strong>
+                            <span class="truncate" style="color:var(--text-muted);">${esc(turn.tool_call.summary)}</span>
+                          </span>
+                          <span class="mono" style="color:var(--text-muted); flex-shrink:0;">${esc(turn.tool_call.duration)}</span>
+                        </summary>
+                        <pre class="tool-strip-body">${esc(turn.tool_call.output)}</pre>
+                      </details>
+                    ` : ''}
+
+                    <div class="md-prose">
+                      ${renderMarkdownBlocks(turn.markdown_blocks)}
+                    </div>
+
+                    ${turn.is_streaming ? `<div class="stream-live-pill"><span class="pulse-dot"></span><span>模型正在流式输出，可随时点击下方「停止」中断当前轮次</span></div>` : ''}
+                    ${turn.interrupted ? `<div class="inline-interrupted-note">${ICONS.slash}<span>该轮次已手动停止，上下文已保留</span></div>` : ''}
+                  </div>
+                </article>
+              `;
+            }).join('');
+
+        ws.innerHTML = `
+          <header class="ws-topbar">
+            <div class="ws-topbar-row">
+              <div class="ws-topbar-left">
+                <button id="btnMobileMenu" type="button" class="icon-btn mobile-menu-btn" aria-label="展开项目树">${ICONS.menu}</button>
+
+                <nav class="mx-crumbs" aria-label="当前位置">
+                  <button type="button" class="mx-crumb" data-crumb-project="${esc(proj.project_id)}" title="${esc(proj.name)} · ${esc(proj.cwd)}">
+                    ${ICONS.folder}
+                    <span class="mx-crumb-label">${esc(projTitle)}</span>
+                  </button>
+                  <span class="mx-crumb-sep" aria-hidden="true">›</span>
+                  <button type="button" class="mx-crumb" data-open-inspector="true" title="查看 Agent 配置与 MCP">
+                    <span class="mx-crumb-ava" aria-hidden="true">${esc(agent.name.slice(0, 1))}</span>
+                    <span class="mx-crumb-label">${esc(agentTitle)}</span>
+                  </button>
+                  <span class="mx-crumb-sep" aria-hidden="true">›</span>
+                  <button id="btnOpenHistory" type="button" class="mx-crumb is-session" title="搜索并切换当前 Agent 的历史对话">
+                    <span class="mx-crumb-label">${esc(sessionTitle)}</span>
+                    ${ICONS.chevronDown}
+                  </button>
+                </nav>
+
+                <button id="btnNewSession" type="button" class="btn btn-outline btn-xs" title="为当前 Agent 开启新对话">
+                  ${ICONS.plus}<span>新对话</span>
+                </button>
+              </div>
+
+              <div class="ws-topbar-right">
+                ${renderStatusBadge(agent.status)}
+                ${renderOriginBadge(agent.origin)}
+                <button id="btnOpenInspector" type="button" class="btn btn-outline btn-xs" title="查看 Agent 配置、系统提示词与 MCP">
+                  ${ICONS.sliders}<span>配置</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="ws-meta-row">
+              <div class="ws-meta-facts">
+                <span class="meta-chip mono truncate" title="模型：${esc(agent.model)}">${esc(agent.model)}</span>
+                <span class="meta-sep">·</span>
+                <span class="meta-chip mono truncate" title="工作目录：${esc(cwdText)}">${esc(cwdText)}</span>
+                <span class="meta-sep">·</span>
+                <span class="meta-chip truncate">${agent.tools.length === 0 ? '纯对话 (0 工具)' : `${agent.tools.length} 内置工具 / ${agent.mcp_servers.length} MCP`}</span>
+              </div>
+
+              <div class="ws-meta-tools">
+                <div class="token-meter mono" title="Token 上下文使用量">
+                  <div class="token-bar"><div class="token-bar-fill" style="width:${pct}%"></div></div>
+                  <span>${formatTokens(agent.tokens_used)} / ${formatTokens(agent.tokens_limit)}</span>
+                </div>
+                <button id="btnCopyWait" type="button" class="wait-copy-btn mono ${isCopied ? 'is-copied' : ''}" data-copy-wait="${esc(waitCmd)}" title="复制阻塞等待命令">
+                  ${isCopied ? ICONS.check : ICONS.copy}
+                  <span class="truncate">${isCopied ? '已复制 wait 命令' : esc(waitCmd)}</span>
+                </button>
+              </div>
+            </div>
+          </header>
+
+          <section id="streamContainer" class="ws-stream" aria-label="实时对话流">
+            <div class="stream-inner">
+              ${errorBannerHtml}
+              ${turnsHtml}
+            </div>
+          </section>
+
+          <footer class="ws-composer-wrap">
+            <div id="composerBox" class="composer-box ${isRunning ? 'is-running' : ''} ${isClosed ? 'is-closed' : ''}">
+              <div class="composer-drop-overlay" aria-hidden="true">
+                ${ICONS.upload}
+                <span>松开上传附件至临时目录，自动转为本地路径</span>
+              </div>
+
+              <textarea
+                id="composerInput"
+                class="composer-textarea"
+                rows="2"
+                ${isLocked ? 'disabled' : ''}
+                placeholder="${isRunning ? '当前 Agent 正在执行，请先点击右侧「停止」后再发送下一条消息...' : (isClosed ? '当前 Agent 已关闭，重新激活后方可发送消息...' : `向 ${esc(agent.name)} 发送指令（Enter 发送，Shift+Enter 换行，支持拖入/粘贴文件附件）...`)}"
+                aria-label="消息输入框"
+              ></textarea>
+
+              <input id="composerFileInput" type="file" multiple hidden />
+
+              <div class="composer-foot">
+                <div class="composer-foot-left">
+                  <button
+                    id="btnAttachFile"
+                    type="button"
+                    class="composer-ctl-btn"
+                    ${isLocked || isUploading ? 'disabled' : ''}
+                    title="选择或拖拽文件上传至临时目录，自动插入本地路径"
+                    aria-label="添加附件"
+                  >${ICONS.paperclip}<span>附件</span></button>
+
+                  ${isUploading
+                    ? `<span class="composer-upload-status" role="status"><span class="pulse-dot"></span><span>上传中 (${uploadState.count})...</span></span>`
+                    : (isRunning
+                        ? `<span class="composer-hint is-running truncate"><span class="pulse-dot"></span><span class="truncate">执行中 · 停止后方可发送或切换模型</span></span>`
+                        : (isClosed
+                            ? `<span class="composer-hint truncate">会话已关闭 · 切换模型与附件已禁用</span>`
+                            : `<span class="composer-hint composer-hint-kbd"><span class="kbd">Enter</span><span>发送</span><span class="kbd">Shift+Enter</span><span>换行</span></span>`))
+                  }
+                </div>
+
+                <div class="composer-foot-right">
+                  <div class="composer-model-wrap" title="切换当前 Agent 模型（PATCH /api/agents/${esc(agent.agent_id)}）">
+                    <select
+                      id="composerModelSelect"
+                      class="composer-model-select"
+                      aria-label="切换当前 Agent 模型"
+                      ${isLocked ? 'disabled' : ''}
+                    >
+                      ${modelOptions.map((m) => `<option value="${esc(m.id)}" ${m.id === agent.model ? 'selected' : ''}>${esc(m.id)}</option>`).join('')}
+                    </select>
+                    <span class="composer-model-caret" aria-hidden="true">${ICONS.chevronDown}</span>
+                  </div>
+
+                  ${isRunning
+                    ? `<button id="btnStop" type="button" class="btn btn-danger-outline btn-sm">${ICONS.stop}<span>停止</span></button>`
+                    : `<button id="btnSend" type="button" class="btn btn-primary btn-sm" ${isClosed || isUploading ? 'disabled' : ''}>${ICONS.send}<span>发送</span></button>`
+                  }
+                </div>
+              </div>
+            </div>
+          </footer>
+        `;
+
+        const inputEl = document.getElementById('composerInput');
+        if (inputEl) {
+          inputEl.value = state.composerDraftByAgent[agent.agent_id] || '';
+        }
+        bindComposerInteractions(agent);
+      }
+
+      /* ======================================================================
+         Slide-Over Drawer Renderers
+         ====================================================================== */
+      function openDrawer(drawerState) {
+        state.drawer = drawerState;
+        renderDrawer();
+      }
+
+      function closeDrawer() {
+        state.drawer = null;
+        renderDrawer();
+      }
+
+      function renderDrawer() {
+        const backdrop = document.getElementById('drawerBackdrop');
+        const titleEl = document.getElementById('drawerTitle');
+        const subEl = document.getElementById('drawerSub');
+        const bodyEl = document.getElementById('drawerBody');
+        const footEl = document.getElementById('drawerFoot');
+
+        if (!state.drawer) {
+          backdrop.classList.remove('open');
+          backdrop.setAttribute('aria-hidden', 'true');
+          return;
+        }
+
+        backdrop.classList.add('open');
+        backdrop.setAttribute('aria-hidden', 'false');
+        const d = state.drawer;
+
+        if (d.kind === 'history') {
+          const agent = getSelectedAgent();
+          const activeSession = getActiveSession(agent);
+          const q = (d.query || '').trim().toLowerCase();
+          const sessions = (agent ? agent.sessions : []).filter((s) =>
+            !q || s.title.toLowerCase().includes(q) || s.preview.toLowerCase().includes(q)
+          );
+
+          titleEl.textContent = '历史对话（Hub 独立库）';
+          subEl.textContent = agent ? `${agent.name} · 共 ${agent.sessions.length} 段历史会话` : '';
+          bodyEl.innerHTML = `
+            <div style="display:flex; gap:8px;">
+              <input id="historySearchInput" class="field-input" type="search" value="${esc(d.query || '')}" placeholder="搜索会话标题或内容摘要..." aria-label="搜索历史会话" />
+              <button type="button" class="btn btn-outline btn-sm" data-drawer-new-session="true">${ICONS.plus}<span>新对话</span></button>
+            </div>
+            <div class="list-box">
+              ${sessions.length === 0
+                ? `<div style="padding:20px; text-align:center; color:var(--text-muted); font-size:var(--fs-12);">没有匹配的历史会话</div>`
+                : sessions.map((s) => {
+                    const isCur = activeSession && s.session_id === activeSession.session_id;
+                    return `
+                      <button type="button" class="list-row ${isCur ? 'is-active' : ''}" data-switch-session="${esc(s.session_id)}">
+                        <div class="list-row-main">
+                          <span class="list-row-title truncate">${esc(s.title)}</span>
+                          <span class="list-row-sub truncate">${esc(s.preview)}</span>
+                        </div>
+                        <div style="display:flex; flex-direction:column; align-items:flex-end; gap:2px; flex-shrink:0;">
+                          <span class="mono" style="font-size:11px; color:var(--text-muted);">${esc(s.last_activity)}</span>
+                          <span class="mono" style="font-size:11px; color:${isCur ? 'var(--accent-primary-text)' : 'var(--text-muted)'};">${s.turn_count} 轮${isCur ? ' · 当前' : ''}</span>
+                        </div>
+                      </button>
+                    `;
+                  }).join('')
+              }
+            </div>
+          `;
+          footEl.innerHTML = `<span style="font-size:12px; color:var(--text-muted);">仅展示本 Hub 独立保存的会话记录</span><button type="button" class="btn btn-outline btn-sm" data-close-drawer="true">完成</button>`;
+          return;
+        }
+
+        if (d.kind === 'quota') {
+          const mq = (d.modelQuery || '').trim().toLowerCase();
+          const filteredModels = state.models.filter((m) =>
+            !mq || m.id.toLowerCase().includes(mq) || m.name.toLowerCase().includes(mq) || m.family.toLowerCase().includes(mq)
+          );
+
+          titleEl.textContent = '账号额度与可用模型';
+          subEl.textContent = `数据源：agy -p /usage & agy models · 最近刷新 ${state.quota.fetched_at}`;
+          bodyEl.innerHTML = `
+            <div class="drawer-section-title">
+              <span>实时额度桶（agy -p /usage）</span>
+              <div style="display:inline-flex; gap:6px;">
+                <button type="button" class="btn btn-ghost btn-xs" data-toggle-quota-err="true">${state.quotaErrorPreview ? '恢复正常态' : '模拟异常态'}</button>
+                <button type="button" class="btn btn-outline btn-xs" data-refresh-quota="true">${ICONS.refresh}<span>刷新</span></button>
+              </div>
+            </div>
+
+            ${state.quotaErrorPreview ? `
+              <div class="inline-error-box">
+                <div><strong>查询额度失败：agy CLI 执行超时（退出码 124）</strong><div style="font-size:12px; margin-top:2px;">请检查本机 agy 登录态后点击右上角「刷新」。</div></div>
+              </div>
+            ` : state.quota.buckets.map((b) => {
+              const p5 = b.window_5h.remaining_pct;
+              const pw = b.window_weekly.remaining_pct;
+              return `
+                <div class="quota-card">
+                  <div style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
+                    <strong style="font-size:13px;">${esc(b.group)}</strong>
+                    ${p5 === 0
+                      ? `<span class="badge status-error">${ICONS.alert}<span>5h 已耗尽</span></span>`
+                      : `<span class="badge status-idle">${ICONS.check}<span>可用</span></span>`
+                    }
+                  </div>
+                  <div class="quota-row">
+                    <div class="quota-row-head">
+                      <span>5 小时窗口（重置：${esc(b.window_5h.resets_at)}）</span>
+                      <span class="mono" style="font-weight:600; color:${p5 === 0 ? 'var(--status-danger-text)' : 'var(--text-primary)'};">${p5}%</span>
+                    </div>
+                    <div class="quota-bar-lg"><div class="quota-fill ${p5 === 0 ? 'is-danger' : ''}" style="width:${Math.max(p5, p5 === 0 ? 3 : p5)}%"></div></div>
+                  </div>
+                  <div class="quota-row">
+                    <div class="quota-row-head">
+                      <span>周窗口（重置：${esc(b.window_weekly.resets_at)}）</span>
+                      <span class="mono" style="font-weight:600;">${pw}%</span>
+                    </div>
+                    <div class="quota-bar-lg"><div class="quota-fill ${pw < 25 ? 'is-warn' : ''}" style="width:${pw}%"></div></div>
+                  </div>
+                </div>
+              `;
+            }).join('')}
+
+            <div class="drawer-section-title" style="margin-top:4px;">
+              <span>可用模型目录（agy models）</span>
+              <span class="mono" style="font-size:11px; color:var(--text-muted);">${filteredModels.length} / ${state.models.length}</span>
+            </div>
+            <input id="quotaModelSearch" class="field-input" type="search" value="${esc(d.modelQuery || '')}" placeholder="按模型 ID、名称或家族筛选..." aria-label="筛选可用模型" />
+            <div class="list-box">
+              ${filteredModels.map((m) => {
+                const isDef = m.id === state.defaultModelId;
+                return `
+                  <div class="list-row ${isDef ? 'is-active' : ''}">
+                    <div class="list-row-main">
+                      <span class="list-row-title mono truncate">${esc(m.id)}</span>
+                      <span class="list-row-sub truncate">${esc(m.name)} · 上下文 ${esc(m.context)}</span>
+                    </div>
+                    ${isDef
+                      ? `<span class="badge origin-mcp">${ICONS.check}<span>默认</span></span>`
+                      : `<button type="button" class="btn btn-outline btn-xs" data-set-default-model="${esc(m.id)}">设为默认</button>`
+                    }
+                  </div>
+                `;
+              }).join('')}
+            </div>
+          `;
+          footEl.innerHTML = `<span style="font-size:12px; color:var(--text-muted);">新建 Agent 默认使用 ${esc(state.defaultModelId)}</span><button type="button" class="btn btn-outline btn-sm" data-close-drawer="true">关闭</button>`;
+          return;
+        }
+
+        if (d.kind === 'dir_browser') {
+          const curPath = d.currentPath || '/home/spp/桌面';
+          const dirNode = LOCAL_FS_MOCK[curPath] || LOCAL_FS_MOCK['/home/spp/桌面'];
+          const selectedPath = d.selectedPath || curPath;
+          const suggestedName = d.projectName != null ? d.projectName : selectedPath.split('/').filter(Boolean).pop() || '';
+
+          titleEl.textContent = '添加本地项目目录';
+          subEl.textContent = '选择本机目录并自定义显示名称（重命名不影响实际目录路径）';
+          bodyEl.innerHTML = `
+            <div style="display:flex; align-items:center; gap:8px;">
+              <button type="button" class="btn btn-outline btn-xs" data-dir-up="${esc(dirNode.parent || '')}" ${dirNode.parent && LOCAL_FS_MOCK[dirNode.parent] ? '' : 'disabled'}>
+                ${ICONS.arrowUp}<span>上一级</span>
+              </button>
+              <span class="mono truncate" style="font-size:12px; color:var(--text-secondary); flex:1;">${esc(curPath)}</span>
+            </div>
+
+            <div class="list-box">
+              ${dirNode.entries.map((entry) => {
+                const isSel = selectedPath === entry.path;
+                const canEnter = Boolean(LOCAL_FS_MOCK[entry.path]);
+                return `
+                  <div class="list-row ${isSel ? 'is-active' : ''}" style="cursor:pointer;" data-dir-select="${esc(entry.path)}">
+                    <div style="display:flex; align-items:center; gap:8px; min-width:0; flex:1;">
+                      <span style="color:var(--text-muted);">${ICONS.folder}</span>
+                      <span class="truncate" style="font-size:13px; font-weight:${isSel ? '600' : '500'};">${esc(entry.name)}</span>
+                    </div>
+                    <div style="display:inline-flex; align-items:center; gap:5px; flex-shrink:0;">
+                      ${entry.is_git ? `<span class="tree-agent-origin">git</span>` : ''}
+                      ${entry.has_mcp ? `<span class="tree-agent-origin mcp">MCP</span>` : ''}
+                      ${canEnter ? `<button type="button" class="btn btn-ghost btn-xs" data-dir-enter="${esc(entry.path)}">进入</button>` : ''}
+                    </div>
+                  </div>
+                `;
+              }).join('')}
+            </div>
+
+            <div class="field-group">
+              <label class="field-label" for="dirSelectedCwd">绝对路径（持久化只读）</label>
+              <input id="dirSelectedCwd" class="field-input mono" type="text" value="${esc(selectedPath)}" />
+            </div>
+
+            <div class="field-group">
+              <label class="field-label" for="dirProjectName">项目显示名称</label>
+              <input id="dirProjectName" class="field-input" type="text" value="${esc(suggestedName)}" placeholder="例如：billing-core" />
+            </div>
+          `;
+          footEl.innerHTML = `
+            <button type="button" class="btn btn-outline btn-sm" data-close-drawer="true">取消</button>
+            <button id="btnConfirmAddProject" type="button" class="btn btn-primary btn-sm">${ICONS.plus}<span>确认添加项目</span></button>
+          `;
+          return;
+        }
+
+        if (d.kind === 'create_agent') {
+          const boundProj = d.projectId ? state.projects.find((p) => p.project_id === d.projectId) : null;
+          const preset = d.presetId ? state.presets.find((p) => p.preset_id === d.presetId) : null;
+          const modelVal = (preset && preset.model) || state.defaultModelId;
+          const toolsVal = preset ? preset.tools : ['read_file', 'edit_file', 'write_file', 'run_command'];
+          const mcpVal = preset ? preset.mcp_servers : ['filesystem'];
+
+          titleEl.textContent = boundProj ? `在「${boundProj.name}」下新建 Agent` : '新建常驻 Agent';
+          subEl.textContent = boundProj ? `已绑定项目目录：${boundProj.cwd}` : '配置工作目录、模型、提示词、工具集与 MCP 列表';
+          bodyEl.innerHTML = `
+            <div class="field-group">
+              <label class="field-label" for="caPreset">从角色预设填充（可选）</label>
+              <select id="caPreset" class="field-select">
+                <option value="">不套用预设（自定义）</option>
+                ${state.presets.map((p) => `<option value="${esc(p.preset_id)}" ${d.presetId === p.preset_id ? 'selected' : ''}>${esc(p.name)} (${esc(p.model)})</option>`).join('')}
+              </select>
+            </div>
+
+            <div class="field-group">
+              <label class="field-label" for="caName">Agent 名称</label>
+              <input id="caName" class="field-input" type="text" value="${esc(preset ? preset.name : '')}" placeholder="例如：接口联调工程师" />
+            </div>
+
+            <div class="field-group">
+              <label class="field-label" for="caCwd">
+                <span>工作目录 (cwd)</span>
+                ${boundProj ? `<span class="field-hint">已随项目锁定</span>` : ''}
+              </label>
+              <input id="caCwd" class="field-input mono" type="text" value="${esc(boundProj ? boundProj.cwd : state.projects[0].cwd)}" ${boundProj ? 'disabled' : ''} />
+            </div>
+
+            <div class="field-group">
+              <label class="field-label" for="caModel">模型</label>
+              <select id="caModel" class="field-select mono">
+                ${state.models.map((m) => `<option value="${esc(m.id)}" ${m.id === modelVal ? 'selected' : ''}>${esc(m.id)} — ${esc(m.name)}</option>`).join('')}
+              </select>
+            </div>
+
+            <div class="field-group">
+              <label class="field-label" for="caPrompt">系统提示词 (system_prompt)</label>
+              <textarea id="caPrompt" class="field-textarea" placeholder="定义角色职责、输出边界与代码规范...">${esc(preset ? preset.system_prompt : '')}</textarea>
+            </div>
+
+            <div class="field-group">
+              <div class="field-label"><span>内置工具白名单</span><span class="field-hint">不勾选 = 纯对话零工具</span></div>
+              <div class="check-grid">
+                ${BUILTIN_TOOLS.map((t) => `
+                  <label class="check-item mono"><input type="checkbox" name="caTool" value="${esc(t)}" ${toolsVal.includes(t) ? 'checked' : ''} /><span>${esc(t)}</span></label>
+                `).join('')}
+              </div>
+            </div>
+
+            <div class="field-group">
+              <div class="field-label"><span>可选 MCP 列表（global / project）</span><span class="field-hint">来源：GET /api/mcp-catalog</span></div>
+              <div class="list-box">
+                ${MCP_CATALOG.map((m) => `
+                  <label class="list-row" style="cursor:pointer;">
+                    <span style="display:inline-flex; align-items:center; gap:8px; min-width:0;">
+                      <input type="checkbox" name="caMcp" value="${esc(m.name)}" ${mcpVal.includes(m.name) ? 'checked' : ''} />
+                      <span class="mono truncate" style="font-size:12.5px; font-weight:500;">${esc(m.name)}</span>
+                    </span>
+                    <span class="tree-agent-origin ${m.source === 'project' ? 'mcp' : ''}">${esc(m.source)}</span>
+                  </label>
+                `).join('')}
+              </div>
+            </div>
+          `;
+          footEl.innerHTML = `
+            <button type="button" class="btn btn-outline btn-sm" data-close-drawer="true">取消</button>
+            <button id="btnConfirmCreateAgent" type="button" class="btn btn-primary btn-sm" data-bound-project="${esc(boundProj ? boundProj.project_id : '')}">${ICONS.plus}<span>创建并启动 Agent</span></button>
+          `;
+          return;
+        }
+
+        if (d.kind === 'inspector') {
+          const agent = getSelectedAgent();
+          if (!agent) { closeDrawer(); return; }
+          titleEl.textContent = `配置与 MCP · ${agent.name}`;
+          subEl.textContent = `${agent.agent_id} · ${agent.model}`;
+          bodyEl.innerHTML = `
+            <div class="kv-grid">
+              <div class="kv-key">状态 / 来源</div>
+              <div class="kv-val" style="display:flex; gap:6px; flex-wrap:wrap;">${renderStatusBadge(agent.status)} ${renderOriginBadge(agent.origin)}</div>
+              <div class="kv-key">当前模型</div>
+              <div class="kv-val mono" data-inspector-model="true">${esc(agent.model)}</div>
+              <div class="kv-key">工作目录</div>
+              <div class="kv-val mono">${esc(agent.cwd)}</div>
+              <div class="kv-key">默认组件隔离</div>
+              <div class="kv-val">${agent.exclude_default_components ? '已隔离（仅执行自定义提示词）' : '保留默认脚手架'}</div>
+              <div class="kv-key">内置工具</div>
+              <div class="kv-val mono">${agent.tools.length ? esc(agent.tools.join(', ')) : '[]（纯对话）'}</div>
+              <div class="kv-key">挂载 MCP</div>
+              <div class="kv-val mono">${agent.mcp_servers.length ? esc(agent.mcp_servers.join(', ')) : '无'}</div>
+            </div>
+            <div class="field-group">
+              <div class="field-label">系统提示词</div>
+              <div style="padding:10px 12px; border-radius:var(--radius-sm); border:1px solid var(--border-subtle); background:var(--bg-secondary); font-size:12.5px; color:var(--text-secondary); white-space:pre-wrap;">${esc(agent.system_prompt)}</div>
+            </div>
+          `;
+          footEl.innerHTML = `
+            <button type="button" class="btn btn-danger-outline btn-sm" data-delete-agent="${esc(agent.agent_id)}">${ICONS.trash}<span>删除 Agent</span></button>
+            <button type="button" class="btn btn-outline btn-sm" data-close-drawer="true">关闭</button>
+          `;
+          return;
+        }
+
+        if (d.kind === 'presets') {
+          titleEl.textContent = '角色预设管理';
+          subEl.textContent = 'MCP 调用与人工控制台共用同一套角色预设目录';
+          bodyEl.innerHTML = `
+            <div class="list-box">
+              ${state.presets.map((p) => `
+                <div class="list-row">
+                  <div class="list-row-main">
+                    <div style="display:flex; align-items:center; gap:6px;">
+                      <span class="list-row-title truncate">${esc(p.name)}</span>
+                      ${renderOriginBadge(p.origin)}
+                    </div>
+                    <span class="list-row-sub mono truncate">${esc(p.model)} · ${p.tools.length} 工具 · ${p.mcp_servers.length} MCP</span>
+                  </div>
+                  <button type="button" class="btn btn-outline btn-xs" data-launch-preset="${esc(p.preset_id)}">以此新建</button>
+                </div>
+              `).join('')}
+            </div>
+          `;
+          footEl.innerHTML = `<span style="font-size:12px; color:var(--text-muted);">共 ${state.presets.length} 个可用预设</span><button type="button" class="btn btn-outline btn-sm" data-close-drawer="true">完成</button>`;
+        }
+      }
+
+      function renderAll() {
+        renderOriginFilters();
+        renderPreviewPills();
+        renderQuotaMini();
+        renderProjectTree();
+        renderWorkspace();
+        renderDrawer();
+      }
+
+      /* ======================================================================
+         Core Actions (Strict Dual-State Send/Stop, Model Switch, Temp Upload)
+         ====================================================================== */
+      function sanitizeFilename(name) {
+        const base = String(name || 'attachment.bin').split(/[\\/]/).pop() || 'attachment.bin';
+        return base.replace(/[^\w.\-\u4e00-\u9fff]+/g, '_').replace(/^_+/, '') || 'attachment.bin';
+      }
+
+      function switchAgentModel(agentId, nextModel) {
+        const agent = state.agents.find((a) => a.agent_id === agentId);
+        if (!agent || !nextModel || agent.model === nextModel) return;
+        if (agent.status === 'running' || agent.status === 'closed') {
+          showErrorToast('Agent 正在运行或已关闭，当前不可切换模型（409 AGENT_BUSY）');
+          renderWorkspace();
+          return;
+        }
+        // Simulates PATCH /api/agents/{agent_id} { model: nextModel } — strictly ZERO success toast!
+        agent.model = nextModel;
+        renderProjectTree();
+        renderWorkspace();
+        if (state.drawer && state.drawer.kind === 'inspector') {
+          renderDrawer();
+        }
+      }
+
+      function uploadAgentAttachments(agent, rawFiles) {
+        if (!agent) return;
+        if (agent.status === 'running' || agent.status === 'closed') return;
+        const files = Array.from(rawFiles || []).filter(Boolean);
+        if (!files.length) return;
+
+        const input = document.getElementById('composerInput');
+        const currentText = input ? input.value : (state.composerDraftByAgent[agent.agent_id] || '');
+        const selStart = input && typeof input.selectionStart === 'number' ? input.selectionStart : currentText.length;
+        const selEnd = input && typeof input.selectionEnd === 'number' ? input.selectionEnd : currentText.length;
+        state.composerDraftByAgent[agent.agent_id] = currentText;
+
+        state.uploadingByAgent[agent.agent_id] = { count: files.length };
+        renderWorkspace();
+
+        // Simulates POST /api/agents/{agent_id}/uploads -> { path, filename, size_bytes, mime_type }
+        const agentId = agent.agent_id;
+        setTimeout(() => {
+          const uploaded = [];
+          const baseTs = Date.now();
+          for (let i = 0; i < files.length; i += 1) {
+            const f = files[i];
+            const safeName = sanitizeFilename(f.name || `paste_${i + 1}.png`);
+            uploaded.push({
+              path: `/home/spp/.local/share/agy-hub/tmp/uploads/${agentId}/${baseTs + i}_${safeName}`,
+              filename: safeName,
+              size_bytes: typeof f.size === 'number' ? f.size : 0,
+              mime_type: f.type || 'application/octet-stream'
+            });
+          }
+
+          delete state.uploadingByAgent[agentId];
+          const latestDraft = state.composerDraftByAgent[agentId] != null ? state.composerDraftByAgent[agentId] : currentText;
+          const clampedStart = Math.min(selStart, latestDraft.length);
+          const clampedEnd = Math.min(selEnd, latestDraft.length);
+          const before = latestDraft.slice(0, clampedStart);
+          const after = latestDraft.slice(clampedEnd);
+          const pathsText = uploaded.map((u) => u.path).join(' ');
+          const leadSep = before.length > 0 && !/\s$/.test(before) ? ' ' : '';
+          const trailSep = after.length > 0 && !/^\s/.test(after) ? ' ' : '';
+          const nextDraft = `${before}${leadSep}${pathsText}${trailSep}${after}`;
+          const nextCaret = before.length + leadSep.length + pathsText.length;
+
+          state.composerDraftByAgent[agentId] = nextDraft;
+
+          if (state.selectedAgentId === agentId) {
+            renderWorkspace();
+            const nextInput = document.getElementById('composerInput');
+            if (nextInput && !nextInput.disabled) {
+              nextInput.focus();
+              nextInput.setSelectionRange(nextCaret, nextCaret);
+            }
+          }
+          // Strictly ZERO success toast on attachment upload!
+        }, 140);
+      }
+
+      function bindComposerInteractions(agent) {
+        const box = document.getElementById('composerBox');
+        const input = document.getElementById('composerInput');
+        if (!box || !agent) return;
+
+        let dragDepth = 0;
+        const isLocked = () => agent.status === 'running' || agent.status === 'closed';
+        const hasFiles = (dt) => {
+          if (!dt) return false;
+          if (dt.files && dt.files.length > 0) return true;
+          if (dt.types && Array.from(dt.types).includes('Files')) return true;
+          return false;
+        };
+
+        box.addEventListener('dragenter', (e) => {
+          if (isLocked() || !hasFiles(e.dataTransfer)) return;
+          e.preventDefault();
+          e.stopPropagation();
+          dragDepth += 1;
+          box.classList.add('is-file-dragover');
+        });
+
+        box.addEventListener('dragover', (e) => {
+          if (isLocked() || !hasFiles(e.dataTransfer)) return;
+          e.preventDefault();
+          e.stopPropagation();
+          if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+          box.classList.add('is-file-dragover');
+        });
+
+        box.addEventListener('dragleave', (e) => {
+          if (!box.classList.contains('is-file-dragover')) return;
+          e.stopPropagation();
+          dragDepth = Math.max(0, dragDepth - 1);
+          if (dragDepth === 0) box.classList.remove('is-file-dragover');
+        });
+
+        box.addEventListener('drop', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          dragDepth = 0;
+          box.classList.remove('is-file-dragover');
+          if (isLocked()) return;
+          const files = e.dataTransfer && e.dataTransfer.files;
+          if (files && files.length > 0) {
+            uploadAgentAttachments(agent, files);
+          }
+        });
+
+        if (input) {
+          input.addEventListener('paste', (e) => {
+            if (isLocked()) return;
+            const cd = e.clipboardData;
+            if (!cd) return;
+            const pastedFiles = [];
+            if (cd.files && cd.files.length > 0) {
+              for (const f of cd.files) pastedFiles.push(f);
+            } else if (cd.items && cd.items.length > 0) {
+              for (const item of cd.items) {
+                if (item.kind === 'file') {
+                  const file = item.getAsFile();
+                  if (file) pastedFiles.push(file);
+                }
+              }
+            }
+            if (pastedFiles.length > 0) {
+              e.preventDefault();
+              uploadAgentAttachments(agent, pastedFiles);
+            }
+          });
+        }
+      }
+
+      function sendMessage() {
+        const agent = getSelectedAgent();
+        const session = getActiveSession(agent);
+        const input = document.getElementById('composerInput');
+        if (!agent || !session || !input) return;
+        if (agent.status === 'running' || agent.status === 'closed') return; // Strictly blocked until Stop/Reopen
+        if (state.uploadingByAgent[agent.agent_id]) return; // Prevent premature send while uploading
+
+        const text = input.value.trim();
+        if (!text) return;
+        state.composerDraftByAgent[agent.agent_id] = '';
+
+        const turnId = `t_${Math.floor(400 + Math.random() * 599)}`;
+        const now = new Date();
+        const hh = String(now.getHours()).padStart(2, '0');
+        const mm = String(now.getMinutes()).padStart(2, '0');
+
+        const turn = {
+          turn_id: turnId,
+          origin: 'human',
+          time: `${hh}:${mm}`,
+          user_text: text,
+          thinking: `收到新指令，正在工作目录 ${agent.cwd} 上下文中分析并生成结构化回复...`,
+          thinking_sec: '思考中',
+          is_streaming: true,
+          markdown_blocks: [
+            { type: 'p', text: '正在通过 <code>agy</code> 流式执行，你可以点击下方「停止」随时中止当前轮次。' }
+          ]
+        };
+
+        session.turns.push(turn);
+        session.turn_count = session.turns.length;
+        session.preview = text.slice(0, 48);
+        session.last_activity = '刚刚';
+        agent.status = 'running';
+        agent.last_turn_id = turnId;
+        agent.last_activity = '00:01';
+
+        renderAll();
+        const sc = document.getElementById('streamContainer');
+        if (sc) sc.scrollTop = sc.scrollHeight;
+
+        // Simulate live completion (NO success toast on send OR complete!)
+        clearTimeout(state.runningTimers[agent.agent_id]);
+        state.runningTimers[agent.agent_id] = setTimeout(() => {
+          if (agent.status !== 'running' || agent.last_turn_id !== turnId) return;
+          turn.is_streaming = false;
+          turn.thinking_sec = '1.8s';
+          turn.markdown_blocks = [
+            { type: 'p', text: `已完成对指令的响应（轮次 <code>${esc(turnId)}</code>），零成功 Toast 干扰，右侧状态已自动切回空闲。` }
+          ];
+          agent.status = 'idle';
+          agent.last_activity = '刚刚';
+          agent.tokens_used = Math.min(agent.tokens_limit, agent.tokens_used + 1240);
+          renderAll();
+        }, 4200);
+      }
+
+      function stopRunningAgent() {
+        const agent = getSelectedAgent();
+        const session = getActiveSession(agent);
+        if (!agent || agent.status !== 'running') return;
+
+        clearTimeout(state.runningTimers[agent.agent_id]);
+        delete state.runningTimers[agent.agent_id];
+        agent.status = 'interrupted';
+        agent.last_activity = '刚刚';
+
+        if (session && session.turns.length) {
+          const lastTurn = session.turns[session.turns.length - 1];
+          lastTurn.is_streaming = false;
+          lastTurn.interrupted = true;
+          lastTurn.thinking_sec = '已中断';
+        }
+        // Strictly ZERO toast on stop!
+        renderAll();
+      }
+
+      function toggleProjectCollapse(projId) {
+        if (state.collapsedProjects.has(projId)) {
+          state.collapsedProjects.delete(projId);
+        } else {
+          state.collapsedProjects.add(projId);
+        }
+        saveCollapsedSet(state.collapsedProjects);
+        renderProjectTree();
+      }
+
+      function commitInlineRename(projId, nextName) {
+        const trimmed = (nextName || '').trim();
+        const proj = state.projects.find((p) => p.project_id === projId);
+        state.renamingProjectId = null;
+        if (proj && trimmed) {
+          proj.name = trimmed; // Only name changes; cwd stays immutable
+        }
+        renderProjectTree();
+        renderWorkspace();
+      }
+
+      function createNewSessionForCurrentAgent() {
+        const agent = getSelectedAgent();
+        if (!agent) return;
+        const idx = agent.sessions.length + 1;
+        const sid = `s_${agent.agent_id}_${Date.now()}`;
+        agent.sessions.unshift({
+          session_id: sid,
+          title: `新对话 #${idx}`,
+          preview: '空白会话，等待首条指令',
+          turn_count: 0,
+          last_activity: '刚刚',
+          turns: []
+        });
+        state.selectedSessionByAgent[agent.agent_id] = sid;
+        closeDrawer();
+        renderWorkspace();
+        const inp = document.getElementById('composerInput');
+        if (inp && !inp.disabled) inp.focus();
+      }
+
+      /* ======================================================================
+         Global Event Wiring
+         ====================================================================== */
+      document.getElementById('railSearch').addEventListener('input', (e) => {
+        state.searchQuery = e.target.value;
+        renderProjectTree();
+      });
+
+      document.getElementById('btnOpenPresets').addEventListener('click', () => openDrawer({ kind: 'presets' }));
+      document.getElementById('btnOpenQuota').addEventListener('click', () => openDrawer({ kind: 'quota', modelQuery: '' }));
+      document.getElementById('btnCloseDrawer').addEventListener('click', closeDrawer);
+      document.getElementById('drawerBackdrop').addEventListener('click', (e) => {
+        if (e.target.id === 'drawerBackdrop') closeDrawer();
+      });
+
+      document.getElementById('railScrim').addEventListener('click', () => {
+        document.getElementById('rail').classList.remove('mobile-open');
+        document.getElementById('railScrim').classList.remove('open');
+      });
+
+      // Drag & drop project directory zone
+      const dropzone = document.getElementById('projectDropzone');
+      dropzone.addEventListener('click', () => openDrawer({ kind: 'dir_browser', currentPath: '/home/spp/桌面', selectedPath: '/home/spp/桌面/agent-sdk-demo' }));
+      dropzone.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          openDrawer({ kind: 'dir_browser', currentPath: '/home/spp/桌面', selectedPath: '/home/spp/桌面/agent-sdk-demo' });
+        }
+      });
+      dropzone.addEventListener('dragover', (e) => {
+        e.preventDefault();
+        dropzone.classList.add('is-dragover');
+      });
+      dropzone.addEventListener('dragleave', () => dropzone.classList.remove('is-dragover'));
+      dropzone.addEventListener('drop', (e) => {
+        e.preventDefault();
+        dropzone.classList.remove('is-dragover');
+        const uriList = (e.dataTransfer && (e.dataTransfer.getData('text/uri-list') || e.dataTransfer.getData('text/plain'))) || '';
+        const firstLine = uriList.split(/\r?\n/).find((l) => l && !l.startsWith('#')) || '';
+        if (firstLine.startsWith('file://')) {
+          const path = decodeURIComponent(firstLine.replace(/^file:\/\//, ''));
+          const name = path.split('/').filter(Boolean).pop() || path;
+          if (state.projects.some((p) => p.cwd === path)) {
+            showErrorToast(`项目目录已存在：${path}`);
+            return;
+          }
+          const pid = `p_${Date.now()}`;
+          state.projects.unshift({ project_id: pid, name, cwd: path });
+          state.collapsedProjects.delete(pid);
+          saveCollapsedSet(state.collapsedProjects);
+          renderProjectTree();
+        } else {
+          openDrawer({ kind: 'dir_browser', currentPath: '/home/spp/桌面', selectedPath: '/home/spp/桌面/agent-sdk-demo' });
+        }
+      });
+
+      // Delegated clicks across whole app
+      document.addEventListener('click', (e) => {
+        const target = e.target.closest('button, [data-dir-select]');
+        if (!target) return;
+
+        if (target.dataset.originFilter) {
+          state.originFilter = target.dataset.originFilter;
+          renderOriginFilters();
+          renderProjectTree();
+          return;
+        }
+
+        if (target.dataset.previewMode) {
+          state.previewMode = target.dataset.previewMode;
+          renderAll();
+          return;
+        }
+
+        // Project row click: ONLY toggles expand/collapse!
+        if (target.dataset.toggleProject) {
+          toggleProjectCollapse(target.dataset.toggleProject);
+          return;
+        }
+
+        if (target.dataset.renameProj) {
+          e.stopPropagation();
+          state.renamingProjectId = target.dataset.renameProj;
+          renderProjectTree();
+          return;
+        }
+
+        if (target.dataset.deleteProj) {
+          e.stopPropagation();
+          const pid = target.dataset.deleteProj;
+          if (state.agents.some((a) => a.project_id === pid)) {
+            showErrorToast('项目下仍存在 Agent，无法删除');
+            return;
+          }
+          state.projects = state.projects.filter((p) => p.project_id !== pid);
+          state.collapsedProjects.delete(pid);
+          saveCollapsedSet(state.collapsedProjects);
+          renderProjectTree();
+          return;
+        }
+
+        if (target.dataset.addAgentProj) {
+          e.stopPropagation();
+          const pid = target.dataset.addAgentProj;
+          state.collapsedProjects.delete(pid);
+          saveCollapsedSet(state.collapsedProjects);
+          renderProjectTree();
+          openDrawer({ kind: 'create_agent', projectId: pid });
+          return;
+        }
+
+        if (target.dataset.selectAgent) {
+          state.selectedAgentId = target.dataset.selectAgent;
+          document.getElementById('rail').classList.remove('mobile-open');
+          document.getElementById('railScrim').classList.remove('open');
+          renderProjectTree();
+          renderWorkspace();
+          return;
+        }
+
+        if (target.id === 'btnMobileMenu') {
+          document.getElementById('rail').classList.toggle('mobile-open');
+          document.getElementById('railScrim').classList.toggle('open');
+          return;
+        }
+
+        if (target.dataset.crumbProject) {
+          const pid = target.dataset.crumbProject;
+          state.collapsedProjects.delete(pid);
+          saveCollapsedSet(state.collapsedProjects);
+          renderProjectTree();
+          return;
+        }
+
+        if (target.id === 'btnOpenHistory') {
+          openDrawer({ kind: 'history', query: '' });
+          return;
+        }
+
+        if (target.id === 'btnNewSession' || target.dataset.drawerNewSession) {
+          createNewSessionForCurrentAgent();
+          return;
+        }
+
+        if (target.id === 'btnOpenInspector' || target.dataset.openInspector) {
+          openDrawer({ kind: 'inspector' });
+          return;
+        }
+
+        if (target.dataset.openDirBrowser) {
+          openDrawer({ kind: 'dir_browser', currentPath: '/home/spp/桌面', selectedPath: '/home/spp/桌面/agent-sdk-demo' });
+          return;
+        }
+
+        if (target.dataset.copyWait) {
+          const cmd = target.dataset.copyWait;
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(cmd).catch(() => {});
+          }
+          state.copiedWaitTurnId = cmd;
+          renderWorkspace();
+          setTimeout(() => {
+            if (state.copiedWaitTurnId === cmd) {
+              state.copiedWaitTurnId = null;
+              renderWorkspace();
+            }
+          }, 1600);
+          return;
+        }
+
+        if (target.dataset.toggleThinking) {
+          const tid = target.dataset.toggleThinking;
+          const cur = Object.prototype.hasOwnProperty.call(state.thinkingExpanded, tid)
+            ? state.thinkingExpanded[tid]
+            : true;
+          state.thinkingExpanded[tid] = !cur;
+          renderWorkspace();
+          return;
+        }
+
+        if (target.id === 'btnAttachFile') {
+          const fileInput = document.getElementById('composerFileInput');
+          if (fileInput && !target.disabled) {
+            fileInput.value = '';
+            fileInput.click();
+          }
+          return;
+        }
+
+        if (target.id === 'btnSend') {
+          sendMessage();
+          return;
+        }
+
+        if (target.id === 'btnStop') {
+          stopRunningAgent();
+          return;
+        }
+
+        if (target.dataset.closeDrawer) {
+          closeDrawer();
+          return;
+        }
+
+        if (target.dataset.switchSession) {
+          const agent = getSelectedAgent();
+          if (agent) {
+            state.selectedSessionByAgent[agent.agent_id] = target.dataset.switchSession;
+            closeDrawer();
+            renderWorkspace();
+          }
+          return;
+        }
+
+        if (target.dataset.toggleQuotaErr) {
+          state.quotaErrorPreview = !state.quotaErrorPreview;
+          renderDrawer();
+          return;
+        }
+
+        if (target.dataset.refreshQuota) {
+          state.quotaErrorPreview = false;
+          const now = new Date();
+          state.quota.fetched_at = [now.getHours(), now.getMinutes(), now.getSeconds()].map((v) => String(v).padStart(2, '0')).join(':');
+          renderQuotaMini();
+          renderDrawer();
+          return;
+        }
+
+        if (target.dataset.setDefaultModel) {
+          state.defaultModelId = target.dataset.setDefaultModel;
+          renderDrawer();
+          return;
+        }
+
+        if (target.dataset.dirUp && LOCAL_FS_MOCK[target.dataset.dirUp]) {
+          state.drawer = { kind: 'dir_browser', currentPath: target.dataset.dirUp, selectedPath: target.dataset.dirUp };
+          renderDrawer();
+          return;
+        }
+
+        if (target.dataset.dirEnter && LOCAL_FS_MOCK[target.dataset.dirEnter]) {
+          e.stopPropagation();
+          state.drawer = { kind: 'dir_browser', currentPath: target.dataset.dirEnter, selectedPath: target.dataset.dirEnter };
+          renderDrawer();
+          return;
+        }
+
+        if (target.dataset.dirSelect) {
+          const p = target.dataset.dirSelect;
+          state.drawer = Object.assign({}, state.drawer, {
+            selectedPath: p,
+            projectName: p.split('/').filter(Boolean).pop() || p
+          });
+          renderDrawer();
+          return;
+        }
+
+        if (target.id === 'btnConfirmAddProject') {
+          const cwdInput = document.getElementById('dirSelectedCwd');
+          const nameInput = document.getElementById('dirProjectName');
+          const cwd = (cwdInput && cwdInput.value.trim()) || '';
+          const name = (nameInput && nameInput.value.trim()) || '';
+          if (!cwd || !name) {
+            showErrorToast('请填写项目目录路径与显示名称');
+            return;
+          }
+          if (state.projects.some((p) => p.cwd === cwd)) {
+            showErrorToast(`该项目路径已添加：${cwd}`);
+            return;
+          }
+          const pid = `p_${Date.now()}`;
+          state.projects.unshift({ project_id: pid, name, cwd });
+          state.collapsedProjects.delete(pid);
+          saveCollapsedSet(state.collapsedProjects);
+          if (state.previewMode === 'empty') state.previewMode = 'normal';
+          closeDrawer();
+          renderAll();
+          return;
+        }
+
+        if (target.id === 'btnConfirmCreateAgent') {
+          const name = (document.getElementById('caName').value || '').trim();
+          const cwd = (document.getElementById('caCwd').value || '').trim();
+          const model = document.getElementById('caModel').value;
+          const prompt = (document.getElementById('caPrompt').value || '').trim();
+          const tools = Array.from(document.querySelectorAll('input[name="caTool"]:checked')).map((el) => el.value);
+          const mcpServers = Array.from(document.querySelectorAll('input[name="caMcp"]:checked')).map((el) => el.value);
+          if (!name || !cwd) {
+            showErrorToast('请填写 Agent 名称和工作目录');
+            return;
+          }
+          let projId = target.dataset.boundProject;
+          if (!projId) {
+            let existing = state.projects.find((p) => p.cwd === cwd);
+            if (!existing) {
+              existing = { project_id: `p_${Date.now()}`, name: cwd.split('/').filter(Boolean).pop() || cwd, cwd };
+              state.projects.unshift(existing);
+            }
+            projId = existing.project_id;
+          }
+          const aid = `ag_${Date.now()}`;
+          const sid = `s_${aid}_1`;
+          state.agents.unshift({
+            agent_id: aid,
+            project_id: projId,
+            name,
+            origin: 'human',
+            status: 'idle',
+            model,
+            cwd,
+            tools,
+            mcp_servers: mcpServers,
+            exclude_default_components: true,
+            system_prompt: prompt || '遵循项目规范执行任务。',
+            last_activity: '刚刚',
+            tokens_used: 0,
+            tokens_limit: 200000,
+            last_turn_id: null,
+            sessions: [{
+              session_id: sid,
+              title: '初始会话',
+              preview: '空白会话，等待首条指令',
+              turn_count: 0,
+              last_activity: '刚刚',
+              turns: []
+            }]
+          });
+          state.selectedAgentId = aid;
+          state.selectedSessionByAgent[aid] = sid;
+          state.collapsedProjects.delete(projId);
+          saveCollapsedSet(state.collapsedProjects);
+          closeDrawer();
+          renderAll();
+          return;
+        }
+
+        if (target.dataset.deleteAgent) {
+          const aid = target.dataset.deleteAgent;
+          clearTimeout(state.runningTimers[aid]);
+          state.agents = state.agents.filter((a) => a.agent_id !== aid);
+          state.selectedAgentId = state.agents[0] ? state.agents[0].agent_id : null;
+          closeDrawer();
+          renderAll();
+          return;
+        }
+
+        if (target.dataset.launchPreset) {
+          const activeProj = getAgentProject(getSelectedAgent()) || state.projects[0];
+          openDrawer({ kind: 'create_agent', projectId: activeProj ? activeProj.project_id : null, presetId: target.dataset.launchPreset });
+        }
+      });
+
+      // Live search inputs inside drawers, composer draft sync & model/file change
+      document.addEventListener('input', (e) => {
+        if (e.target.id === 'composerInput') {
+          const agent = getSelectedAgent();
+          if (agent) state.composerDraftByAgent[agent.agent_id] = e.target.value;
+          return;
+        }
+        if (e.target.id === 'historySearchInput' && state.drawer && state.drawer.kind === 'history') {
+          state.drawer.query = e.target.value;
+          const pos = e.target.selectionStart;
+          renderDrawer();
+          const next = document.getElementById('historySearchInput');
+          if (next) { next.focus(); next.setSelectionRange(pos, pos); }
+        } else if (e.target.id === 'quotaModelSearch' && state.drawer && state.drawer.kind === 'quota') {
+          state.drawer.modelQuery = e.target.value;
+          const pos = e.target.selectionStart;
+          renderDrawer();
+          const next = document.getElementById('quotaModelSearch');
+          if (next) { next.focus(); next.setSelectionRange(pos, pos); }
+        }
+      });
+
+      document.addEventListener('change', (e) => {
+        if (e.target.id === 'composerModelSelect') {
+          const agent = getSelectedAgent();
+          if (agent) switchAgentModel(agent.agent_id, e.target.value);
+          return;
+        }
+        if (e.target.id === 'composerFileInput') {
+          const agent = getSelectedAgent();
+          if (agent && e.target.files && e.target.files.length > 0) {
+            uploadAgentAttachments(agent, e.target.files);
+          }
+          e.target.value = '';
+          return;
+        }
+        if (e.target.id === 'caPreset' && state.drawer && state.drawer.kind === 'create_agent') {
+          state.drawer.presetId = e.target.value || null;
+          renderDrawer();
+        }
+      });
+
+      // Inline rename keyboard & blur handling
+      document.addEventListener('keydown', (e) => {
+        if (e.target.id === 'inlineRenameInput') {
+          const pid = e.target.dataset.renameInput;
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            commitInlineRename(pid, e.target.value);
+          } else if (e.key === 'Escape') {
+            e.preventDefault();
+            state.renamingProjectId = null;
+            renderProjectTree();
+          }
+          return;
+        }
+
+        // Composer: Enter sends, Shift+Enter newline, IME-safe!
+        if (e.target.id === 'composerInput') {
+          if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !state.isComposing) {
+            e.preventDefault();
+            sendMessage();
+          }
+          return;
+        }
+
+        if (e.key === 'Escape' && state.drawer) {
+          closeDrawer();
+        }
+      });
+
+      document.addEventListener('focusout', (e) => {
+        if (e.target.id === 'inlineRenameInput' && state.renamingProjectId) {
+          commitInlineRename(e.target.dataset.renameInput, e.target.value);
+        }
+      });
+
+      document.addEventListener('compositionstart', (e) => {
+        if (e.target.id === 'composerInput') state.isComposing = true;
+      });
+      document.addEventListener('compositionend', (e) => {
+        if (e.target.id === 'composerInput') state.isComposing = false;
+      });
+
+      renderAll();
+    })();
+  </script>
+</body>
+</html>
