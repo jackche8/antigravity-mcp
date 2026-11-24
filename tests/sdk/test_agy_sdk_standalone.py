@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import subprocess
 import sys
@@ -22,14 +23,22 @@ from agy_sdk import (
     AgySdkError,
     AgyValidationError,
     CallbackManager,
+    McpCatalogRef,
+    McpCatalogSource,
+    McpServerConfig,
+    McpTransport,
     ModelCatalog,
     ProfileStore,
     StateOwner,
     TurnResult,
     UsageClient,
     discover_mcp_catalog,
+    is_self_hub_mcp_server,
+    normalize_mcp_servers_payload,
     parse_acp_update,
     parse_agy_usage_output,
+    parse_mcp_servers_json,
+    resolve_mcp_server_names,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -502,3 +511,244 @@ def test_agy_agent_sync_persistent_loop_cancel_and_clean_join(tmp_path: Path) ->
     if acp_pid is not None:
         with pytest.raises(ProcessLookupError):
             os.kill(acp_pid, 0)
+
+
+def test_sdk_anti_recursion_gemini_settings_and_mcp_json_normalization(tmp_path: Path) -> None:
+    """Verify 3-layer anti-recursion, 5-file discovery, and standard mcpServers normalization."""
+    # 1. is_self_hub_mcp_server exact detection rules (names, direct paths/tokens, ordered pairs)
+    assert is_self_hub_mcp_server("agy-hub") is True
+    assert is_self_hub_mcp_server("AGY_HUB") is True
+    assert is_self_hub_mcp_server("agy mcp") is True
+    assert is_self_hub_mcp_server("antigravity-agent-hub") is True
+    assert is_self_hub_mcp_server("renamed", "/usr/local/bin/agy-mcp", ()) is True
+    assert is_self_hub_mcp_server("renamed", "python", ("-m", "agy_hub.mcp_bridge")) is True
+    assert (
+        is_self_hub_mcp_server("renamed", "python", ("src/agy_hub/mcp_bridge/server.py",))
+        is True
+    )
+    assert (
+        is_self_hub_mcp_server("renamed", "python", ("src\\agy_hub\\mcp_bridge\\server.py",))
+        is True
+    )
+    assert (
+        is_self_hub_mcp_server("renamed", "uv", ("--directory", "/repo", "run", "agy-agent", "mcp"))
+        is True
+    )
+    assert is_self_hub_mcp_server("renamed", "python", ("-m", "agy_hub.cli", "mcp")) is True
+    # Must NOT false-positive on normal tools or non-mcp agy-agent subcommands
+    assert is_self_hub_mcp_server("ppwiki", "ppwiki", ("serve",)) is False
+    assert is_self_hub_mcp_server("waiter", "agy-agent", ("wait", "agt_1")) is False
+    assert is_self_hub_mcp_server("daemonizer", "agy-agent", ("daemon",)) is False
+
+    # 2. 5-file discovery (incl. <cwd>/.gemini/settings.json & ~/.gemini/settings.json)
+    gemini = tmp_path / "gemini"
+    (gemini / "config").mkdir(parents=True)
+    (gemini / "config" / "mcp_config.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "codegraph": {"command": "codegraph", "args": ["serve"]},
+                    "agy-hub": {"command": "uv", "args": ["run", "agy-agent", "mcp"]},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Global settings.json adds gemini_global while config/mcp_config.json wins for codegraph
+    (gemini / "settings.json").write_text(
+        json.dumps(
+            {
+                "theme": "Default",
+                "mcpServers": {
+                    "codegraph": {"command": "shadowed-global-codegraph"},
+                    "gemini_global": {"url": "https://gem.global/mcp", "type": "streamable-http"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    proj = tmp_path / "proj"
+    (proj / ".git").mkdir(parents=True)
+    (proj / ".agents").mkdir()
+    (proj / ".agents" / "mcp_config.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "ppwiki": {"command": "ppwiki"},
+                    "custom_self": {"command": "uv", "args": ["run", "agy-agent", "mcp"]},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (proj / ".gemini").mkdir()
+    (proj / ".gemini" / "settings.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "ppwiki": {"command": "shadowed-gemini-ppwiki"},
+                    "gemini_proj": {"command": "gem-proj-bin", "args": ["--stdio"]},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    cat = discover_mcp_catalog(gemini, proj)
+    assert cat.warnings == ()
+    by_key = {(i.name, i.source): i for i in cat.items}
+    assert by_key[("codegraph", McpCatalogSource.GLOBAL)].command == "codegraph"
+    assert by_key[("gemini_global", McpCatalogSource.GLOBAL)].transport == McpTransport.HTTP
+    assert by_key[("ppwiki", McpCatalogSource.PROJECT_AGY)].command == "ppwiki"
+    assert by_key[("gemini_proj", McpCatalogSource.PROJECT_AGY)].command == "gem-proj-bin"
+    assert by_key[("agy-hub", McpCatalogSource.GLOBAL)].blocked_reason == "RECURSIVE_MCP_FORBIDDEN"
+    assert (
+        by_key[("custom_self", McpCatalogSource.PROJECT_AGY)].blocked_reason
+        == "RECURSIVE_MCP_FORBIDDEN"
+    )
+    assert by_key[("ppwiki", McpCatalogSource.PROJECT_AGY)].blocked_reason is None
+
+    # Plain settings.json without mcpServers produces zero warnings
+    plain_proj = tmp_path / "plain_proj"
+    (plain_proj / ".git").mkdir(parents=True)
+    (plain_proj / ".gemini").mkdir()
+    (plain_proj / ".gemini" / "settings.json").write_text('{"theme": "Default"}', encoding="utf-8")
+    assert discover_mcp_catalog(gemini, plain_proj).warnings == ()
+
+    # 3. ProfileStore: inherit_mcp=True skips self-hub AND shadow-disables workspace self-hub
+    ps = ProfileStore(tmp_path / "profiles", gemini)
+    prof_inh = ps.build_profile(
+        agent_id="sdk_inh_safe",
+        name="Inherit Safe",
+        cwd=proj,
+        system_prompt="",
+        exclude_default_components=True,
+        tools=("read_file",),
+        inherit_mcp=True,
+        catalog_refs=(),
+        mcp_servers=(),
+    )
+    inh_data = json.loads((prof_inh / "config" / "mcp_config.json").read_text(encoding="utf-8"))[
+        "mcpServers"
+    ]
+    assert "agy-hub" not in inh_data
+    assert inh_data["custom_self"] == {"command": "/bin/false", "disabled": True}
+    assert inh_data["codegraph"]["command"] == "codegraph"
+    assert inh_data["gemini_global"]["url"] == "https://gem.global/mcp"
+    assert inh_data["ppwiki"]["command"] == "ppwiki"
+    assert inh_data["gemini_proj"]["command"] == "gem-proj-bin"
+
+    # If inherit_mcp=True sees only self-hub servers -> effective_servers empty -> inheritMcp: false
+    only_self_gem = tmp_path / "only_self_gem"
+    (only_self_gem / "config").mkdir(parents=True)
+    (only_self_gem / "config" / "mcp_config.json").write_text(
+        json.dumps({"mcpServers": {"agy-hub": {"command": "agy-mcp"}}}), encoding="utf-8"
+    )
+    only_self_proj = tmp_path / "only_self_proj"
+    (only_self_proj / ".git").mkdir(parents=True)
+    (only_self_proj / ".agents").mkdir()
+    (only_self_proj / ".agents" / "mcp_config.json").write_text(
+        json.dumps({"mcpServers": {"agy-hub": {"command": "agy-mcp"}}}), encoding="utf-8"
+    )
+    ps_self = ProfileStore(tmp_path / "profiles_self", only_self_gem)
+    prof_empty = ps_self.build_profile(
+        agent_id="sdk_inh_empty",
+        name="Inherit Empty",
+        cwd=only_self_proj,
+        system_prompt="",
+        exclude_default_components=True,
+        tools=(),
+        inherit_mcp=True,
+        catalog_refs=(),
+        mcp_servers=(),
+    )
+    assert "inheritMcp: false" in (
+        prof_empty / "config" / "agents" / "sdk_inh_empty.md"
+    ).read_text(encoding="utf-8")
+
+    # Explicit catalog_refs / mcp_server_names / disabled mcp_servers fail closed BEFORE disk I/O
+    with pytest.raises(AgyValidationError) as err_name:
+        resolve_mcp_server_names(["custom_self"], gemini, proj)
+    assert err_name.value.code == "RECURSIVE_MCP_FORBIDDEN"
+
+    with pytest.raises(AgyValidationError) as err_ref:
+        ps.build_profile(
+            agent_id="sdk_forbid_ref",
+            name="Bad Ref",
+            cwd=proj,
+            system_prompt="",
+            exclude_default_components=True,
+            tools=(),
+            inherit_mcp=False,
+            catalog_refs=(McpCatalogRef(name="custom_self", source=McpCatalogSource.PROJECT_AGY),),
+            mcp_servers=(),
+        )
+    assert err_ref.value.code == "RECURSIVE_MCP_FORBIDDEN"
+    assert not ps.profile_dir("sdk_forbid_ref").exists()
+
+    with pytest.raises(AgyValidationError) as err_disabled_custom:
+        ps.build_profile(
+            agent_id="sdk_forbid_disabled",
+            name="Bad Disabled Custom",
+            cwd=proj,
+            system_prompt="",
+            exclude_default_components=True,
+            tools=(),
+            inherit_mcp=False,
+            catalog_refs=(),
+            mcp_servers=(
+                McpServerConfig(
+                    name="sneaky",
+                    transport=McpTransport.STDIO,
+                    command="agy-mcp",
+                    enabled=False,
+                ),
+            ),
+        )
+    assert err_disabled_custom.value.code == "RECURSIVE_MCP_FORBIDDEN"
+    assert not ps.profile_dir("sdk_forbid_disabled").exists()
+
+    # 4. normalize_mcp_servers_payload & parse_mcp_servers_json (all formats + PATCH key omission)
+    raw_jsonc = """
+    {
+      // standard mcpServers wrapper with serverUrl + disabled + omitted env/headers
+      "mcpServers": {
+        "stdio_a": {"command": "uvx", "args": ["tool-a"]},
+        "http_b": {
+          "serverUrl": "https://api.local/mcp",
+          "type": "sse",
+          "disabled": true,
+          "headers": {}
+        }
+      }
+    }
+    """
+    norm = normalize_mcp_servers_payload(raw_jsonc)
+    assert norm == [
+        {
+            "name": "stdio_a",
+            "transport": "stdio",
+            "command": "uvx",
+            "args": ["tool-a"],
+            "enabled": True,
+        },
+        {
+            "name": "http_b",
+            "transport": "http",
+            "url": "https://api.local/mcp",
+            "enabled": False,
+            "headers": {},
+        },
+    ]
+    assert "env" not in norm[0]
+    assert norm[1]["headers"] == {}
+
+    parsed_cfgs = parse_mcp_servers_json({"flat_srv": {"command": "echo", "args": ["ok"]}})
+    assert len(parsed_cfgs) == 1 and parsed_cfgs[0].name == "flat_srv"
+    assert normalize_mcp_servers_payload({}) == []
+    assert normalize_mcp_servers_payload({"mcpServers": {}}) == []
+
+    for bad_input in ("", "   ", "{broken", 123, {"command": "missing_wrapper_name"}):
+        with pytest.raises(AgyValidationError) as bad_exc:
+            normalize_mcp_servers_payload(bad_input)
+        assert bad_exc.value.code == "INVALID_MCP_CONFIG"

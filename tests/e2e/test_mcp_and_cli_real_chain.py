@@ -153,7 +153,7 @@ def _tool_json(result: Any) -> dict[str, Any]:
     return parsed
 
 
-async def test_mcp_bridge_all_20_tools_cjk_cwd_and_cli_real_chain(tmp_path: Path) -> None:
+async def test_mcp_bridge_all_18_tools_cjk_cwd_and_cli_real_chain(tmp_path: Path) -> None:
     # Verify CJK file:// URI decoding directly
     assert (
         file_uri_to_path("file:///home/spp/%E6%A1%8C%E9%9D%A2/antigravity-mcp")
@@ -163,7 +163,14 @@ async def test_mcp_bridge_all_20_tools_cjk_cwd_and_cli_real_chain(tmp_path: Path
     gemini_dir = tmp_path / "gemini"
     (gemini_dir / "config").mkdir(parents=True)
     (gemini_dir / "config" / "mcp_config.json").write_text(
-        json.dumps({"mcpServers": {"codegraph": {"command": "codegraph", "args": ["serve"]}}}),
+        json.dumps(
+            {
+                "mcpServers": {
+                    "codegraph": {"command": "codegraph", "args": ["serve"]},
+                    "agy-hub": {"command": "uv", "args": ["run", "agy-agent", "mcp"]},
+                }
+            }
+        ),
         encoding="utf-8",
     )
     cjk_proj = tmp_path / "项目测试_中文"
@@ -174,8 +181,11 @@ async def test_mcp_bridge_all_20_tools_cjk_cwd_and_cli_real_chain(tmp_path: Path
         json.dumps({"mcpServers": {"ppwiki": {"command": "ppwiki", "args": []}}}),
         encoding="utf-8",
     )
-    other_proj = tmp_path / "other_proj"
-    other_proj.mkdir()
+    (cjk_proj / ".gemini").mkdir()
+    (cjk_proj / ".gemini" / "settings.json").write_text(
+        json.dumps({"mcpServers": {"gem_docs": {"url": "http://127.0.0.1:4188/mcp"}}}),
+        encoding="utf-8",
+    )
     cli_proj = tmp_path / "cli_proj"
     cli_proj.mkdir()
 
@@ -207,10 +217,16 @@ async def test_mcp_bridge_all_20_tools_cjk_cwd_and_cli_real_chain(tmp_path: Path
         async with stdio_client(params) as (read_stream, write_stream), ClientSession(
             read_stream, write_stream
         ) as session:
-            await session.initialize()
+            init_res = await session.initialize()
+            assert init_res.instructions is not None
+            assert "agent_list()" in init_res.instructions
+            assert "agy-agent wait" in init_res.instructions
+            assert "help()" in init_res.instructions
+
             tools = await session.list_tools()
             tool_names = {t.name for t in tools.tools}
             assert tool_names == {
+                "help",
                 "mcp_list_available",
                 "preset_list",
                 "preset_create",
@@ -225,23 +241,35 @@ async def test_mcp_bridge_all_20_tools_cjk_cwd_and_cli_real_chain(tmp_path: Path
                 "agent_delete",
                 "usage_get",
                 "models_list",
-                "project_list",
-                "project_create",
-                "project_rename",
                 "agent_session_list",
                 "agent_session_create",
                 "agent_session_switch",
             }
-            # Destructive project/session deletes intentionally stay REST/Web/CLI only
-            assert "project_delete" not in tool_names
-            assert "agent_session_delete" not in tool_names
+            # Cross-project management & destructive deletes intentionally stay outside MCP
+            for excluded in (
+                "project_list",
+                "project_create",
+                "project_rename",
+                "project_delete",
+                "agent_session_delete",
+            ):
+                assert excluded not in tool_names
 
-            # 1. mcp_list_available without cwd auto-captures CJK project directory!
+            # 1. help() returns single-source guide with tool_count=18
+            help_doc = _tool_json(await session.call_tool("help", {}))
+            assert help_doc["tool_count"] == 18
+            assert "RECURSIVE_MCP_FORBIDDEN" in help_doc["markdown"]
+            assert "agent_list" in help_doc["markdown"]
+
+            # 2. mcp_list_available auto-captures CJK project (5-file discovery + blocked_reason)
             cat = _tool_json(await session.call_tool("mcp_list_available", {}))
             assert cat["cwd"] == str(cjk_proj.resolve())
-            assert {i["name"] for i in cat["items"]} == {"codegraph", "ppwiki"}
+            cat_by_name = {i["name"]: i for i in cat["items"]}
+            assert {"codegraph", "ppwiki", "gem_docs", "agy-hub"} <= set(cat_by_name)
+            assert cat_by_name["agy-hub"]["blocked_reason"] == "RECURSIVE_MCP_FORBIDDEN"
+            assert cat_by_name["gem_docs"]["blocked_reason"] is None
 
-            # 2. usage_get & models_list (cache + refresh parity)
+            # 3. usage_get & models_list (cache + refresh parity)
             u1 = _tool_json(await session.call_tool("usage_get", {}))
             assert u1["cached"] is False
             assert len(u1["buckets"]) == 2
@@ -258,68 +286,81 @@ async def test_mcp_bridge_all_20_tools_cjk_cwd_and_cli_real_chain(tmp_path: Path
                 "claude-opus-5-5-high",
             }
 
-            # 3. project_create (auto caller cwd & explicit cwd), project_list, project_rename
-            p_auto = _tool_json(await session.call_tool("project_create", {}))
-            assert p_auto["created"] is True
-            assert p_auto["project"]["cwd"] == str(cjk_proj.resolve())
-            p_auto_id = p_auto["project"]["project_id"]
-
-            p_other = _tool_json(
-                await session.call_tool(
-                    "project_create", {"cwd": str(other_proj), "name": "Other Workspace"}
-                )
-            )
-            assert p_other["created"] is True
-            p_other_id = p_other["project"]["project_id"]
-
-            p_renamed = _tool_json(
-                await session.call_tool(
-                    "project_rename", {"project_id": p_auto_id, "name": "中文重命名项目"}
-                )
-            )
-            assert p_renamed["name"] == "中文重命名项目"
-            assert p_renamed["cwd"] == str(cjk_proj.resolve())
-
-            p_list = _tool_json(await session.call_tool("project_list", {}))
-            assert p_list["total"] == 2
-            assert {p["project_id"] for p in p_list["items"]} == {p_auto_id, p_other_id}
-
-            # 4. preset_create + preset_list tagged created_by='mcp'
+            # 4. preset_create (tool_profile + long prompt) & compact preset_list(include_prompt)
+            long_prompt = "Detailed system prompt. " * 20
             preset = _tool_json(
                 await session.call_tool(
                     "preset_create",
                     {
                         "name": "MCP E2E Preset",
-                        "tools": ["read_file"],
+                        "system_prompt": long_prompt,
+                        "tool_profile": "read_only",
                         "mcp_server_names": ["codegraph"],
                     },
                 )
             )
             assert preset["created_by"] == "mcp"
-            plist = _tool_json(await session.call_tool("preset_list", {"created_by": "mcp"}))
-            assert plist["total"] == 1
+            assert preset["tools"] == ["read_file", "search_web"]
 
-            # 5. agent_create (auto cwd vs project_id without cwd) + agent_update + agent_list
+            plist_compact = _tool_json(
+                await session.call_tool("preset_list", {"created_by": "mcp"})
+            )
+            assert plist_compact["total"] == 1
+            assert plist_compact["include_prompt"] is False
+            assert "system_prompt" not in plist_compact["items"][0]
+            assert plist_compact["items"][0]["system_prompt_chars"] == len(long_prompt)
+
+            plist_full = _tool_json(
+                await session.call_tool(
+                    "preset_list", {"created_by": "mcp", "include_prompt": True}
+                )
+            )
+            assert plist_full["include_prompt"] is True
+            assert plist_full["items"][0]["system_prompt"] == long_prompt
+
+            # 5. agent_create (project-bound, tool_profile, standard mcpServers JSON, anti-recurse)
             ag_auto = _tool_json(
                 await session.call_tool(
                     "agent_create",
-                    {"name": "中文项目代理", "preset_id": preset["preset_id"]},
+                    {
+                        "name": "中文项目代理",
+                        "preset_id": preset["preset_id"],
+                        "mcp_servers": {
+                            "mcpServers": {
+                                "custom_http": {"url": "http://127.0.0.1:4199/mcp"}
+                            }
+                        },
+                    },
                 )
             )
             assert ag_auto["cwd"] == str(cjk_proj.resolve())
             assert ag_auto["created_by"] == "mcp"
+            assert ag_auto["mcp_servers"][0]["name"] == "custom_http"
             agent_id = ag_auto["agent_id"]
             ses1_id = ag_auto["active_session_id"]
             assert ses1_id
 
-            ag_other = _tool_json(
+            ag_second = _tool_json(
                 await session.call_tool(
                     "agent_create",
-                    {"name": "Project Bound Agent", "project_id": p_other_id},
+                    {"name": "Closed Companion", "tool_profile": "full_coder"},
                 )
             )
-            assert ag_other["cwd"] == str(other_proj.resolve())
-            assert ag_other["project_id"] == p_other_id
+            assert ag_second["cwd"] == str(cjk_proj.resolve())
+            assert len(ag_second["tools"]) == 6
+
+            # Mounting agy-hub fails closed with RECURSIVE_MCP_FORBIDDEN
+            bad_rec = await session.call_tool(
+                "agent_create", {"name": "Loop Bad", "mcp_server_names": ["agy-hub"]}
+            )
+            assert getattr(bad_rec, "is_error", getattr(bad_rec, "isError", False)) is True
+            assert "RECURSIVE_MCP_FORBIDDEN" in bad_rec.content[0].text
+
+            # Close ag_second to verify closed_count filtering in agent_list()
+            closed_second = _tool_json(
+                await session.call_tool("agent_close", {"agent_id": ag_second["agent_id"]})
+            )
+            assert closed_second["status"] == "closed"
 
             updated = _tool_json(
                 await session.call_tool(
@@ -328,18 +369,15 @@ async def test_mcp_bridge_all_20_tools_cjk_cwd_and_cli_real_chain(tmp_path: Path
                         "agent_id": agent_id,
                         "name": "中文项目代理_已更新",
                         "model": "claude-opus-5-5-high",
+                        "tool_profile": "read_only",
                     },
                 )
             )
             assert updated["name"] == "中文项目代理_已更新"
             assert updated["model"] == "claude-opus-5-5-high"
-            # Partial update MUST preserve untouched tools from preset
-            assert updated["tools"] == ["read_file"]
+            assert updated["tools"] == ["read_file", "search_web"]
 
-            alist = _tool_json(await session.call_tool("agent_list", {"created_by": "mcp"}))
-            assert alist["total"] == 2
-
-            # 6. agent_send (async default) + CLI `agy-agent wait` exit 0 + clean stdout/stderr
+            # 6. agent_send (async default) + CLI `agy-agent wait` exit 0 + last_called_by='mcp'
             sent = _tool_json(
                 await session.call_tool(
                     "agent_send",
@@ -355,6 +393,37 @@ async def test_mcp_bridge_all_20_tools_cjk_cwd_and_cli_real_chain(tmp_path: Path
             assert w_ok.returncode == 0
             assert "echo: [TOOL] hello e2e" in w_ok.stdout
             assert w_ok.stderr == ""
+
+            # 1-shot zero-guess agent_list() snapshot (active only vs include_closed=True)
+            alist = _tool_json(await session.call_tool("agent_list", {"created_by": "mcp"}))
+            assert alist["project_cwd"] == str(cjk_proj.resolve())
+            assert alist["defaults"]["model"] == "gemini-4-neon-xhigh"
+            assert alist["defaults"]["tool_profile"] == "read_only"
+            assert set(alist["defaults"]["tool_profiles"]) == {
+                "pure_chat",
+                "read_only",
+                "full_coder",
+            }
+            assert alist["total"] == 1
+            assert alist["closed_count"] == 1
+            ag_item = alist["agents"][0]
+            assert ag_item["agent_id"] == agent_id
+            assert ag_item["created_by"] == "mcp"
+            assert ag_item["last_called_by"] == "mcp"
+            assert "system_prompt" not in ag_item
+            assert "codegraph" in ag_item["mcp_names"] and "custom_http" in ag_item["mcp_names"]
+            assert len(alist["presets"]) >= 1
+            assert all("system_prompt" not in p for p in alist["presets"])
+            avail_names = {m["name"] for m in alist["available_mcps"]}
+            assert {"codegraph", "ppwiki", "gem_docs"} <= avail_names
+            assert "agy-hub" not in avail_names
+
+            alist_all = _tool_json(
+                await session.call_tool(
+                    "agent_list", {"created_by": "mcp", "include_closed": True}
+                )
+            )
+            assert alist_all["total"] == 2 and alist_all["closed_count"] == 1
 
             # 7. Multi-session MCP tools: list, create, send in S2, get_messages(session_id), switch
             s_list1 = _tool_json(
@@ -442,7 +511,7 @@ async def test_mcp_bridge_all_20_tools_cjk_cwd_and_cli_real_chain(tmp_path: Path
 
             cli_p_list = _run_cli(["projects", "list", "--json"], hub_url=hub_url)
             assert cli_p_list.returncode == 0
-            assert json.loads(cli_p_list.stdout)["total"] == 3
+            assert json.loads(cli_p_list.stdout)["total"] == 2
 
             cli_p_del = _run_cli(["projects", "delete", cli_pid, "--json"], hub_url=hub_url)
             assert cli_p_del.returncode == 0, cli_p_del.stderr
@@ -527,7 +596,7 @@ async def test_mcp_bridge_all_20_tools_cjk_cwd_and_cli_real_chain(tmp_path: Path
             reopened = _tool_json(await session.call_tool("agent_reopen", {"agent_id": agent_id}))
             assert reopened["status"] == "idle"
             deleted = _tool_json(
-                await session.call_tool("agent_delete", {"agent_id": ag_other["agent_id"]})
+                await session.call_tool("agent_delete", {"agent_id": ag_second["agent_id"]})
             )
             assert deleted["deleted"] is True
 

@@ -116,7 +116,11 @@ class LiveDaemonHandle:
                             "command": "codegraph",
                             "args": ["serve", "--mcp"],
                             "env": {"GLOBAL_TOKEN": "secret-must-not-leak"},
-                        }
+                        },
+                        "agy-hub": {
+                            "command": "uv",
+                            "args": ["run", "agy-agent", "mcp"],
+                        },
                     }
                 }
             ),
@@ -128,6 +132,11 @@ class LiveDaemonHandle:
         (self.proj_a / ".agents").mkdir(exist_ok=True)
         (self.proj_a / ".agents" / "mcp_config.json").write_text(
             json.dumps({"mcpServers": {"ppwiki": {"command": "ppwiki", "args": []}}}),
+            encoding="utf-8",
+        )
+        (self.proj_a / ".gemini").mkdir(exist_ok=True)
+        (self.proj_a / ".gemini" / "settings.json").write_text(
+            json.dumps({"mcpServers": {"gem_local": {"command": "gem-bin", "args": []}}}),
             encoding="utf-8",
         )
 
@@ -319,6 +328,31 @@ def test_v2_web_console_real_chain_end_to_end(
 
         _assert_no_horizontal_overflow(page, "initial-desktop")
 
+        # Verify rail Help link points to /help and renders MYAI studio-light HTML cleanly
+        help_link = page.locator('[data-el="help-link"]')
+        expect(help_link).to_be_visible(timeout=5000)
+        assert help_link.get_attribute("href") == "/help"
+        help_page = context.new_page()
+        help_console_errors: list[str] = []
+        help_page.on(
+            "console",
+            lambda m: help_console_errors.append(m.text) if m.type == "error" else None,
+        )
+        try:
+            help_resp = help_page.goto(
+                f"{live_daemon.base_url}/help", wait_until="domcontentloaded"
+            )
+            assert help_resp is not None and help_resp.status == 200
+            expect(help_page.locator(".help-article")).to_contain_text("18", timeout=5000)
+            help_bg = help_page.evaluate(
+                "() => getComputedStyle(document.documentElement)"
+                ".getPropertyValue('--bg-base').trim().toLowerCase()"
+            )
+            assert help_bg == "#f4f6f6"
+            assert help_console_errors == []
+        finally:
+            help_page.close()
+
         # ------------------------------------------------------------------
         # 2. Add Project A via Local FS Browser & Project B via file:// dropzone
         # ------------------------------------------------------------------
@@ -384,6 +418,28 @@ def test_v2_web_console_real_chain_end_to_end(
         expect(cwd_field).to_be_visible(timeout=5000)
         expect(cwd_field).to_be_disabled()
         expect(cwd_field).to_have_value(str(live_daemon.proj_a.resolve()))
+
+        # Verify blocked self-hub MCP is disabled in catalog & .gemini/settings.json item appears
+        blocked_item = page.locator('label.catalog-item.is-blocked[data-mcp-blocked="true"]')
+        expect(blocked_item).to_be_visible(timeout=5000)
+        expect(blocked_item.locator('input[type="checkbox"]')).to_be_disabled()
+        expect(page.locator(".catalog-list")).to_contain_text("gem_local", timeout=5000)
+
+        # Paste standard {"mcpServers": {...}} JSON into drawer JSON importer -> editable row!
+        page.locator('[data-action="toggle-mcp-json-import"]').click()
+        json_input = page.locator('[data-el="mcp-json-input"]')
+        expect(json_input).to_be_visible(timeout=5000)
+        json_input.fill(
+            '{"mcpServers": {"pasted_api": {"url": "http://127.0.0.1:4199/mcp"}}}'
+        )
+        page.locator('[data-action="apply-mcp-json-import"]').click()
+        expect(page.locator('[data-mcp-field="0::name"]')).to_have_value(
+            "pasted_api", timeout=5000
+        )
+        expect(page.locator('[data-mcp-field="0::url"]')).to_have_value(
+            "http://127.0.0.1:4199/mcp"
+        )
+
         page.locator("#fName").fill("V2 Primary Agent")
         page.locator('[data-action="submit-form"]').click()
 
@@ -425,11 +481,13 @@ def test_v2_web_console_real_chain_end_to_end(
         )
         expect(composer).to_have_value("Inspect  now")
 
-        # Confirm Inspector synced model too
+        # Confirm Inspector synced model, pasted custom MCP, and initial last_called_by
         page.locator("#btnOpenInspector").click()
         expect(page.locator('[data-inspector-model="true"]')).to_contain_text(
             "claude-opus-5-5-high", timeout=5000
         )
+        expect(page.locator(".drawer-body")).to_contain_text("pasted_api")
+        expect(page.locator('[data-el="inspector-last-called-by"]')).to_contain_text("尚未调用")
         page.locator('[data-action="close-drawer"]').first.click()
         _assert_no_success_toast(page)
 
@@ -585,8 +643,11 @@ def test_v2_web_console_real_chain_end_to_end(
         _assert_no_horizontal_overflow(page, "mobile-375x812")
         page.set_viewport_size({"width": 1280, "height": 800})
 
-        # Two-step delete Agent in Inspector -> uploads directory removed on disk!
+        # Two-step delete Agent in Inspector -> verify last_called_by='人工' & uploads removed!
         page.locator("#btnOpenInspector").click()
+        expect(page.locator('[data-el="inspector-last-called-by"]')).to_contain_text(
+            "人工", timeout=5000
+        )
         page.locator(f'[data-ask-delete-agent="{agent_id}"]').click()
         page.locator(f'[data-confirm-delete-agent="{agent_id}"]').click()
         expect(page.locator(f'[data-select-agent="{agent_id}"]')).to_have_count(0, timeout=5000)

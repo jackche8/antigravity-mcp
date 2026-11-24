@@ -22,6 +22,8 @@ from agy_hub.logic.models import (
     CreateAgentRequest,
     CreatePresetRequest,
     HubError,
+    McpCatalogRef,
+    McpCatalogSource,
     McpServerInput,
     McpTransport,
     Origin,
@@ -33,6 +35,7 @@ from agy_hub.logic.models import (
 from agy_hub.logic.sqlite_store import SQLiteStore
 from agy_sdk.acp_client import AcpClient
 from agy_sdk.catalog import DEFAULT_MODEL
+from agy_sdk.errors import AgySdkError
 from agy_sdk.profile_store import ProfileStore
 
 FAKE_ACP_SCRIPT = Path(__file__).resolve().parents[1] / "helpers" / "fake_acp.py"
@@ -551,3 +554,151 @@ async def test_cancel_mid_startup_reaps_acp_subprocess(
             with suppress(OSError):
                 os.killpg(os.getpgid(pid), signal.SIGKILL)
         await hanging_svc.shutdown_all_sessions()
+
+
+async def test_tool_profile_precedence_cwd_normalization_and_anti_recursion(
+    tmp_path: Path,
+) -> None:
+    """Verify tool_profile precedence, cwd normalization, and all-vector RECURSIVE_MCP_FORBIDDEN."""
+    _store, _bus, _profiles, preset_svc, agent_svc, gemini, proj = _make_env(tmp_path)
+    (gemini / "config" / "mcp_config.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "codegraph": {"command": "codegraph", "args": ["serve"]},
+                    "agy-hub": {"command": "uv", "args": ["run", "agy-agent", "mcp"]},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (proj / ".agents").mkdir(exist_ok=True)
+    (proj / ".agents" / "mcp_config.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "ppwiki": {"command": "ppwiki", "args": []},
+                    "sneaky_hub": {"command": "agy-mcp", "args": []},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    try:
+        # 1. Precedence: tools > tool_profile > preset.tools > fail-closed read_only
+        preset_fc = preset_svc.create_preset(
+            CreatePresetRequest(name="Full Coder P", tool_profile="full_coder")
+        )
+        assert set(preset_fc.tools) == {
+            "read_file",
+            "edit_file",
+            "write_file",
+            "run_command",
+            "manage_task",
+            "search_web",
+        }
+
+        ag_default = agent_svc.create_agent(CreateAgentRequest(name="Default RO", cwd=str(proj)))
+        assert ag_default.tools == ["read_file", "search_web"]
+
+        ag_from_preset = agent_svc.create_agent(
+            CreateAgentRequest(name="From Preset", cwd=str(proj), preset_id=preset_fc.preset_id)
+        )
+        assert ag_from_preset.tools == preset_fc.tools
+
+        ag_prof_over_preset = agent_svc.create_agent(
+            CreateAgentRequest(
+                name="Profile Over Preset",
+                cwd=str(proj),
+                preset_id=preset_fc.preset_id,
+                tool_profile="pure_chat",
+            )
+        )
+        assert ag_prof_over_preset.tools == []
+
+        ag_tools_over_prof = agent_svc.create_agent(
+            CreateAgentRequest(
+                name="Tools Over Profile",
+                cwd=str(proj),
+                tool_profile="full_coder",
+                tools=["read_file"],
+            )
+        )
+        assert ag_tools_over_prof.tools == ["read_file"]
+
+        updated = await agent_svc.update_agent(
+            ag_tools_over_prof.agent_id, UpdateAgentRequest(tool_profile="pure_chat")
+        )
+        assert updated.tools == []
+
+        # 2. list_agents normalizes trailing slash and symlink cwd
+        link_proj = tmp_path / "proj_symlink"
+        link_proj.symlink_to(proj)
+        assert agent_svc.list_agents(cwd=f"{proj}/").total == 4
+        assert agent_svc.list_agents(cwd=str(link_proj)).total == 4
+
+        # 3. PresetService rejects ALL 3 self-hub vectors with RECURSIVE_MCP_FORBIDDEN (zero rows)
+        bad_preset_reqs = [
+            CreatePresetRequest(
+                name="Bad Name Ref",
+                catalog_refs=[McpCatalogRef(name="agy-hub", source=McpCatalogSource.GLOBAL)],
+            ),
+            CreatePresetRequest(
+                name="Bad Renamed Cmd Ref",
+                cwd=str(proj),
+                catalog_refs=[
+                    McpCatalogRef(name="sneaky_hub", source=McpCatalogSource.PROJECT_AGY)
+                ],
+            ),
+            CreatePresetRequest(
+                name="Bad Short Name",
+                cwd=str(proj),
+                mcp_server_names=["sneaky_hub"],
+            ),
+            CreatePresetRequest(
+                name="Bad Disabled Custom",
+                mcp_servers=[
+                    McpServerInput(
+                        name="innocent",
+                        command="python",
+                        args=["-m", "agy_hub.cli", "mcp"],
+                        enabled=False,
+                    )
+                ],
+            ),
+        ]
+        for bad_req in bad_preset_reqs:
+            with pytest.raises(AgySdkError) as exc:
+                preset_svc.create_preset(bad_req)
+            assert exc.value.code == "RECURSIVE_MCP_FORBIDDEN"
+        assert preset_svc.list_presets().total == 1
+
+        # 4. AgentService rejects ALL 3 self-hub vectors on create & update (zero partial rows)
+        bad_agent_reqs = [
+            CreateAgentRequest(cwd=str(proj), mcp_server_names=["agy-hub"]),
+            CreateAgentRequest(
+                cwd=str(proj),
+                catalog_refs=[
+                    McpCatalogRef(name="sneaky_hub", source=McpCatalogSource.PROJECT_AGY)
+                ],
+            ),
+            CreateAgentRequest(
+                cwd=str(proj),
+                mcp_servers=[McpServerInput(name="x", command="/usr/bin/agy-mcp", enabled=False)],
+            ),
+        ]
+        for bad_ag in bad_agent_reqs:
+            with pytest.raises(AgySdkError) as exc:
+                agent_svc.create_agent(bad_ag)
+            assert exc.value.code == "RECURSIVE_MCP_FORBIDDEN"
+        assert agent_svc.list_agents(cwd=str(proj)).total == 4
+
+        with pytest.raises(AgySdkError) as upd_exc:
+            await agent_svc.update_agent(
+                ag_default.agent_id,
+                UpdateAgentRequest(mcp_server_names=["sneaky_hub"]),
+            )
+        assert upd_exc.value.code == "RECURSIVE_MCP_FORBIDDEN"
+    finally:
+        await agent_svc.shutdown_all_sessions()

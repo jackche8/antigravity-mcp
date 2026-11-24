@@ -33,8 +33,25 @@ import {
   shortProjectName,
 } from './icons.js';
 import { esc } from './markdown.js';
+import { mergeImportedMcpServers, parseMcpServersJsonText } from './mcp_json.js';
 
 const mountedCtx = new WeakMap();
+const mcpImportUiByBackdrop = new WeakMap();
+
+function getMcpImportContextKey(drawer) {
+  if (!drawer) return '';
+  return `${drawer.type || ''}::${drawer.agentId || drawer.form?.agent_id || ''}::${drawer.form?.preset_id || ''}`;
+}
+
+function getMcpImportUi(backdropEl, drawer) {
+  const contextKey = getMcpImportContextKey(drawer);
+  let ui = mcpImportUiByBackdrop.get(backdropEl);
+  if (!ui || ui.contextKey !== contextKey) {
+    ui = { open: false, text: '', error: '', contextKey };
+    mcpImportUiByBackdrop.set(backdropEl, ui);
+  }
+  return ui;
+}
 
 /**
  * Parse space/newline-separated CLI arguments (respecting single/double quotes) into string[].
@@ -234,7 +251,20 @@ function renderInspectorBody(agent, drawer) {
         <div class="kv-title-row">
           <strong class="kv-name">${esc(agent.name)}</strong>
           ${renderStatusBadge(agent.status)}
-          ${renderOriginBadge(agent.created_by)}
+        </div>
+        <div class="kv-origin-pair">
+          <span class="kv-origin-item">
+            <span class="field-hint">创建来源</span>
+            ${renderOriginBadge(agent.created_by)}
+          </span>
+          <span class="kv-origin-item" data-el="inspector-last-called-by">
+            <span class="field-hint">最近调用方</span>
+            ${
+              agent.last_called_by
+                ? renderOriginBadge(agent.last_called_by)
+                : '<span class="source-tag">尚未调用</span>'
+            }
+          </span>
         </div>
       </div>
 
@@ -468,28 +498,34 @@ function renderMcpCatalogSection(form, mcpCatalog) {
       </div>
     `;
   } else if (items.length === 0) {
-    contentHtml = `<span class="field-hint">当前目录及全局配置下未发现可选 MCP Server（支持 ~/.gemini/config/mcp_config.json、.agents/mcp_config.json 与 .mcp.json）。</span>`;
+    contentHtml = `<span class="field-hint">当前目录及全局配置下未发现可选 MCP Server（支持 ~/.gemini/config/mcp_config.json、.gemini/settings.json、.agents/mcp_config.json 与 .mcp.json）。</span>`;
   } else {
     contentHtml = `
       <div class="catalog-list">
         ${items
           .map((item) => {
             const key = `${item.source}::${item.name}`;
-            const checked = selectedKeys.has(key);
+            const isBlocked = Boolean(String(item.blocked_reason || '').trim());
+            const checked = !isBlocked && selectedKeys.has(key);
             const summary = formatCatalogSummary(item);
+            const itemTitle = isBlocked
+              ? `${item.source_path ? `${item.source_path} · ` : ''}已禁用：${item.blocked_reason}`
+              : item.source_path || '';
             return `
-              <label class="catalog-item ${checked ? 'selected' : ''}" title="${esc(item.source_path || '')}">
+              <label class="catalog-item ${checked ? 'selected' : ''} ${isBlocked ? 'is-blocked' : ''}"${isBlocked ? ' data-mcp-blocked="true"' : ''} title="${esc(itemTitle)}">
                 <input
                   type="checkbox"
                   data-catalog-ref="${esc(key)}"
                   ${checked ? 'checked' : ''}
+                  ${isBlocked ? 'disabled' : ''}
                 />
                 <span class="catalog-item-main">
                   <span class="catalog-item-top">
                     <span class="catalog-item-name mono">${esc(item.name)}</span>
                     ${renderMcpSourceBadge(item.source)}
                     <span class="source-tag">${esc(item.transport)}</span>
-                    ${item.enabled === false ? '<span class="source-tag">已禁用</span>' : ''}
+                    ${isBlocked ? '<span class="source-tag catalog-blocked">防套娃已禁用</span>' : ''}
+                    ${!isBlocked && item.enabled === false ? '<span class="source-tag">已禁用</span>' : ''}
                   </span>
                   ${summary ? `<span class="catalog-item-cmd mono truncate" title="${esc(summary)}">${esc(summary)}</span>` : ''}
                   ${renderSecretKeyTags(item.env_keys, item.header_keys)}
@@ -527,7 +563,7 @@ function renderMcpCatalogSection(form, mcpCatalog) {
   `;
 }
 
-function renderEntityFormBody(state) {
+function renderEntityFormBody(state, mcpImportUi = null) {
   const { drawer, meta, presets, mcpCatalog } = state;
   const form = drawer.form || {};
   const isPreset = drawer.type === 'preset-form';
@@ -842,11 +878,50 @@ function renderEntityFormBody(state) {
             `;
           })
           .join('')}
-        <div>
+        <div class="row-actions">
           <button class="btn btn-outline btn-sm" data-action="add-mcp" type="button">
             ${ICONS.plus}<span>添加自定义 MCP Server</span>
           </button>
+          <button
+            class="btn btn-ghost btn-sm"
+            data-action="toggle-mcp-json-import"
+            type="button"
+            aria-expanded="${mcpImportUi?.open ? 'true' : 'false'}"
+          >
+            ${ICONS.code}<span>粘贴 JSON 导入</span>
+          </button>
         </div>
+        ${
+          mcpImportUi?.open
+            ? `
+          <div class="mcp-json-import-box" data-el="mcp-json-import-box">
+            <div class="field-hint">支持标准 AGY / Claude / Gemini <code>mcpServers</code> JSON 或 JSONC（同名覆盖，保留其他行及已存密钥）。</div>
+            <textarea
+              class="textarea-control textarea-sm mono"
+              data-el="mcp-json-input"
+              data-field-key="mcp-json-input"
+              rows="6"
+              placeholder='{"mcpServers": {"name": {"command": "...", "args": [...]}}}'
+            >${esc(mcpImportUi.text || '')}</textarea>
+            <div
+              class="inline-error-box inline-error-compact"
+              data-el="mcp-json-error"
+              role="alert"
+              ${mcpImportUi.error ? '' : 'hidden'}
+            >
+              <div class="inline-error-text">
+                ${ICONS.alert}
+                <span>${esc(mcpImportUi.error || '')}</span>
+              </div>
+            </div>
+            <div class="row-actions">
+              <button class="btn btn-outline btn-sm" data-action="apply-mcp-json-import" type="button">导入并合并</button>
+              <button class="btn btn-ghost btn-sm" data-action="cancel-mcp-json-import" type="button">取消</button>
+            </div>
+          </div>
+        `
+            : ''
+        }
       </div>
     </div>
 
@@ -1074,6 +1149,45 @@ function mountDrawerShell(backdropEl) {
       callbacks.onFormChange?.({ mcp_servers: current }, { rerender: true });
       return;
     }
+    if (btn.dataset.action === 'toggle-mcp-json-import') {
+      const ui = getMcpImportUi(backdropEl, state.drawer);
+      ui.open = !ui.open;
+      ui.error = '';
+      renderDrawer(backdropEl, state, callbacks);
+      if (ui.open) {
+        const inputEl = backdropEl.querySelector('[data-el="mcp-json-input"]');
+        if (inputEl && typeof inputEl.focus === 'function') inputEl.focus();
+      }
+      return;
+    }
+    if (btn.dataset.action === 'cancel-mcp-json-import') {
+      const ui = getMcpImportUi(backdropEl, state.drawer);
+      ui.open = false;
+      ui.text = '';
+      ui.error = '';
+      renderDrawer(backdropEl, state, callbacks);
+      return;
+    }
+    if (btn.dataset.action === 'apply-mcp-json-import') {
+      const ui = getMcpImportUi(backdropEl, state.drawer);
+      const inputEl = backdropEl.querySelector('[data-el="mcp-json-input"]');
+      if (inputEl) ui.text = inputEl.value;
+      const parsed = parseMcpServersJsonText(ui.text);
+      if (parsed.error) {
+        ui.error = parsed.error;
+        renderDrawer(backdropEl, state, callbacks);
+        return;
+      }
+      const current = Array.isArray(state.drawer?.form?.mcp_servers)
+        ? state.drawer.form.mcp_servers
+        : [];
+      const merged = mergeImportedMcpServers(current, parsed.items);
+      ui.open = false;
+      ui.text = '';
+      ui.error = '';
+      callbacks.onFormChange?.({ mcp_servers: merged }, { rerender: true });
+      return;
+    }
     if (btn.dataset.removeMcp !== undefined) {
       const idx = Number(btn.dataset.removeMcp);
       const current = Array.isArray(state.drawer?.form?.mcp_servers)
@@ -1116,6 +1230,16 @@ function mountDrawerShell(backdropEl) {
     }
     if (el.id === 'fPrompt') {
       callbacks.onFormChange?.({ system_prompt: el.value }, { rerender: false });
+      return;
+    }
+    if (el.dataset.el === 'mcp-json-input') {
+      const ui = getMcpImportUi(backdropEl, state.drawer);
+      ui.text = el.value;
+      if (ui.error) {
+        ui.error = '';
+        const errBox = backdropEl.querySelector('[data-el="mcp-json-error"]');
+        if (errBox) errBox.hidden = true;
+      }
       return;
     }
     if (el.dataset.mcpField) {
@@ -1177,6 +1301,7 @@ function mountDrawerShell(backdropEl) {
       return;
     }
     if (el.dataset.catalogRef) {
+      if (el.disabled) return;
       const sep = el.dataset.catalogRef.indexOf('::');
       if (sep > 0) {
         const source = el.dataset.catalogRef.slice(0, sep);
@@ -1253,6 +1378,7 @@ export function renderDrawer(backdropEl, state, callbacks = {}) {
 
   const drawer = state.drawer;
   if (!drawer) {
+    mcpImportUiByBackdrop.delete(backdropEl);
     backdropEl.classList.remove('open');
     return;
   }
@@ -1323,7 +1449,7 @@ export function renderDrawer(backdropEl, state, callbacks = {}) {
           ? `在「${drawer.projectName}」下新建 Agent`
           : '新建常驻 Agent';
     subtitle = drawer.lockCwd && drawer.form?.cwd ? `已绑定项目目录：${drawer.form.cwd}` : '';
-    bodyEl.innerHTML = renderEntityFormBody(state);
+    bodyEl.innerHTML = renderEntityFormBody(state, getMcpImportUi(backdropEl, drawer));
     footerEl.innerHTML = `
       <button class="btn btn-outline btn-sm" data-action="close-drawer" type="button" ${submitting ? 'disabled' : ''}>取消</button>
       <button class="btn btn-primary btn-sm" data-action="submit-form" type="button" ${submitting ? 'disabled' : ''}>${esc(submitLabel)}</button>

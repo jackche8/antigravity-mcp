@@ -1,8 +1,9 @@
-"""Read-only 3-source MCP server catalog discovery and secret-safe resolution."""
+"""Read-only 5-file MCP server catalog discovery, anti-recursion guard, and JSON normalization."""
 
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,6 +26,65 @@ SOURCE_PRECEDENCE: tuple[McpCatalogSource, ...] = (
     McpCatalogSource.GLOBAL,
 )
 
+_SELF_HUB_NAMES: frozenset[str] = frozenset(
+    {"agy-hub", "agy-mcp", "antigravity-agent-hub"}
+)
+_SELF_HUB_DIRECT_TOKENS: frozenset[str] = frozenset({"agy-mcp", "agy_hub.mcp_bridge"})
+_HTTP_TYPE_ALIASES: frozenset[str] = frozenset({"http", "streamable-http", "sse"})
+
+
+def _normalize_hub_name(name: str) -> str:
+    return re.sub(r"[\s_]+", "-", name.strip().lower())
+
+
+def _token_basename_lower(token: str) -> str:
+    posix = token.strip().replace("\\", "/").lower()
+    return posix.rsplit("/", 1)[-1]
+
+
+def is_self_hub_mcp_server(
+    name: str,
+    command: str | None = None,
+    args: Sequence[str] = (),
+) -> bool:
+    """Detect self-referencing agy-hub / agy-mcp servers to prevent recursive subagent spawning."""
+    if _normalize_hub_name(name) in _SELF_HUB_NAMES:
+        return True
+
+    tokens: list[str] = []
+    if command and command.strip():
+        tokens.append(command.strip())
+    for arg in args:
+        if isinstance(arg, str) and arg.strip():
+            tokens.append(arg.strip())
+
+    for tok in tokens:
+        posix_lower = tok.replace("\\", "/").lower()
+        base = posix_lower.rsplit("/", 1)[-1]
+        if base in _SELF_HUB_DIRECT_TOKENS or "agy_hub/mcp_bridge" in posix_lower:
+            return True
+
+    for i, tok_i in enumerate(tokens):
+        base_i = _token_basename_lower(tok_i)
+        low_i = tok_i.lower()
+        if base_i == "agy-agent" or low_i == "agy_hub.cli":
+            for tok_j in tokens[i + 1 :]:
+                if tok_j.lower() == "mcp":
+                    return True
+    return False
+
+
+def assert_no_self_hub_mcp_servers(servers: Sequence[McpServerConfig]) -> None:
+    """Fail closed with RECURSIVE_MCP_FORBIDDEN if any server references agy-hub / agy-mcp."""
+    for srv in servers:
+        if is_self_hub_mcp_server(srv.name, srv.command, srv.args):
+            raise AgyValidationError(
+                "RECURSIVE_MCP_FORBIDDEN",
+                f"Mounting self-referencing MCP server '{srv.name}' is forbidden to prevent "
+                "recursive subagent spawning.",
+                details={"server_name": srv.name},
+            )
+
 
 @dataclass(frozen=True)
 class InternalCatalogEntry:
@@ -33,6 +93,12 @@ class InternalCatalogEntry:
     source: McpCatalogSource
     source_path: str
     server: McpServerConfig
+
+    @property
+    def blocked_reason(self) -> str | None:
+        if is_self_hub_mcp_server(self.server.name, self.server.command, self.server.args):
+            return "RECURSIVE_MCP_FORBIDDEN"
+        return None
 
     def to_public(self) -> McpCatalogEntry:
         return McpCatalogEntry(
@@ -47,6 +113,7 @@ class InternalCatalogEntry:
             enabled=self.server.enabled,
             env_keys=self.server.env_keys,
             header_keys=self.server.header_keys,
+            blocked_reason=self.blocked_reason,
         )
 
 
@@ -140,6 +207,16 @@ def find_project_agy_mcp_configs(cwd: Path) -> list[Path]:
     return configs
 
 
+def find_project_gemini_settings(cwd: Path) -> list[Path]:
+    """Find .gemini/settings.json from cwd up to .git root (kept separate from CASE D files)."""
+    configs: list[Path] = []
+    for directory in _walk_up_to_git_root(cwd):
+        candidate = directory / ".gemini" / "settings.json"
+        if candidate.is_file():
+            configs.append(candidate)
+    return configs
+
+
 def _extract_server_map(
     raw_obj: Any,
     *,
@@ -176,7 +253,7 @@ def _normalize_server_entry(
     raw_url = raw.get("url") or raw.get("serverUrl")
     raw_type = str(raw.get("type") or "").strip().lower()
 
-    if raw_url or raw_type == "http":
+    if raw_url or raw_type in _HTTP_TYPE_ALIASES:
         url_str = str(raw_url or "").strip()
         if not url_str:
             warnings.append(f"Skipped HTTP server '{name}' in {path}: missing 'url'")
@@ -287,6 +364,16 @@ def discover_mcp_catalog_internal(
                     warnings=warnings,
                 )
             )
+        for gem_cfg in find_project_gemini_settings(resolved_cwd):
+            _add(
+                _load_mcp_config_file(
+                    gem_cfg,
+                    source=McpCatalogSource.PROJECT_AGY,
+                    allow_flat=False,
+                    allow_jsonc=True,
+                    warnings=warnings,
+                )
+            )
         _add(
             _load_mcp_config_file(
                 resolved_cwd / ".mcp.json",
@@ -300,6 +387,15 @@ def discover_mcp_catalog_internal(
     _add(
         _load_mcp_config_file(
             global_gemini_dir / "config" / "mcp_config.json",
+            source=McpCatalogSource.GLOBAL,
+            allow_flat=False,
+            allow_jsonc=True,
+            warnings=warnings,
+        )
+    )
+    _add(
+        _load_mcp_config_file(
+            global_gemini_dir / "settings.json",
             source=McpCatalogSource.GLOBAL,
             allow_flat=False,
             allow_jsonc=True,
@@ -339,14 +435,33 @@ def resolve_mcp_server_names(
 
     for raw_name in names:
         name = raw_name.strip()
-        matched: McpCatalogRef | None = None
+        if is_self_hub_mcp_server(name):
+            raise AgyValidationError(
+                "RECURSIVE_MCP_FORBIDDEN",
+                f"Mounting self-referencing MCP server '{name}' is forbidden to prevent "
+                "recursive subagent spawning.",
+                details={"server_name": name},
+            )
+        matched_entry: InternalCatalogEntry | None = None
         for source in SOURCE_PRECEDENCE:
-            if (name, source) in by_name_and_source:
-                matched = McpCatalogRef(name=name, source=source)
+            candidate = by_name_and_source.get((name, source))
+            if candidate is not None:
+                matched_entry = candidate
                 break
-        if matched is None:
+        if matched_entry is None:
             unknown.append(raw_name)
         else:
+            if matched_entry.blocked_reason is not None:
+                raise AgyValidationError(
+                    "RECURSIVE_MCP_FORBIDDEN",
+                    f"Mounting self-referencing MCP server '{matched_entry.server.name}' is "
+                    "forbidden to prevent recursive subagent spawning.",
+                    details={
+                        "server_name": matched_entry.server.name,
+                        "source": matched_entry.source.value,
+                    },
+                )
+            matched = McpCatalogRef(name=name, source=matched_entry.source)
             key = (matched.name, matched.source)
             if key not in seen_refs:
                 seen_refs.add(key)
@@ -354,9 +469,15 @@ def resolve_mcp_server_names(
 
     if unknown:
         available = [
-            {"name": e.server.name, "source": e.source.value} for e in catalog.entries
+            {"name": e.server.name, "source": e.source.value}
+            for e in catalog.entries
+            if e.blocked_reason is None
         ]
-        avail_str = ", ".join(f"{e.server.name}({e.source.value})" for e in catalog.entries)
+        avail_str = ", ".join(
+            f"{e.server.name}({e.source.value})"
+            for e in catalog.entries
+            if e.blocked_reason is None
+        )
         raise AgyValidationError(
             "UNKNOWN_MCP_SERVER",
             f"Unknown MCP server name(s): {', '.join(unknown)}. "
@@ -374,6 +495,14 @@ def resolve_catalog_refs_for_profile(
     """Resolve persisted catalog refs directly from disk (with live env/headers) or fail-closed."""
     if not refs:
         return []
+    for ref in refs:
+        if is_self_hub_mcp_server(ref.name):
+            raise AgyValidationError(
+                "RECURSIVE_MCP_FORBIDDEN",
+                f"Mounting self-referencing MCP server '{ref.name}' is forbidden to prevent "
+                "recursive subagent spawning.",
+                details={"server_name": ref.name, "source": ref.source.value},
+            )
     catalog = discover_mcp_catalog_internal(global_gemini_dir, cwd)
     lookup = {(entry.server.name, entry.source): entry.server for entry in catalog.entries}
 
@@ -393,7 +522,203 @@ def resolve_catalog_refs_for_profile(
             f"Referenced catalog MCP server(s) missing on disk for cwd '{cwd}': {missing_desc}",
             details={"missing_refs": missing, "cwd": str(cwd)},
         )
+    assert_no_self_hub_mcp_servers(resolved)
     return resolved
+
+
+def _normalize_input_entry(name: str, raw: Any) -> dict[str, Any]:
+    clean_name = name.strip()
+    if not clean_name:
+        raise AgyValidationError(
+            "INVALID_MCP_CONFIG",
+            "MCP server name must not be empty.",
+        )
+    if not isinstance(raw, dict):
+        raise AgyValidationError(
+            "INVALID_MCP_CONFIG",
+            f"MCP server '{clean_name}' definition must be a JSON object.",
+            details={"server_name": clean_name},
+        )
+
+    if "enabled" in raw and raw["enabled"] is not None:
+        enabled = bool(raw["enabled"])
+    elif "disabled" in raw:
+        enabled = not bool(raw["disabled"])
+    else:
+        enabled = True
+
+    raw_url = raw.get("url") if raw.get("url") is not None else raw.get("serverUrl")
+    raw_transport = str(raw.get("transport") or "").strip().lower()
+    raw_type = str(raw.get("type") or "").strip().lower()
+
+    if raw_transport and raw_transport not in {"stdio", "http"}:
+        raise AgyValidationError(
+            "INVALID_MCP_CONFIG",
+            f"MCP server '{clean_name}' has unsupported transport '{raw_transport}'.",
+            details={"server_name": clean_name, "transport": raw_transport},
+        )
+
+    is_http = (
+        raw_transport == "http"
+        or raw_type in _HTTP_TYPE_ALIASES
+        or (not raw_transport and raw_url is not None and str(raw_url).strip() != "")
+    )
+    if is_http:
+        url = str(raw_url or "").strip()
+        if not url or not (url.startswith("http://") or url.startswith("https://")):
+            raise AgyValidationError(
+                "INVALID_MCP_CONFIG",
+                f"HTTP MCP server '{clean_name}' requires a valid http:// or https:// 'url'.",
+                details={"server_name": clean_name},
+            )
+        out: dict[str, Any] = {
+            "name": clean_name,
+            "transport": "http",
+            "url": url,
+            "enabled": enabled,
+        }
+        if "headers" in raw and raw["headers"] is not None:
+            raw_headers = raw["headers"]
+            if not isinstance(raw_headers, dict):
+                raise AgyValidationError(
+                    "INVALID_MCP_CONFIG",
+                    f"MCP server '{clean_name}' 'headers' must be a JSON object.",
+                    details={"server_name": clean_name},
+                )
+            out["headers"] = {str(k): str(v) for k, v in raw_headers.items()}
+        return out
+
+    command = str(raw.get("command") or "").strip()
+    if not command:
+        raise AgyValidationError(
+            "INVALID_MCP_CONFIG",
+            f"stdio MCP server '{clean_name}' requires a non-empty 'command'.",
+            details={"server_name": clean_name},
+        )
+    raw_args = raw.get("args")
+    if raw_args is None:
+        args: list[str] = []
+    elif isinstance(raw_args, list):
+        args = [str(a) for a in raw_args]
+    else:
+        raise AgyValidationError(
+            "INVALID_MCP_CONFIG",
+            f"MCP server '{clean_name}' 'args' must be a list of strings.",
+            details={"server_name": clean_name},
+        )
+    out = {
+        "name": clean_name,
+        "transport": "stdio",
+        "command": command,
+        "args": args,
+        "enabled": enabled,
+    }
+    raw_cwd = raw.get("cwd")
+    if isinstance(raw_cwd, str) and raw_cwd.strip():
+        out["cwd"] = raw_cwd.strip()
+    elif raw_cwd is not None and not isinstance(raw_cwd, str):
+        raise AgyValidationError(
+            "INVALID_MCP_CONFIG",
+            f"MCP server '{clean_name}' 'cwd' must be a string.",
+            details={"server_name": clean_name},
+        )
+    if "env" in raw and raw["env"] is not None:
+        raw_env = raw["env"]
+        if not isinstance(raw_env, dict):
+            raise AgyValidationError(
+                "INVALID_MCP_CONFIG",
+                f"MCP server '{clean_name}' 'env' must be a JSON object.",
+                details={"server_name": clean_name},
+            )
+        out["env"] = {str(k): str(v) for k, v in raw_env.items()}
+    return out
+
+
+def normalize_mcp_servers_payload(raw: Any) -> list[dict[str, Any]]:
+    """Normalize list / {mcpServers:{...}} / {name:{...}} / JSONC str into McpServerInput dicts.
+
+    Preserves omitted `env`/`headers` keys (so PATCH updates retain stored secrets), while
+    explicit `{}` stays `{}`. Fails loudly with `INVALID_MCP_CONFIG` on invalid input.
+    """
+    parsed: Any = raw
+    if isinstance(parsed, str):
+        if not parsed.strip():
+            raise AgyValidationError(
+                "INVALID_MCP_CONFIG",
+                "mcp_servers JSON string must not be empty.",
+            )
+        try:
+            parsed = json.loads(strip_jsonc_comments(parsed))
+        except json.JSONDecodeError as exc:
+            raise AgyValidationError(
+                "INVALID_MCP_CONFIG",
+                f"Invalid JSON in mcp_servers: {exc}",
+            ) from exc
+
+    if isinstance(parsed, dict):
+        if "mcpServers" in parsed:
+            servers_obj = parsed["mcpServers"]
+            if not isinstance(servers_obj, dict):
+                raise AgyValidationError(
+                    "INVALID_MCP_CONFIG",
+                    "'mcpServers' must be a JSON object mapping server names to configs.",
+                )
+            return [_normalize_input_entry(str(k), v) for k, v in servers_obj.items()]
+        if not parsed:
+            return []
+        if not all(isinstance(v, dict) for v in parsed.values()):
+            raise AgyValidationError(
+                "INVALID_MCP_CONFIG",
+                "Expected {'mcpServers': {...}} or {server_name: {...}} object for mcp_servers.",
+            )
+        return [_normalize_input_entry(str(k), v) for k, v in parsed.items()]
+
+    if isinstance(parsed, (list, tuple)):
+        out: list[dict[str, Any]] = []
+        for idx, item in enumerate(parsed):
+            if not isinstance(item, dict):
+                raise AgyValidationError(
+                    "INVALID_MCP_CONFIG",
+                    f"mcp_servers[{idx}] must be a JSON object.",
+                    details={"index": idx},
+                )
+            raw_name = item.get("name")
+            if not isinstance(raw_name, str) or not raw_name.strip():
+                raise AgyValidationError(
+                    "INVALID_MCP_CONFIG",
+                    f"mcp_servers[{idx}] requires a non-empty string 'name'.",
+                    details={"index": idx},
+                )
+            out.append(_normalize_input_entry(raw_name, item))
+        return out
+
+    raise AgyValidationError(
+        "INVALID_MCP_CONFIG",
+        f"Unsupported mcp_servers payload type '{type(parsed).__name__}'; "
+        "expected list, {'mcpServers': {...}} object, or JSON string.",
+    )
+
+
+def parse_mcp_servers_json(raw: Any) -> tuple[McpServerConfig, ...]:
+    """Parse standard mcpServers JSON/dict/list into immutable McpServerConfig instances."""
+    normalized = normalize_mcp_servers_payload(raw)
+    configs: list[McpServerConfig] = []
+    for item in normalized:
+        transport = McpTransport(item["transport"])
+        configs.append(
+            McpServerConfig(
+                name=item["name"],
+                transport=transport,
+                command=item.get("command"),
+                args=tuple(item.get("args") or ()),
+                env=dict(item.get("env") or {}),
+                cwd=item.get("cwd"),
+                url=item.get("url"),
+                headers=dict(item.get("headers") or {}),
+                enabled=bool(item.get("enabled", True)),
+            )
+        )
+    return tuple(configs)
 
 
 def dedupe_catalog_refs(refs: Sequence[McpCatalogRef]) -> list[McpCatalogRef]:

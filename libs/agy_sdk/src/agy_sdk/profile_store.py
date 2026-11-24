@@ -13,7 +13,9 @@ from typing import Any
 from agy_sdk.catalog import validate_builtin_tools
 from agy_sdk.errors import AgyValidationError
 from agy_sdk.mcp_catalog import (
+    assert_no_self_hub_mcp_servers,
     discover_mcp_catalog_internal,
+    is_self_hub_mcp_server,
     list_workspace_agy_server_names,
     resolve_catalog_refs_for_profile,
 )
@@ -140,19 +142,28 @@ class ProfileStore:
 
         validated_tools = validate_builtin_tools(tools)
 
-        # Resolve catalog_refs FIRST (fail-closed before modifying profile directory).
+        # Resolve catalog_refs & reject self-referencing MCP servers FIRST (fail-closed before I/O).
         resolved_catalog_servers = resolve_catalog_refs_for_profile(
             catalog_refs, self._global_gemini_dir, resolved_cwd
         )
+        assert_no_self_hub_mcp_servers(resolved_catalog_servers)
+        assert_no_self_hub_mcp_servers(mcp_servers)
 
         # Compute effective enabled MCP server map.
         effective_servers: dict[str, McpServerConfig] = {}
         if inherit_mcp:
             discovered = discover_mcp_catalog_internal(self._global_gemini_dir, resolved_cwd)
-            # Load global first, then project_agy so workspace definitions override global.
+            # Load global first, then project_agy so workspace definitions override global,
+            # while skipping self-referencing agy-hub/agy-mcp entries to prevent recursion.
             for src in (McpCatalogSource.GLOBAL, McpCatalogSource.PROJECT_AGY):
                 for entry in discovered.entries:
-                    if entry.source == src and entry.server.enabled:
+                    if (
+                        entry.source == src
+                        and entry.server.enabled
+                        and not is_self_hub_mcp_server(
+                            entry.server.name, entry.server.command, entry.server.args
+                        )
+                    ):
                         effective_servers[entry.server.name] = entry.server
 
         # Explicitly selected catalog_refs are mounted unconditionally even if disabled globally.
@@ -187,23 +198,23 @@ class ProfileStore:
         if not migrated_marker.exists():
             migrated_marker.write_text("", encoding="utf-8")
 
-        # CASE D_disabled_override isolation:
-        # - 0 enabled servers & inherit_mcp=False => inheritMcp: false strips call_mcp_tool.
-        # - >=1 enabled server (or inherit_mcp=True) => inheritMcp: true + explicit mcp_config.json;
-        #   when inherit_mcp=False, shadow-disable every unselected server from workspace
-        #   .agents/.agent/mcp_config.json (cwd up to .git root) so agy never leaks project MCPs.
+        # CASE D_disabled_override isolation + anti-recursion physical shield:
+        # - 0 effective enabled servers => inheritMcp: false strips call_mcp_tool completely.
+        # - >=1 effective enabled server => inheritMcp: true + explicit mcp_config.json, AND
+        #   shadow-disable every workspace .agents/.agent server not in effective_servers
+        #   (covers unselected servers when inherit_mcp=False AND skipped self-hub servers
+        #   when inherit_mcp=True).
         mcp_payload: dict[str, Any] = {}
-        if not inherit_mcp and not effective_servers:
+        if not effective_servers:
             frontmatter_inherit_mcp = False
         else:
             frontmatter_inherit_mcp = True
             for srv_name, srv_spec in effective_servers.items():
                 mcp_payload[srv_name] = _serialize_mcp_server(srv_spec)
-            if not inherit_mcp:
-                workspace_agy_names = list_workspace_agy_server_names(resolved_cwd)
-                for ws_name in sorted(workspace_agy_names):
-                    if ws_name not in effective_servers:
-                        mcp_payload[ws_name] = dict(_SHADOW_DISABLED_ENTRY)
+            workspace_agy_names = list_workspace_agy_server_names(resolved_cwd)
+            for ws_name in sorted(workspace_agy_names):
+                if ws_name not in effective_servers:
+                    mcp_payload[ws_name] = dict(_SHADOW_DISABLED_ENTRY)
 
         _atomic_write_text(
             cfg_dir / "mcp_config.json",

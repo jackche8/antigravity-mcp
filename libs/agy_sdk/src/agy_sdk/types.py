@@ -88,11 +88,12 @@ class McpCatalogEntry:
     enabled: bool = True
     env_keys: tuple[str, ...] = ()
     header_keys: tuple[str, ...] = ()
+    blocked_reason: str | None = None
 
 
 @dataclass(frozen=True)
 class McpCatalogResult:
-    """Public redacted 3-source MCP discovery result."""
+    """Public redacted 5-file / 3-source MCP discovery result."""
 
     cwd: str | None
     items: tuple[McpCatalogEntry, ...] = ()

@@ -184,8 +184,9 @@ def create_app(
     async def _handle_unexpected_error(_request: Request, exc: Exception) -> JSONResponse:
         return _error_response(500, "INTERNAL_ERROR", str(exc))
 
-    # Mount all API routers (single registration source)
+    # Mount all API & page routers (single registration source)
     app.include_router(routes_meta.router)
+    app.include_router(routes_meta.page_router)
     app.include_router(routes_projects.router)
     app.include_router(routes_agents.router)
     app.include_router(routes_sessions.router)

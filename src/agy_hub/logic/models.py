@@ -9,8 +9,11 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from agy_sdk.mcp_catalog import normalize_mcp_servers_payload
+
 MAX_WAIT_TIMEOUT_SEC = 3600.0
 MIN_WAIT_TIMEOUT_SEC = 1.0
+ToolProfileName = Literal["pure_chat", "read_only", "full_coder"]
 
 
 class Origin(StrEnum):
@@ -150,6 +153,13 @@ class MetaResponse(BaseModel):
     known_projects: list[str]
 
 
+class HelpResponse(BaseModel):
+    title: str
+    markdown: str
+    tool_count: int
+    hub_url: str
+
+
 # ---------------------------------------------------------------------------
 # MCP Server & Catalog Schemas (Universal Secret Redaction on Public Outputs)
 # ---------------------------------------------------------------------------
@@ -184,6 +194,7 @@ class McpCatalogItem(BaseModel):
     enabled: bool = True
     env_keys: list[str] = Field(default_factory=list)
     header_keys: list[str] = Field(default_factory=list)
+    blocked_reason: str | None = None
 
 
 class McpCatalogResponse(BaseModel):
@@ -391,6 +402,7 @@ class AgentSummary(BaseModel):
     created_at: str
     last_activity_at: str
     created_by: Origin
+    last_called_by: Origin | None = None
     token_usage: TokenUsage = Field(default_factory=TokenUsage)
 
 
@@ -441,6 +453,27 @@ class HubEvent(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+def _coerce_mcp_servers_optional(value: object) -> object:
+    """Normalize standard mcpServers dict/JSON/list payloads while preserving None & PATCH omits."""
+    if value is None:
+        return None
+    if isinstance(value, list) and all(isinstance(item, McpServerInput) for item in value):
+        return value
+    if isinstance(value, list):
+        raw_items: list[Any] = [
+            item.model_dump(exclude_none=True) if isinstance(item, McpServerInput) else item
+            for item in value
+        ]
+        return normalize_mcp_servers_payload(raw_items)
+    return normalize_mcp_servers_payload(value)
+
+
+def _coerce_mcp_servers_list(value: object) -> object:
+    if value is None:
+        return []
+    return _coerce_mcp_servers_optional(value)
+
+
 class CreateAgentRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -451,12 +484,18 @@ class CreateAgentRequest(BaseModel):
     model: str | None = None
     system_prompt: str | None = None
     exclude_default_components: bool | None = None
+    tool_profile: ToolProfileName | None = None
     tools: list[str] | None = None
     inherit_mcp: bool | None = None
     catalog_refs: list[McpCatalogRef] | None = None
     mcp_servers: list[McpServerInput] | None = None
     mcp_server_names: list[str] | None = None
     created_by: Origin = Origin.HUMAN
+
+    @field_validator("mcp_servers", mode="before")
+    @classmethod
+    def _normalize_mcp_servers(cls, v: object) -> object:
+        return _coerce_mcp_servers_optional(v)
 
     @field_validator("cwd", mode="before")
     @classmethod
@@ -497,11 +536,17 @@ class UpdateAgentRequest(BaseModel):
     model: str | None = None
     system_prompt: str | None = None
     exclude_default_components: bool | None = None
+    tool_profile: ToolProfileName | None = None
     tools: list[str] | None = None
     inherit_mcp: bool | None = None
     catalog_refs: list[McpCatalogRef] | None = None
     mcp_servers: list[McpServerInput] | None = None
     mcp_server_names: list[str] | None = None
+
+    @field_validator("mcp_servers", mode="before")
+    @classmethod
+    def _normalize_mcp_servers(cls, v: object) -> object:
+        return _coerce_mcp_servers_optional(v)
 
     @field_validator("name")
     @classmethod
@@ -563,6 +608,7 @@ class CreatePresetRequest(BaseModel):
     model: str | None = None
     system_prompt: str = ""
     exclude_default_components: bool = True
+    tool_profile: ToolProfileName | None = None
     tools: list[str] | None = None
     inherit_mcp: bool = False
     catalog_refs: list[McpCatalogRef] = Field(default_factory=list)
@@ -570,6 +616,11 @@ class CreatePresetRequest(BaseModel):
     mcp_server_names: list[str] | None = None
     cwd: str | None = None
     created_by: Origin = Origin.HUMAN
+
+    @field_validator("mcp_servers", mode="before")
+    @classmethod
+    def _normalize_mcp_servers(cls, v: object) -> object:
+        return _coerce_mcp_servers_list(v)
 
     @field_validator("name")
     @classmethod
@@ -588,12 +639,18 @@ class UpdatePresetRequest(BaseModel):
     model: str | None = None
     system_prompt: str | None = None
     exclude_default_components: bool | None = None
+    tool_profile: ToolProfileName | None = None
     tools: list[str] | None = None
     inherit_mcp: bool | None = None
     catalog_refs: list[McpCatalogRef] | None = None
     mcp_servers: list[McpServerInput] | None = None
     mcp_server_names: list[str] | None = None
     cwd: str | None = None
+
+    @field_validator("mcp_servers", mode="before")
+    @classmethod
+    def _normalize_mcp_servers(cls, v: object) -> object:
+        return _coerce_mcp_servers_optional(v)
 
     @field_validator("name")
     @classmethod

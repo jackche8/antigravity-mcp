@@ -61,6 +61,12 @@ SELECT
     a.created_at,
     a.last_activity_at,
     a.created_by,
+    (
+        SELECT t.source FROM turns t
+        WHERE t.agent_id = a.agent_id
+        ORDER BY t.rowid DESC
+        LIMIT 1
+    ) AS last_called_by,
     COALESCE(s.token_usage_json, '{}') AS session_token_usage_json
 FROM agents a
 LEFT JOIN sessions s ON a.active_session_id = s.session_id
@@ -215,6 +221,7 @@ def _row_to_agent_with_secrets(row: sqlite3.Row) -> AgentRecordWithSecrets:
         created_at=row["created_at"],
         last_activity_at=row["last_activity_at"],
         created_by=Origin(row["created_by"]),
+        last_called_by=Origin(row["last_called_by"]) if row["last_called_by"] else None,
         token_usage=TokenUsage.model_validate_json(row["session_token_usage_json"]),
     )
     return AgentRecordWithSecrets(summary=summary, stored_mcp_servers=stored)

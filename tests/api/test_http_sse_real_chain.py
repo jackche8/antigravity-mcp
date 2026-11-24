@@ -191,6 +191,7 @@ def test_route_mount_table_and_endpoint_signatures(tmp_path: Path) -> None:
         ("GET", "/api/mcp-catalog"),
         ("GET", "/api/usage"),
         ("GET", "/api/models"),
+        ("GET", "/api/help"),
         ("GET", "/api/events"),
         ("GET", "/api/projects"),
         ("POST", "/api/projects"),
@@ -221,6 +222,7 @@ def test_route_mount_table_and_endpoint_signatures(tmp_path: Path) -> None:
         ("PATCH", "/api/presets/{preset_id}"),
         ("DELETE", "/api/presets/{preset_id}"),
         ("GET", "/"),
+        ("GET", "/help"),
         ("GET", "/static/{asset_path:path}"),
     }
     assert expected <= mounted
@@ -746,3 +748,97 @@ async def test_v2_projects_fs_sessions_uploads_usage_models_real_chain(tmp_path:
     ) as (base_url_f, _, _), httpx.AsyncClient(base_url=base_url_f) as c_f:
         r_fail = await c_f.get("/api/usage")
         assert r_fail.status_code == 502 and r_fail.json()["error"]["code"] == "USAGE_QUERY_FAILED"
+
+
+async def test_help_routes_tool_profile_standard_mcp_json_anti_recursion_and_last_called_by(
+    tmp_path: Path,
+) -> None:
+    """Real HTTP verification for /help, /api/help, tool_profile, JSON MCP, and anti-recursion."""
+    async with (
+        _live_server(tmp_path / "help_and_mcp") as (base_url, proj, _apps),
+        httpx.AsyncClient(base_url=base_url) as client,
+    ):
+        # 1. Single-source /api/help + /help HTML vs ?format=md vs Accept: text/markdown
+        r_api = await client.get("/api/help")
+        assert r_api.status_code == 200
+        api_help = r_api.json()
+        assert api_help["tool_count"] == 18
+        assert "RECURSIVE_MCP_FORBIDDEN" in api_help["markdown"]
+        assert "agent_list" in api_help["markdown"]
+
+        r_html = await client.get("/help")
+        assert r_html.status_code == 200
+        assert "text/html" in r_html.headers["content-type"]
+        assert "/static/styles/theme.css" in r_html.text
+        assert "Antigravity Agent Hub" in r_html.text
+
+        r_md_q = await client.get("/help", params={"format": "md"})
+        assert r_md_q.status_code == 200
+        assert "text/markdown" in r_md_q.headers["content-type"]
+        assert r_md_q.text == api_help["markdown"]
+
+        r_md_hdr = await client.get("/help", headers={"Accept": "text/markdown"})
+        assert r_md_hdr.status_code == 200
+        assert "text/markdown" in r_md_hdr.headers["content-type"]
+        assert r_md_hdr.text == api_help["markdown"]
+
+        # 2. POST /api/agents with tool_profile + standard {"mcpServers":{...}} JSON string
+        r_ag = await client.post(
+            "/api/agents",
+            json={
+                "name": "HTTP Profile & JSON MCP",
+                "cwd": str(proj),
+                "tool_profile": "full_coder",
+                "mcp_servers": (
+                    '{"mcpServers": {"my_http": {"serverUrl": "http://127.0.0.1:4102/mcp"}}}'
+                ),
+            },
+        )
+        assert r_ag.status_code == 201, r_ag.text
+        ag = r_ag.json()
+        aid = ag["agent_id"]
+        assert len(ag["tools"]) == 6
+        assert ag["mcp_servers"][0]["name"] == "my_http"
+        assert ag["mcp_servers"][0]["transport"] == "http"
+        assert ag["last_called_by"] is None
+
+        # Send a CLI turn -> last_called_by updates to 'cli'; trailing-slash cwd filter matches!
+        r_send = await client.post(
+            f"/api/agents/{aid}/send",
+            json={"prompt": "ping last caller", "source": "cli", "wait": True},
+        )
+        assert r_send.status_code == 200
+        r_list = await client.get("/api/agents", params={"cwd": f"{proj}/"})
+        assert r_list.status_code == 200
+        assert r_list.json()["total"] == 1
+        assert r_list.json()["items"][0]["last_called_by"] == "cli"
+
+        # 3. Malformed / blank mcp_servers -> HTTP 400 INVALID_MCP_CONFIG (unified envelope)
+        r_bad_json = await client.post(
+            "/api/agents", json={"cwd": str(proj), "mcp_servers": ""}
+        )
+        assert r_bad_json.status_code == 400
+        assert r_bad_json.json()["error"]["code"] == "INVALID_MCP_CONFIG"
+
+        # 4. Self-referencing agy-hub / agy-mcp -> HTTP 400 RECURSIVE_MCP_FORBIDDEN
+        r_rec_ag = await client.post(
+            "/api/agents",
+            json={
+                "cwd": str(proj),
+                "mcp_servers": {
+                    "mcpServers": {"loop": {"command": "uv", "args": ["run", "agy-agent", "mcp"]}}
+                },
+            },
+        )
+        assert r_rec_ag.status_code == 400
+        assert r_rec_ag.json()["error"]["code"] == "RECURSIVE_MCP_FORBIDDEN"
+
+        r_rec_preset = await client.post(
+            "/api/presets",
+            json={
+                "name": "Bad Loop Preset",
+                "mcp_servers": {"agy-hub": {"command": "agy-mcp"}},
+            },
+        )
+        assert r_rec_preset.status_code == 400
+        assert r_rec_preset.json()["error"]["code"] == "RECURSIVE_MCP_FORBIDDEN"

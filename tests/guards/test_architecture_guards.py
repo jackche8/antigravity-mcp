@@ -79,7 +79,7 @@ def test_layer_import_direction_and_single_source_daemon() -> None:
     cli_file = SRC_ROOT / "cli.py"
 
     # Non-vacuous scan guard
-    assert len(logic_files) >= 9
+    assert len(logic_files) >= 10
     assert len(biz_files) >= 5
     assert len(mcp_files) >= 1
     assert cli_file.is_file()
@@ -175,7 +175,11 @@ def test_all_router_modules_mounted_with_concrete_signatures() -> None:
 
     app = create_app()
     mounted = _iter_mounted_api_routes(app.routes)
-    assert len(mounted) >= 32
+    assert len(mounted) >= 38
+    mounted_paths = {full_path for full_path, _ in mounted}
+    assert {"/api/help", "/help"} <= mounted_paths, (
+        f"Missing required /help or /api/help routes; mounted={sorted(mounted_paths)}"
+    )
 
     mounted_modules = {route.endpoint.__module__ for _, route in mounted}
     for rf in router_files:
@@ -205,8 +209,8 @@ def test_frontend_pure_ui_isolation() -> None:
     assert ui_dir.is_dir(), "web/ui/ directory must exist"
 
     js_files = sorted(ui_dir.glob("*.js"))
-    assert len(js_files) >= 8, (
-        f"Expected >=8 pure UI JS modules under {ui_dir}, got {len(js_files)}"
+    assert len(js_files) >= 9, (
+        f"Expected >=9 pure UI JS modules under {ui_dir}, got {len(js_files)}"
     )
     for js_file in js_files:
         code = _strip_js_comments(js_file.read_text(encoding="utf-8"))

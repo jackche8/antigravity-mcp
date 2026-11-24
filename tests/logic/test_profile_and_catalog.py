@@ -12,11 +12,22 @@ import pytest
 from pydantic import ValidationError
 
 from agy_hub.config import HubConfig
+from agy_hub.logic.guide import (
+    HELP_TITLE,
+    MCP_TOOL_COUNT,
+    build_help_markdown,
+    build_mcp_instructions,
+    render_help_html,
+)
 from agy_hub.logic.models import (
+    CreateAgentRequest,
+    CreatePresetRequest,
     McpServerInput,
     McpServerStored,
     McpTransport,
     Origin,
+    UpdateAgentRequest,
+    UpdatePresetRequest,
     build_wait_command,
     merge_custom_mcp_secrets,
 )
@@ -511,3 +522,98 @@ def test_profile_store_zero_mcp_and_shadow_disable_isolation(tmp_path: Path) -> 
     with pytest.raises(AgyValidationError) as bad_id:
         store.profile_dir("../escape")
     assert bad_id.value.code == "INVALID_AGENT_ID"
+
+
+def test_models_tool_profile_standard_mcp_json_and_guide_single_source() -> None:
+    assert SDK_ERROR_STATUS_MAP["RECURSIVE_MCP_FORBIDDEN"] == 400
+    assert SDK_ERROR_STATUS_MAP["INVALID_MCP_CONFIG"] == 400
+
+    # Standard {"mcpServers": {...}} JSON string & dict on Agent/Preset requests
+    req_agent = CreateAgentRequest.model_validate(
+        {
+            "cwd": "/tmp/ws",
+            "tool_profile": "full_coder",
+            "mcp_servers": '{"mcpServers": {"ext": {"command": "uvx", "args": ["srv"]}}}',
+        }
+    )
+    assert req_agent.tool_profile == "full_coder"
+    assert req_agent.mcp_servers is not None and len(req_agent.mcp_servers) == 1
+    assert req_agent.mcp_servers[0].name == "ext"
+    assert req_agent.mcp_servers[0].env is None
+
+    # PATCH secret preservation via standard JSON format: omitted env -> None (keep); {} -> clear
+    patch_req = UpdateAgentRequest.model_validate(
+        {
+            "tool_profile": "pure_chat",
+            "mcp_servers": {
+                "mcpServers": {
+                    "keep_srv": {"command": "bin-a"},
+                    "clear_srv": {"command": "bin-b", "env": {}},
+                }
+            },
+        }
+    )
+    assert patch_req.tool_profile == "pure_chat"
+    assert patch_req.mcp_servers is not None
+    merged = merge_custom_mcp_secrets(
+        patch_req.mcp_servers,
+        [
+            McpServerStored(name="keep_srv", command="bin-a", env={"SECRET": "stay"}),
+            McpServerStored(name="clear_srv", command="bin-b", env={"SECRET": "gone"}),
+        ],
+    )
+    merged_map = {m.name: m for m in merged}
+    assert merged_map["keep_srv"].env == {"SECRET": "stay"}
+    assert merged_map["clear_srv"].env == {}
+
+    # Preset request supports tool_profile & flat mcpServers map; None keeps PATCH untouched
+    p_create = CreatePresetRequest.model_validate(
+        {
+            "name": "Coder Preset",
+            "tool_profile": "read_only",
+            "mcp_servers": {"api": {"url": "https://example.test/mcp"}},
+        }
+    )
+    assert p_create.tool_profile == "read_only"
+    assert p_create.mcp_servers[0].transport == McpTransport.HTTP
+    p_patch = UpdatePresetRequest.model_validate({"mcp_servers": None})
+    assert p_patch.mcp_servers is None
+
+    # Invalid JSON/blank string propagates AgyValidationError("INVALID_MCP_CONFIG") -> HTTP 400
+    with pytest.raises(AgyValidationError) as bad_mcp:
+        CreateAgentRequest.model_validate({"cwd": "/tmp/ws", "mcp_servers": ""})
+    assert bad_mcp.value.code == "INVALID_MCP_CONFIG"
+    assert sdk_error_to_hub_error(bad_mcp.value).status_code == 400
+
+    # Single-source guide.py: zero top-level agy_sdk import, dynamic metadata, safe HTML
+    guide_src = (
+        Path(__file__).resolve().parents[2] / "src" / "agy_hub" / "logic" / "guide.py"
+    ).read_text(encoding="utf-8")
+    assert "agy_sdk" not in guide_src.split('"""', 2)[-1] or "import agy_sdk" not in guide_src
+    assert MCP_TOOL_COUNT == 18
+
+    instr = build_mcp_instructions(hub_url="http://127.0.0.1:4319", default_model=DEFAULT_MODEL)
+    assert "agent_list()" in instr and "agy-agent wait" in instr and "help()" in instr
+
+    profiles_arg = {k: (v.label, v.tools) for k, v in TOOL_PROFILES.items()}
+    tools_arg = [(t.id, t.desc) for t in BUILTIN_TOOLS]
+    md = build_help_markdown(
+        hub_url="http://127.0.0.1:4319/",
+        default_model=DEFAULT_MODEL,
+        tool_profiles=profiles_arg,
+        builtin_tools=tools_arg,
+    )
+    assert HELP_TITLE in md
+    assert DEFAULT_MODEL in md
+    assert "RECURSIVE_MCP_FORBIDDEN" in md
+    assert "full_coder" in md and "read_file" in md
+
+    html_doc = render_help_html(
+        hub_url="http://127.0.0.1:4319/<script>",
+        default_model=DEFAULT_MODEL,
+        tool_profiles=profiles_arg,
+        builtin_tools=tools_arg,
+    )
+    assert "/static/styles/theme.css" in html_doc
+    assert "https://cdn" not in html_doc
+    assert "<script>" not in html_doc and "&lt;script&gt;" in html_doc

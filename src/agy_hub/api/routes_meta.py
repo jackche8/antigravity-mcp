@@ -9,12 +9,19 @@ from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated
 
-from fastapi import APIRouter, Query, Request
-from fastapi.responses import StreamingResponse
+from fastapi import APIRouter, Query, Request, Response
+from fastapi.responses import HTMLResponse, PlainTextResponse, StreamingResponse
 
+from agy_hub.logic.guide import (
+    HELP_TITLE,
+    MCP_TOOL_COUNT,
+    build_help_markdown,
+    render_help_html,
+)
 from agy_hub.logic.models import (
     AgentStatus,
     HealthResponse,
+    HelpResponse,
     HubEvent,
     McpCatalogResponse,
     MetaResponse,
@@ -39,11 +46,23 @@ if TYPE_CHECKING:
     from agy_hub.api.app import HubAppState
 
 router = APIRouter(prefix="/api", tags=["meta"])
+page_router = APIRouter(tags=["help"])
 
 
 def _state(request: Request) -> HubAppState:
     state: HubAppState = request.app.state.hub
     return state
+
+
+def _guide_args(
+    st: HubAppState,
+) -> tuple[str, str, dict[str, tuple[str, tuple[str, ...]]], list[tuple[str, str]]]:
+    return (
+        st.config.hub_url,
+        DEFAULT_MODEL,
+        {k: (v.label, v.tools) for k, v in TOOL_PROFILES.items()},
+        [(t.id, t.desc) for t in BUILTIN_TOOLS],
+    )
 
 
 def _format_sse(event: HubEvent) -> str:
@@ -149,6 +168,53 @@ async def get_models(
         models=[sdk_model_to_hub(m) for m in models],
         models_error=models_error,
         cached=cached,
+    )
+
+
+@router.get("/help", response_model=HelpResponse)
+async def get_help_api(request: Request) -> HelpResponse:
+    st = _state(request)
+    hub_url, default_model, profiles, tools = _guide_args(st)
+    markdown = build_help_markdown(
+        hub_url=hub_url,
+        default_model=default_model,
+        tool_profiles=profiles,
+        builtin_tools=tools,
+    )
+    return HelpResponse(
+        title=HELP_TITLE,
+        markdown=markdown,
+        tool_count=MCP_TOOL_COUNT,
+        hub_url=hub_url,
+    )
+
+
+@page_router.get("/help")
+async def get_help_page(
+    request: Request,
+    format: Annotated[str | None, Query()] = None,
+) -> Response:
+    st = _state(request)
+    hub_url, default_model, profiles, tools = _guide_args(st)
+    fmt = (format or "").strip().lower()
+    accept = (request.headers.get("accept") or "").lower()
+    if fmt in ("md", "markdown") or "text/markdown" in accept:
+        return PlainTextResponse(
+            build_help_markdown(
+                hub_url=hub_url,
+                default_model=default_model,
+                tool_profiles=profiles,
+                builtin_tools=tools,
+            ),
+            media_type="text/markdown; charset=utf-8",
+        )
+    return HTMLResponse(
+        render_help_html(
+            hub_url=hub_url,
+            default_model=default_model,
+            tool_profiles=profiles,
+            builtin_tools=tools,
+        )
     )
 
 

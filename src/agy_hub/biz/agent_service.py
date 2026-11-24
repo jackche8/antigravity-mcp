@@ -52,7 +52,12 @@ from agy_hub.logic.sdk_adapter import (
 from agy_hub.logic.sqlite_store import AgentRecordWithSecrets, SQLiteStore
 from agy_hub.logic.upload_store import UploadStore
 from agy_sdk.acp_client import AcpClient, parse_acp_update
-from agy_sdk.catalog import DEFAULT_AGENT_TOOLS, DEFAULT_MODEL, validate_builtin_tools
+from agy_sdk.catalog import (
+    DEFAULT_AGENT_TOOLS,
+    DEFAULT_MODEL,
+    TOOL_PROFILES,
+    validate_builtin_tools,
+)
 from agy_sdk.errors import AcpError, AcpProcessExitedError, AcpRpcError, AgySdkError
 from agy_sdk.mcp_catalog import dedupe_catalog_refs, resolve_mcp_server_names
 from agy_sdk.profile_store import ProfileStore
@@ -308,8 +313,13 @@ class AgentService:
         created_by: Origin | None = None,
         q: str | None = None,
     ) -> AgentListResponse:
+        normalized_cwd = str(Path(cwd).expanduser().resolve()) if cwd and cwd.strip() else None
         items = self._store.list_agents(
-            project_id=project_id, cwd=cwd, status=status, created_by=created_by, q=q
+            project_id=project_id,
+            cwd=normalized_cwd,
+            status=status,
+            created_by=created_by,
+            q=q,
         )
         return AgentListResponse(
             items=items, projects=self._store.list_known_projects(), total=len(items)
@@ -487,7 +497,11 @@ class AgentService:
         tools = validate_builtin_tools(
             req.tools
             if req.tools is not None
-            else (list(preset.tools) if preset else list(DEFAULT_AGENT_TOOLS))
+            else (
+                list(TOOL_PROFILES[req.tool_profile].tools)
+                if req.tool_profile is not None
+                else (list(preset.tools) if preset else list(DEFAULT_AGENT_TOOLS))
+            )
         )
         inherit_mcp = (
             req.inherit_mcp
@@ -612,8 +626,14 @@ class AgentService:
             system_prompt = (
                 req.system_prompt if req.system_prompt is not None else cur.system_prompt
             )
-            tools = (
-                validate_builtin_tools(req.tools) if req.tools is not None else list(cur.tools)
+            tools = validate_builtin_tools(
+                req.tools
+                if req.tools is not None
+                else (
+                    list(TOOL_PROFILES[req.tool_profile].tools)
+                    if req.tool_profile is not None
+                    else list(cur.tools)
+                )
             )
             inherit_mcp = req.inherit_mcp if req.inherit_mcp is not None else cur.inherit_mcp
 

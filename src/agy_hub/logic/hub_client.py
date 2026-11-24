@@ -17,6 +17,7 @@ from agy_hub.logic.models import (
     DeleteSessionResponse,
     EnsureProjectResponse,
     HealthResponse,
+    HelpResponse,
     HubError,
     McpCatalogResponse,
     MessagesResponse,
@@ -145,6 +146,9 @@ class HubClient:
 
     async def get_meta(self) -> MetaResponse:
         return MetaResponse.model_validate(await self._request_json("GET", "/api/meta"))
+
+    async def get_help(self) -> HelpResponse:
+        return HelpResponse.model_validate(await self._request_json("GET", "/api/help"))
 
     async def list_mcp_catalog(self, *, cwd: str | None = None) -> McpCatalogResponse:
         return McpCatalogResponse.model_validate(

@@ -114,6 +114,7 @@ def test_sqlite_store_fk_cascades_unique_presets_and_seed_once(tmp_path: Path) -
     assert "agent-secret-xyz" not in agent.model_dump_json()
     assert agent.project_id
     assert agent.active_session_id is not None
+    assert agent.last_called_by is None
     with_sec = store.get_agent_with_secrets("agt_1")
     assert with_sec is not None
     assert with_sec.stored_mcp_servers[0].env == {"API_KEY": "agent-secret-xyz"}
@@ -284,3 +285,45 @@ async def test_event_bus_persist_before_publish_dedup_replay_and_overflow(tmp_pa
     assert (await anext(stream_one)).seq == e_fresh.seq
     await stream_one.aclose()
     assert bus_one.subscriber_count == 0
+
+
+def test_sqlite_store_last_called_by_projection(tmp_path: Path) -> None:
+    """AgentSummary.last_called_by tracks latest turns.source with zero DB migration."""
+    store = SQLiteStore(tmp_path / "last_caller.db")
+    created = store.create_agent(
+        agent_id="agt_lc",
+        name="Caller Tracker",
+        cwd=str(tmp_path),
+        model=DEFAULT_MODEL,
+        preset_id=None,
+        preset_name="自定义",
+        exclude_default_components=True,
+        system_prompt="",
+        tools=["read_file"],
+        inherit_mcp=False,
+        catalog_refs=[],
+        mcp_servers=[],
+        created_by=Origin.HUMAN,
+        active_step="Ready",
+    )
+    assert created.last_called_by is None
+    assert created.active_session_id is not None
+
+    for idx, src in enumerate((Origin.MCP, Origin.HUMAN, Origin.CLI), start=1):
+        store.create_turn(
+            Turn(
+                turn_id=f"trn_{idx}",
+                agent_id="agt_lc",
+                session_id=created.active_session_id,
+                source=src,
+                status=TurnStatus.COMPLETED,
+                created_at=utc_now_iso(),
+                wait_command=build_wait_command("agt_lc", f"trn_{idx}"),
+                user_prompt=f"hello {src.value}",
+            )
+        )
+        refreshed = store.get_agent("agt_lc")
+        assert refreshed is not None
+        assert refreshed.last_called_by == src
+        listed = store.list_agents(cwd=str(tmp_path))
+        assert listed[0].last_called_by == src

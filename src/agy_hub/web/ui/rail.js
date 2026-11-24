@@ -146,6 +146,7 @@ function mountRailShell(container) {
             <span class="hub-dot" aria-hidden="true"></span>
             <span data-el="hub-status-text">在线</span>
           </span>
+          <a class="btn btn-ghost btn-xs rail-help-link" data-el="help-link" href="/help" target="_blank" rel="noopener">帮助</a>
           <button class="btn btn-outline btn-xs" data-action="open-presets" type="button" title="角色预设管理">
             <span>预设</span>
           </button>

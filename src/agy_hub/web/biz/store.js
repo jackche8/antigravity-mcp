@@ -550,6 +550,7 @@ export function createStore() {
         active_turn_id: turn.turn_id,
         elapsed_ms: 0,
         last_activity_at: turn.created_at,
+        ...(turn.source ? { last_called_by: turn.source } : {}),
       });
       if (
         state.selectedAgentDetail &&
@@ -901,6 +902,7 @@ export function createStore() {
             active_step: payload.active_step ?? '正在启动回合…',
             elapsed_ms: 0,
             last_activity_at: ev.timestamp || turn.created_at,
+            ...(turn.source ? { last_called_by: turn.source } : {}),
           });
           if (
             state.selectedAgentDetail &&

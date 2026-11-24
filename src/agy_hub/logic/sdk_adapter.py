@@ -52,6 +52,7 @@ SDK_ERROR_STATUS_MAP: dict[str, int] = {
     "UNKNOWN_MCP_SERVER": 400,
     "MCP_CATALOG_MISSING": 400,
     "INVALID_MCP_CONFIG": 400,
+    "RECURSIVE_MCP_FORBIDDEN": 400,
     "EMPTY_PROMPT": 400,
     "INVALID_MODEL": 400,
     "INVALID_SESSION_ID": 400,
@@ -102,6 +103,7 @@ def sdk_catalog_entry_to_hub(entry: SdkMcpCatalogEntry) -> McpCatalogItem:
         enabled=entry.enabled,
         env_keys=list(entry.env_keys),
         header_keys=list(entry.header_keys),
+        blocked_reason=entry.blocked_reason,
     )
 
 
