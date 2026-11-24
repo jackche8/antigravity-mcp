@@ -23,6 +23,7 @@ from agy_hub.logic.models import (
     RetryTurnRequest,
     SendMessageRequest,
     SendMessageResponse,
+    TraceMode,
     UpdateAgentRequest,
     UploadAttachmentResponse,
     WaitTurnResponse,
@@ -67,10 +68,15 @@ async def get_agent(
     request: Request,
     session_id: Annotated[str | None, Query()] = None,
     include_turns: Annotated[bool, Query()] = True,
-    turn_limit: Annotated[int, Query(ge=1, le=500)] = 50,
+    turn_limit: Annotated[int, Query(ge=1, le=500)] = 10,
+    trace_mode: Annotated[TraceMode, Query()] = TraceMode.SUMMARY,
 ) -> AgentDetail:
     return _state(request).agent_service.get_agent_detail(
-        agent_id, session_id=session_id, include_turns=include_turns, turn_limit=turn_limit
+        agent_id,
+        session_id=session_id,
+        include_turns=include_turns,
+        turn_limit=turn_limit,
+        trace_mode=trace_mode,
     )
 
 
@@ -135,17 +141,21 @@ async def get_messages(
     request: Request,
     session_id: Annotated[str | None, Query()] = None,
     turn_id: Annotated[str | None, Query()] = None,
+    before_turn_id: Annotated[str | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=500)] = 20,
     offset: Annotated[int, Query(ge=0)] = 0,
     include_trace: Annotated[bool, Query()] = True,
+    trace_mode: Annotated[TraceMode | None, Query()] = None,
 ) -> MessagesResponse:
     return _state(request).agent_service.get_messages(
         agent_id,
         session_id=session_id,
         turn_id=turn_id,
+        before_turn_id=before_turn_id,
         limit=limit,
         offset=offset,
         include_trace=include_trace,
+        trace_mode=trace_mode,
     )
 
 

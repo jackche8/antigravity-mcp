@@ -170,8 +170,12 @@ export const api = Object.freeze({
     return requestJson('/api/agents', { ...options, method: 'POST', body });
   },
 
-  getAgent(agentId, { session_id, include_turns = true, turn_limit = 50 } = {}, options) {
-    const query = buildQuery({ session_id, include_turns, turn_limit });
+  getAgent(
+    agentId,
+    { session_id, include_turns = true, turn_limit = 10, trace_mode = 'summary' } = {},
+    options,
+  ) {
+    const query = buildQuery({ session_id, include_turns, turn_limit, trace_mode });
     return requestJson(`/api/agents/${encodeURIComponent(agentId)}${query}`, options);
   },
 
@@ -237,8 +241,20 @@ export const api = Object.freeze({
     });
   },
 
-  getMessages(agentId, { session_id, turn_id, limit, offset, include_trace } = {}, options) {
-    const query = buildQuery({ session_id, turn_id, limit, offset, include_trace });
+  getMessages(
+    agentId,
+    { session_id, turn_id, before_turn_id, limit, offset, include_trace, trace_mode } = {},
+    options,
+  ) {
+    const query = buildQuery({
+      session_id,
+      turn_id,
+      before_turn_id,
+      limit,
+      offset,
+      include_trace,
+      trace_mode,
+    });
     return requestJson(`/api/agents/${encodeURIComponent(agentId)}/messages${query}`, options);
   },
 
@@ -283,11 +299,30 @@ export const api = Object.freeze({
     });
   },
 
-  activateSession(agentId, sessionId, options) {
+  activateSession(
+    agentId,
+    sessionId,
+    { turn_limit = 10, trace_mode = 'summary' } = {},
+    options,
+  ) {
+    const query = buildQuery({ turn_limit, trace_mode });
     return requestJson(
-      `/api/agents/${encodeURIComponent(agentId)}/sessions/${encodeURIComponent(sessionId)}/activate`,
+      `/api/agents/${encodeURIComponent(agentId)}/sessions/${encodeURIComponent(sessionId)}/activate${query}`,
       { ...options, method: 'POST' },
     );
+  },
+
+  compactSession(agentId, { focus, wait = false } = {}, options) {
+    const body = { wait: Boolean(wait) };
+    const cleanedFocus = String(focus || '').trim();
+    if (cleanedFocus) {
+      body.focus = cleanedFocus;
+    }
+    return requestJson(`/api/agents/${encodeURIComponent(agentId)}/compact`, {
+      ...options,
+      method: 'POST',
+      body,
+    });
   },
 
   deleteSession(agentId, sessionId, options) {

@@ -2,6 +2,13 @@
 
 from __future__ import annotations
 
+from agy_hub.logic.compact_prompt import (
+    FALLBACK_PROMPT_MAX_CHARS,
+    build_compact_prompt,
+    build_fallback_compact_prompt,
+    build_seeded_prompt,
+    estimate_tokens,
+)
 from agy_hub.logic.event_bus import (
     DEFAULT_SUBSCRIBER_QUEUE_SIZE,
     EventBus,
@@ -12,8 +19,10 @@ from agy_hub.logic.hub_client import HubClient
 from agy_hub.logic.migrations import (
     DEFAULT_SESSION_TITLE,
     SCHEMA_VERSION,
+    V2_SCHEMA_VERSION,
     derive_session_title,
     migrate_to_v2,
+    migrate_to_v3,
     normalize_cwd_for_migration,
 )
 from agy_hub.logic.models import (
@@ -25,6 +34,10 @@ from agy_hub.logic.models import (
     CancelAgentRequest,
     CancelAgentResponse,
     CloneAgentRequest,
+    CompactCheckpoint,
+    CompactSessionRequest,
+    CompactSessionResponse,
+    CompactStatus,
     CreateAgentRequest,
     CreatePresetRequest,
     CreateSessionRequest,
@@ -70,6 +83,7 @@ from agy_hub.logic.models import (
     ToolCallRecord,
     ToolCallStatus,
     ToolProfileOption,
+    TraceMode,
     Turn,
     TurnStatus,
     UpdateAgentRequest,
@@ -102,6 +116,15 @@ from agy_hub.logic.sqlite_store import (
     PresetRecordWithSecrets,
     SQLiteStore,
 )
+from agy_hub.logic.store_compacts import SessionCompactState, TurnPage
+from agy_hub.logic.trace_projection import (
+    project_thinking_block,
+    project_tool_call,
+    project_turn,
+    project_turns,
+    summarize_tool_call,
+    utf8_byte_size,
+)
 from agy_hub.logic.upload_store import (
     MAX_UPLOAD_BYTES,
     UPLOAD_CHUNK_BYTES,
@@ -120,6 +143,10 @@ __all__ = [
     "CancelAgentRequest",
     "CancelAgentResponse",
     "CloneAgentRequest",
+    "CompactCheckpoint",
+    "CompactSessionRequest",
+    "CompactSessionResponse",
+    "CompactStatus",
     "CreateAgentRequest",
     "CreatePresetRequest",
     "CreateSessionRequest",
@@ -136,6 +163,7 @@ __all__ = [
     "ErrorEnvelope",
     "EventBus",
     "EventSubscription",
+    "FALLBACK_PROMPT_MAX_CHARS",
     "FsDirEntry",
     "FsListResponse",
     "HealthResponse",
@@ -167,6 +195,7 @@ __all__ = [
     "SQLiteStore",
     "SendMessageRequest",
     "SendMessageResponse",
+    "SessionCompactState",
     "SessionListResponse",
     "SessionSummary",
     "StagedUpload",
@@ -176,7 +205,9 @@ __all__ = [
     "ToolCallRecord",
     "ToolCallStatus",
     "ToolProfileOption",
+    "TraceMode",
     "Turn",
+    "TurnPage",
     "TurnStatus",
     "UPLOAD_CHUNK_BYTES",
     "UpdateAgentRequest",
@@ -187,16 +218,26 @@ __all__ = [
     "UsageBucketModel",
     "UsageResponse",
     "UsageWindowModel",
+    "V2_SCHEMA_VERSION",
     "WaitTurnResponse",
+    "build_compact_prompt",
+    "build_fallback_compact_prompt",
+    "build_seeded_prompt",
     "build_wait_command",
     "derive_session_title",
+    "estimate_tokens",
     "hub_catalog_ref_to_sdk",
     "hub_mcp_server_to_sdk",
     "list_directories",
     "merge_custom_mcp_secrets",
     "migrate_to_v2",
+    "migrate_to_v3",
     "new_id",
     "normalize_cwd_for_migration",
+    "project_thinking_block",
+    "project_tool_call",
+    "project_turn",
+    "project_turns",
     "sanitize_upload_filename",
     "sdk_builtin_tool_to_hub",
     "sdk_catalog_entry_to_hub",
@@ -205,5 +246,7 @@ __all__ = [
     "sdk_error_to_hub_error",
     "sdk_model_to_hub",
     "sdk_tool_profile_to_hub",
+    "summarize_tool_call",
     "utc_now_iso",
+    "utf8_byte_size",
 ]

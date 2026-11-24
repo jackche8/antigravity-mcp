@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import socket
 import subprocess
 import sys
@@ -21,10 +22,23 @@ from urllib.parse import urlparse
 
 import pytest
 import uvicorn
-from playwright.sync_api import Browser, Page, expect, sync_playwright
+from playwright.sync_api import Browser, Page, Route, expect, sync_playwright
 
 from agy_hub.api.app import create_app
 from agy_hub.config import HubConfig
+from agy_hub.logic.models import (
+    Origin,
+    ThinkingBlock,
+    TokenUsage,
+    ToolCallRecord,
+    ToolCallStatus,
+    Turn,
+    TurnStatus,
+    build_wait_command,
+    new_id,
+    utc_now_iso,
+)
+from agy_hub.logic.sqlite_store import SQLiteStore
 from agy_sdk.catalog import ModelCatalog
 from agy_sdk.usage import UsageClient
 
@@ -156,6 +170,8 @@ class LiveDaemonHandle:
                 0,
                 stdout=(
                     "gemini-4-neon-xhigh            Gemini 4 Neon (XHigh)\n"
+                    "gemini-4-neon-high             Gemini 4 Neon (High)\n"
+                    "claude-opus-5-5-medium         Claude Opus 5.5 (Medium)\n"
                     "claude-opus-5-5-high           Claude Opus 5.5 (High)\n"
                 ),
                 stderr="",
@@ -469,16 +485,22 @@ def test_v2_web_console_real_chain_end_to_end(
         _assert_no_success_toast(page)
 
         # ------------------------------------------------------------------
-        # 3. Composer footer model switcher & attachment upload -> path insertion
+        # 3. Template A quick model picker popover & attachment upload -> path insertion
         # ------------------------------------------------------------------
         composer = page.locator("#composerInput")
         composer.fill("Inspect  now")
 
-        model_select = page.locator("#composerModelSelect")
-        model_select.select_option("claude-opus-5-5-high")
+        assert page.locator("#composerModelSelect").count() == 0
+        model_picker = page.locator("#btnModelPicker")
+        expect(model_picker).to_be_visible(timeout=5000)
+        model_picker.click()
+        expect(page.locator('[data-el="model-popover"]')).to_be_visible(timeout=5000)
+        page.locator('[data-pick-model="claude-opus-5-5-high"]').click()
         expect(page.locator('[data-el="topbar-model"]')).to_have_text(
             "claude-opus-5-5-high", timeout=5000
         )
+        expect(model_picker).to_contain_text("claude-opus-5-5-high")
+        expect(page.locator('[data-el="model-popover"]')).to_have_count(0)
         expect(composer).to_have_value("Inspect  now")
 
         # Confirm Inspector synced model, pasted custom MCP, and initial last_called_by
@@ -539,16 +561,18 @@ def test_v2_web_console_real_chain_end_to_end(
         assert send_payloads[-1]["interrupt"] is False
         assert send_payloads[-1]["wait"] is False
 
-        # Thinking default expanded -> 1st click collapses -> 2nd click re-expands
+        # Historical Thinking & Tool default collapsed -> 1st click expands -> 2nd click collapses
         th_btn = turn1.locator("button[data-toggle-thinking]").first
+        tc_btn = turn1.locator("button[data-toggle-tool]").first
+        expect(th_btn).to_have_attribute("aria-expanded", "false")
+        expect(tc_btn).to_have_attribute("aria-expanded", "false")
+        expect(turn1.locator(".trace-thinking-prose")).to_have_count(0)
+        th_btn.click()
         expect(th_btn).to_have_attribute("aria-expanded", "true")
         expect(turn1.locator(".trace-thinking-prose")).to_be_visible()
         th_btn.click()
         expect(th_btn).to_have_attribute("aria-expanded", "false")
         expect(turn1.locator(".trace-thinking-prose")).to_have_count(0)
-        th_btn.click()
-        expect(th_btn).to_have_attribute("aria-expanded", "true")
-        expect(turn1.locator(".trace-thinking-prose")).to_be_visible()
 
         # GFM table + sandboxed HTML iframe + zero XSS execution
         expect(turn1.locator(".md-table-wrap table del")).to_have_text("old")
@@ -565,20 +589,20 @@ def test_v2_web_console_real_chain_end_to_end(
         expect(page.locator("#btnOpenHistory")).to_contain_text("[TOOL] 第一行", timeout=5000)
         _assert_no_success_toast(page)
 
-        # Strict dual-state Send <-> Stop on [HOLD] turn
+        # Strict dual-state Send <-> Stop on [HOLD] turn (Decision #9: picker/slash read-only)
         composer.fill("[HOLD] pause for stop check")
         composer.press("Enter")
         expect(page.locator("#btnStop")).to_be_visible(timeout=5000)
         expect(page.locator("#btnSend")).to_have_count(0)
         expect(composer).to_be_disabled()
-        expect(model_select).to_be_disabled()
+        expect(model_picker).to_have_class(re.compile(r"\bis-locked\b"))
         expect(page.locator("#btnAttachFile")).to_be_disabled()
 
         page.locator("#btnStop").click()
         expect(page.locator("#btnSend")).to_be_visible(timeout=5000)
         expect(page.locator("#btnStop")).to_have_count(0)
         expect(composer).to_be_enabled()
-        expect(model_select).to_be_enabled()
+        expect(model_picker).not_to_have_class(re.compile(r"\bis-locked\b"))
         expect(page.locator("#btnAttachFile")).to_be_enabled()
         _assert_no_success_toast(page)
 
@@ -631,7 +655,7 @@ def test_v2_web_console_real_chain_end_to_end(
         expect(page.locator('[data-el="topbar-model"]')).to_have_text(
             "gemini-4-neon-xhigh", timeout=5000
         )
-        expect(model_select).to_have_value("gemini-4-neon-xhigh")
+        expect(model_picker).to_contain_text("gemini-4-neon-xhigh")
         page.locator('[data-action="close-drawer"]').first.click()
         _assert_no_success_toast(page)
 
@@ -665,6 +689,515 @@ def test_v2_web_console_real_chain_end_to_end(
 
 
 def re_compile_path(upload_dir: Path, suffix_name: str) -> Any:
-    import re
-
     return re.compile(re.escape(str(upload_dir)) + r"/\d+_[0-9a-f]{6}_" + re.escape(suffix_name))
+
+
+def _seed_heavy_trace_turns(
+    db_path: Path,
+    *,
+    agent_id: str,
+    session_id: str,
+    count: int = 15,
+) -> list[str]:
+    """Seed `count` heavy-trace historical turns + realistic token usage directly into SQLite."""
+    store = SQLiteStore(db_path)
+    turn_ids: list[str] = []
+    thought_pad = "A" * 8192
+    output_pad = "Z" * 12288
+    for idx in range(1, count + 1):
+        tid = new_id("trn")
+        turn_ids.append(tid)
+        is_err_tool = idx == count - 1
+        store.create_turn(
+            Turn(
+                turn_id=tid,
+                agent_id=agent_id,
+                session_id=session_id,
+                source=Origin.HUMAN,
+                status=TurnStatus.COMPLETED,
+                created_at=utc_now_iso(),
+                finished_at=utc_now_iso(),
+                duration_ms=150,
+                wait_command=build_wait_command(agent_id, tid),
+                user_prompt=f"Heavy prompt #{idx}",
+                thinking=[
+                    ThinkingBlock(
+                        id="th_1",
+                        summary=f"思考摘要 #{idx}",
+                        content=f"Heavy thought #{idx}\n\n{thought_pad}",
+                        duration_ms=45,
+                    )
+                ],
+                tool_calls=[
+                    ToolCallRecord(
+                        id="tc_1",
+                        tool_name="run_command" if is_err_tool else "read_file",
+                        status=ToolCallStatus.ERROR if is_err_tool else ToolCallStatus.OK,
+                        duration_ms=30,
+                        args=json.dumps({"path": f"src/mod_{idx}.py"}),
+                        output=f"Heavy tool output #{idx}\n{output_pad}",
+                    )
+                ],
+                assistant_markdown=f"Assistant reply #{idx}",
+            )
+        )
+    store.update_agent_runtime(
+        agent_id,
+        token_usage=TokenUsage(input=48000, output=12000, thinking=4000, limit=200000),
+    )
+    return turn_ids
+
+
+def _read_dom_identity(page: Page, turn_id: str) -> Any:
+    return page.evaluate(
+        '(tid) => document.querySelector(`.turn-block[data-turn-id="${tid}"]`)?.__domIdentity',
+        turn_id,
+    )
+
+
+def test_v3_lightweight_stream_model_picker_slash_and_compact_real_chain(
+    live_daemon: LiveDaemonHandle,
+    browser: Browser,
+) -> None:
+    """Real-chain E2E for lightweight stream, DOM identity, model picker, slash & /compact."""
+    context = browser.new_context(viewport={"width": 1280, "height": 800})
+    page = context.new_page()
+
+    console_errors: list[str] = []
+    page_errors: list[str] = []
+    unexpected_http_errors: list[str] = []
+    external_requests: list[str] = []
+    allow_error_status: set[int] = set()
+    trace_detail_reqs: list[str] = []
+    summary_detail_bytes: list[int] = []
+
+    def _on_request(req: Any) -> None:
+        parsed = urlparse(req.url)
+        if parsed.scheme in ("http", "https") and parsed.hostname not in ("127.0.0.1", "localhost"):
+            external_requests.append(req.url)
+        if req.method == "GET" and parsed.path.endswith("/messages") and "turn_id=" in parsed.query:
+            trace_detail_reqs.append(req.url)
+
+    def _on_response(resp: Any) -> None:
+        parsed = urlparse(resp.url)
+        if (
+            resp.request.method == "GET"
+            and parsed.path.startswith("/api/agents/agt_")
+            and parsed.path.count("/") == 3
+            and "trace_mode=summary" in parsed.query
+            and resp.status == 200
+        ):
+            summary_detail_bytes.append(len(resp.body()))
+        if resp.status >= 400 and resp.status not in allow_error_status:
+            unexpected_http_errors.append(f"{resp.status} {resp.request.method} {resp.url}")
+
+    def _on_console(msg: Any) -> None:
+        if msg.type != "error":
+            return
+        if allow_error_status and "Failed to load resource" in msg.text:
+            return
+        console_errors.append(msg.text)
+
+    page.on("console", _on_console)
+    page.on("pageerror", lambda err: page_errors.append(str(err)))
+    page.on("request", _on_request)
+    page.on("response", _on_response)
+
+    agent_id = ""
+    try:
+        # Setup: create a fresh agent via real HTTP API & seed 15 heavy-trace turns in SQLite
+        create_resp = page.request.post(
+            f"{live_daemon.base_url}/api/agents",
+            data=json.dumps({"name": "V3 Stream Agent", "cwd": str(live_daemon.proj_a)}),
+            headers={"Content-Type": "application/json"},
+        )
+        assert create_resp.status == 201, create_resp.text()
+        created_agent = create_resp.json()
+        agent_id = created_agent["agent_id"]
+        session_id = created_agent["active_session_id"]
+        seeded_ids = _seed_heavy_trace_turns(
+            live_daemon.data_dir / "hub.db",
+            agent_id=agent_id,
+            session_id=session_id,
+            count=15,
+        )
+
+        # Measure full 15-turn payload baseline for >= 90% size reduction check
+        full_resp = page.request.get(
+            f"{live_daemon.base_url}/api/agents/{agent_id}?turn_limit=50&trace_mode=full"
+        )
+        assert full_resp.status == 200
+        full_bytes = len(full_resp.body())
+
+        # ------------------------------------------------------------------
+        # 1. AC #1: Lightweight 10-turn load (>=90% drop), collapsed traces (incl. error),
+        #    lazy single-turn fetch + failure inline retry + 0-req cache + load-older anchor
+        # ------------------------------------------------------------------
+        page.goto(live_daemon.base_url, wait_until="domcontentloaded")
+        expect(page.locator(f'[data-select-agent="{agent_id}"]')).to_be_visible(timeout=5000)
+        page.locator(f'[data-select-agent="{agent_id}"]').click()
+        expect(page.locator("#workspace")).to_have_attribute(
+            "data-active-agent-id", agent_id, timeout=5000
+        )
+        expect(page.locator(".turn-block")).to_have_count(10, timeout=5000)
+        assert summary_detail_bytes, "Expected GET /api/agents/{id}?trace_mode=summary response"
+        reduction = 1.0 - (summary_detail_bytes[-1] / full_bytes)
+        assert reduction >= 0.90, f"Expected >=90% payload drop, got {reduction:.2%}"
+
+        expect(page.locator('[data-action="load-older"]')).to_contain_text("剩余 5 轮")
+        # All 10 historical thinking & tool calls (incl. error tool on turn #14) default collapsed
+        assert page.locator('button[data-toggle-thinking][aria-expanded="true"]').count() == 0
+        assert page.locator('button[data-toggle-tool][aria-expanded="true"]').count() == 0
+        err_turn = page.locator(f'.turn-block[data-turn-id="{seeded_ids[13]}"]')
+        expect(err_turn.locator(".trace-item.error button[data-toggle-tool]")).to_have_attribute(
+            "aria-expanded", "false"
+        )
+
+        # Simulated trace fetch failure -> inline error + working retry -> single-turn cache
+        target_tid = seeded_ids[14]
+        target_turn = page.locator(f'.turn-block[data-turn-id="{target_tid}"]')
+        fail_once = [True]
+
+        def _fail_first_trace(route: Route) -> None:
+            if fail_once[0]:
+                fail_once[0] = False
+                route.fulfill(
+                    status=500,
+                    content_type="application/json",
+                    body=json.dumps(
+                        {
+                            "error": {
+                                "code": "TRACE_FETCH_ERR",
+                                "message": "Simulated trace error",
+                                "details": {},
+                            }
+                        }
+                    ),
+                )
+                return
+            route.continue_()
+
+        trace_url_glob = f"**/api/agents/{agent_id}/messages*turn_id={target_tid}*"
+        allow_error_status.add(500)
+        page.route(trace_url_glob, _fail_first_trace)
+        try:
+            target_turn.locator("button[data-toggle-tool]").click()
+            expect(target_turn.locator(".trace-body-error")).to_contain_text(
+                "TRACE_FETCH_ERR", timeout=5000
+            )
+            retry_btn = target_turn.locator(f'button[data-retry-trace="{target_tid}"]')
+            expect(retry_btn).to_be_visible()
+        finally:
+            page.unroute(trace_url_glob, _fail_first_trace)
+            allow_error_status.discard(500)
+
+        reqs_before_retry = len(trace_detail_reqs)
+        target_turn.locator(f'button[data-retry-trace="{target_tid}"]').click()
+        expect(target_turn.locator(".trace-body")).to_contain_text(
+            "Heavy tool output #15", timeout=5000
+        )
+        assert len(trace_detail_reqs) == reqs_before_retry + 1
+
+        # Whole-turn cache: collapse + re-expand tool & open thinking on same turn -> 0 extra reqs
+        cached_req_count = len(trace_detail_reqs)
+        target_turn.locator("button[data-toggle-tool]").click()
+        expect(target_turn.locator("button[data-toggle-tool]")).to_have_attribute(
+            "aria-expanded", "false"
+        )
+        target_turn.locator("button[data-toggle-tool]").click()
+        expect(target_turn.locator(".trace-body")).to_contain_text("Heavy tool output #15")
+        target_turn.locator("button[data-toggle-thinking]").click()
+        expect(target_turn.locator(".trace-thinking-prose")).to_contain_text("Heavy thought #15")
+        delta_reqs = len(trace_detail_reqs) - cached_req_count
+        assert delta_reqs == 0, f"Expected 0 extra trace requests from cache, got {delta_reqs}"
+        # Collapse back so turn #15 stays tidy
+        target_turn.locator("button[data-toggle-tool]").click()
+        target_turn.locator("button[data-toggle-thinking]").click()
+
+        # Load older 5 turns -> prepends turns #1..#5 and preserves viewport scroll anchor
+        anchor_tid = seeded_ids[5]
+        stream_el = page.locator('#workspace [data-region="stream"]')
+        stream_el.evaluate("el => { el.scrollTop = 0; }")
+        anchor_top_before = page.locator(f'.turn-block[data-turn-id="{anchor_tid}"]').evaluate(
+            "el => el.getBoundingClientRect().top"
+        )
+        page.locator('[data-action="load-older"]').click()
+        expect(page.locator(".turn-block")).to_have_count(15, timeout=5000)
+        expect(page.locator(".load-older-exhausted")).to_contain_text("已加载全部 15 轮对话")
+        scroll_top_after = stream_el.evaluate("el => el.scrollTop")
+        assert scroll_top_after > 200, (
+            f"Expected scrollTop compensation > 200, got {scroll_top_after}"
+        )
+        anchor_top_after = page.locator(f'.turn-block[data-turn-id="{anchor_tid}"]').evaluate(
+            "el => el.getBoundingClientRect().top"
+        )
+        assert abs(anchor_top_after - anchor_top_before) <= 2.5, (
+            f"Scroll anchor jumped on prepend: before={anchor_top_before}, after={anchor_top_after}"
+        )
+
+        # ------------------------------------------------------------------
+        # 2. AC #2: Incremental DOM preservation across SSE stream & 1s elapsed tick
+        # ------------------------------------------------------------------
+        page.evaluate(
+            "(tid) => { "
+            "const el = document.querySelector(`.turn-block[data-turn-id=\"${tid}\"]`); "
+            "if (!el) throw new Error('missing turn'); "
+            "el.__domIdentity = 'kept'; "
+            "}",
+            target_tid,
+        )
+
+        composer = page.locator("#composerInput")
+        composer.fill("[HOLD] incremental tick dom check")
+        composer.press("Enter")
+        expect(page.locator("#btnStop")).to_be_visible(timeout=5000)
+        expect(page.locator(".turn-block")).to_have_count(16, timeout=5000)
+
+        # Wait for the real 1-second elapsed timer tick to patch ONLY the running turn's duration
+        running_dur = page.locator(".turn-block").last.locator('[data-el="turn-duration"]')
+        expect(running_dur).to_have_text(re.compile(r"· [1-9]\.\ds \(进行中\)"), timeout=5000)
+        assert _read_dom_identity(page, target_tid) == "kept"
+
+        # Verify Decision #9 running-state locks right while [HOLD] is active!
+        page.locator("#btnSlashMenu").click()
+        expect(page.locator('[data-el="slash-popover"]')).to_be_visible(timeout=5000)
+        for mut_cmd in ("/new", "/compact", "/model"):
+            expect(page.locator(f'button[data-run-slash="{mut_cmd}"]')).to_be_disabled()
+        for ro_cmd in ("/history", "/usage", "/help"):
+            expect(page.locator(f'button[data-run-slash="{ro_cmd}"]')).to_be_enabled()
+        page.locator('button[data-run-slash="/usage"]').click()
+        expect(page.locator(".quota-card")).to_have_count(2, timeout=5000)
+        page.locator('[data-action="close-drawer"]').first.click()
+
+        page.locator("#btnModelPicker").click()
+        expect(page.locator('[data-el="model-popover"] .popover-notice-bar')).to_contain_text(
+            "运行中", timeout=5000
+        )
+        expect(page.locator('[data-pick-model="claude-opus-5-5-medium"]')).to_be_disabled()
+        page.keyboard.press("Escape")
+        expect(page.locator('[data-el="model-popover"]')).to_have_count(0)
+
+        page.locator("#btnStop").click()
+        expect(page.locator("#btnSend")).to_be_visible(timeout=5000)
+
+        # Stream a normal completed turn and verify historical DOM node identity is still preserved
+        composer.fill("normal completed stream turn")
+        composer.press("Enter")
+        expect(page.locator(".turn-block")).to_have_count(17, timeout=5000)
+        expect(page.locator(".turn-block").last.locator(".assistant-prose")).to_contain_text(
+            "normal completed stream turn", timeout=8000
+        )
+        assert _read_dom_identity(page, target_tid) == "kept"
+
+        # ------------------------------------------------------------------
+        # 3. AC #3: Quick model switcher popover, search, recent persistence,
+        #    family + effort chips, /model linkage & DOM preservation on switch
+        # ------------------------------------------------------------------
+        page.locator("#btnModelPicker").click()
+        model_search = page.locator("#modelSearchInput")
+        expect(model_search).to_be_visible(timeout=5000)
+        expect(page.locator(".model-family-row")).to_have_count(2)
+        opus_row = page.locator(".model-family-row").filter(has_text="Claude Opus 5.5")
+        expect(opus_row.locator(".effort-chip")).to_have_count(2)
+
+        model_search.fill("opus")
+        expect(page.locator(".model-family-row")).to_have_count(1)
+        assert page.evaluate("() => document.activeElement?.id") == "modelSearchInput"
+
+        opus_row.locator('[data-pick-model="claude-opus-5-5-medium"]').click()
+        expect(page.locator('[data-el="topbar-model"]')).to_have_text(
+            "claude-opus-5-5-medium", timeout=5000
+        )
+        expect(page.locator('[data-el="model-popover"]')).to_have_count(0)
+
+        # Model switch MUST preserve historical .turn-block DOM identity!
+        assert _read_dom_identity(page, target_tid) == "kept", (
+            "Switching model rebuilt historical .turn-block DOM nodes!"
+        )
+
+        # Recent models pinned & persisted in localStorage
+        page.locator("#btnModelPicker").click()
+        expect(
+            page.locator('.recent-model-pill[data-pick-model="claude-opus-5-5-medium"]')
+        ).to_be_visible(timeout=5000)
+        page.keyboard.press("Escape")
+
+        # /model <keyword> opens pre-filtered popover; /model <exact-id> switches directly
+        composer.fill("/model gemini")
+        composer.press("Enter")
+        expect(page.locator("#modelSearchInput")).to_have_value("gemini", timeout=5000)
+        expect(page.locator(".model-family-row")).to_have_count(1)
+        expect(page.locator(".model-family-row")).to_contain_text("Gemini 4 Neon")
+        page.keyboard.press("Escape")
+
+        composer.fill("/model claude-opus-5-5-high")
+        composer.press("Enter")
+        expect(page.locator('[data-el="topbar-model"]')).to_have_text(
+            "claude-opus-5-5-high", timeout=5000
+        )
+        expect(page.locator('[data-el="model-popover"]')).to_have_count(0)
+
+        # ------------------------------------------------------------------
+        # 4. AC #4: `/` 6-command keyboard nav, /help card, /home/... path guard, unknown /foo
+        # ------------------------------------------------------------------
+        composer.fill("/")
+        expect(page.locator('[data-el="slash-popover"]')).to_be_visible(timeout=5000)
+        expect(page.locator('[data-el="slash-popover"] .slash-item')).to_have_count(6)
+        composer.press("ArrowDown")
+        composer.press("ArrowDown")
+        expect(page.locator('button[data-run-slash="/model"]')).to_have_attribute(
+            "aria-selected", "true"
+        )
+        composer.press("ArrowUp")
+        expect(page.locator('button[data-run-slash="/compact"]')).to_have_attribute(
+            "aria-selected", "true"
+        )
+        composer.press("Tab")
+        expect(composer).to_have_value("/compact ")
+        expect(page.locator('[data-el="slash-popover"]')).to_have_count(0)
+
+        composer.fill("/")
+        expect(page.locator('[data-el="slash-popover"]')).to_be_visible(timeout=5000)
+        composer.press("Escape")
+        expect(page.locator('[data-el="slash-popover"]')).to_have_count(0)
+
+        # /help dismissible inline card does not alter turn count
+        turns_before_help = page.locator(".turn-block").count()
+        composer.fill("/help")
+        composer.press("Enter")
+        expect(page.locator('[data-el="help-popover"]')).to_be_visible(timeout=5000)
+        expect(page.locator('[data-el="help-popover"] .help-row')).to_have_count(6)
+        assert page.locator(".turn-block").count() == turns_before_help
+        page.locator('[data-el="help-popover"] [data-action="close-popover"]').click()
+        expect(page.locator('[data-el="help-popover"]')).to_have_count(0)
+
+        # Unknown /foo -> inline composer error (zero network error)
+        composer.fill("/foo")
+        composer.press("Enter")
+        expect(page.locator('[data-region="composer-error"]')).to_contain_text(
+            "UNKNOWN_SLASH_COMMAND", timeout=5000
+        )
+        page.locator('[data-action="dismiss-composer-error"]').click()
+        expect(page.locator('[data-region="composer-error"] .inline-error-box')).to_have_count(0)
+
+        # Absolute path /home/... MUST NOT open slash popover or trigger slash dispatch
+        composer.fill("/home/user/notes.txt")
+        assert page.locator('[data-el="slash-popover"]').count() == 0
+        composer.press("Enter")
+        expect(page.locator(".turn-block")).to_have_count(turns_before_help + 1, timeout=5000)
+        expect(page.locator(".turn-block").last.locator(".user-bubble")).to_have_text(
+            "/home/user/notes.txt"
+        )
+        expect(page.locator(".turn-block").last.locator(".assistant-prose")).to_contain_text(
+            "/home/user/notes.txt", timeout=8000
+        )
+
+        # ------------------------------------------------------------------
+        # 5. AC #5: In-place /compact (Stop cancel zero corruption -> real compact + token drop ->
+        #    duplicate 409 -> reload persistence -> clean next turn -> /new empty 409)
+        # ------------------------------------------------------------------
+        meter_before = page.locator(".token-meter").inner_text()
+        assert "64.0k" in meter_before, f"Expected seeded 64.0k meter, got {meter_before}"
+
+        # (a) Mid-flight /compact [HOLD] + Stop cancels safely with zero checkpoint created
+        composer.fill("/compact [HOLD]")
+        composer.press("Enter")
+        expect(page.locator('[data-el="compacting-banner"]')).to_be_visible(timeout=5000)
+        expect(page.locator("#btnStop")).to_be_visible(timeout=5000)
+        page.locator("#btnStop").click()
+        expect(page.locator("#btnSend")).to_be_visible(timeout=5000)
+        expect(page.locator('[data-el="compacting-banner"]')).to_have_count(0)
+        expect(page.locator(".compact-block[data-compact-id]")).to_have_count(0)
+
+        # (b) Real /compact with focus inserts divider + collapsible card & drops token meter
+        composer.fill("/compact 保留E2E契约")
+        composer.press("Enter")
+        compact_block = page.locator(".compact-block[data-compact-id]").first
+        expect(compact_block).to_be_visible(timeout=8000)
+        expect(compact_block.locator(".compact-divider-label")).to_contain_text("上下文已压缩")
+        expect(compact_block.locator(".compact-focus-chip")).to_contain_text("保留E2E契约")
+        expect(compact_block.locator(".compact-token-pill")).to_contain_text("64.0k →")
+        # Newly created checkpoint auto-expands -> toggle collapses & re-expands cleanly
+        expect(compact_block.locator(".compact-card-body")).to_be_visible()
+        compact_block.locator("button[data-toggle-compact]").click()
+        expect(compact_block.locator(".compact-card-body")).to_have_count(0)
+        compact_block.locator("button[data-toggle-compact]").click()
+        expect(compact_block.locator(".compact-card-body")).to_be_visible()
+
+        meter_after = page.locator(".token-meter").inner_text()
+        assert "64.0k" not in meter_after, f"Expected token meter drop after compact: {meter_after}"
+
+        # (c) Immediate duplicate /compact -> 409 ALREADY_COMPACTED inline error
+        allow_error_status.add(409)
+        try:
+            composer.fill("/compact")
+            composer.press("Enter")
+            expect(page.locator('[data-region="composer-error"]')).to_contain_text(
+                "ALREADY_COMPACTED", timeout=5000
+            )
+            page.locator('[data-action="dismiss-composer-error"]').click()
+        finally:
+            allow_error_status.discard(409)
+
+        # (d) Reload persists checkpoint card + recent models in localStorage
+        page.reload(wait_until="domcontentloaded")
+        expect(page.locator(".compact-block[data-compact-id]")).to_have_count(1, timeout=5000)
+        reloaded_cp = page.locator(".compact-block[data-compact-id]").first
+        expect(reloaded_cp.locator("button[data-toggle-compact]")).to_have_attribute(
+            "aria-expanded", "false"
+        )
+        reloaded_cp.locator("button[data-toggle-compact]").click()
+        expect(reloaded_cp.locator(".compact-summary-prose")).to_contain_text("保留E2E契约")
+
+        page.locator("#btnModelPicker").click()
+        expect(
+            page.locator('.recent-model-pill[data-pick-model="claude-opus-5-5-medium"]')
+        ).to_be_visible(timeout=5000)
+        page.keyboard.press("Escape")
+
+        # (e) Next turn after compact has clean user bubble while ACP receives seeded summary
+        composer = page.locator("#composerInput")
+        composer.fill("压缩后首轮验证")
+        composer.press("Enter")
+        expect(page.locator(".turn-block").last.locator(".user-bubble")).to_have_text(
+            "压缩后首轮验证", timeout=5000
+        )
+        expect(page.locator(".turn-block").last.locator(".assistant-prose")).to_contain_text(
+            "<compacted_context_summary>", timeout=8000
+        )
+
+        # (f) /new creates empty session -> /compact fails inline with 409 COMPACT_EMPTY_SESSION
+        composer.fill("/new 空会话压缩检查")
+        composer.press("Enter")
+        expect(page.locator("#btnOpenHistory")).to_contain_text("空会话压缩检查", timeout=5000)
+        expect(page.locator(".turn-block")).to_have_count(0, timeout=5000)
+        allow_error_status.add(409)
+        try:
+            composer.fill("/compact")
+            composer.press("Enter")
+            expect(page.locator('[data-region="composer-error"]')).to_contain_text(
+                "COMPACT_EMPTY_SESSION", timeout=5000
+            )
+            page.locator('[data-action="dismiss-composer-error"]').click()
+        finally:
+            allow_error_status.discard(409)
+
+        # ------------------------------------------------------------------
+        # 6. AC #6: Desktop 1280x800 & Mobile 375x812 zero overflow & zero errors
+        # ------------------------------------------------------------------
+        _assert_no_horizontal_overflow(page, "v3-desktop-1280x800")
+        page.set_viewport_size({"width": 375, "height": 812})
+        _assert_no_horizontal_overflow(page, "v3-mobile-375x812")
+        page.locator("#btnModelPicker").click()
+        expect(page.locator('[data-el="model-popover"]')).to_be_visible(timeout=5000)
+        _assert_no_horizontal_overflow(page, "v3-mobile-375x812-model-popover")
+        page.keyboard.press("Escape")
+
+        assert console_errors == [], f"Console errors: {console_errors}"
+        assert page_errors == [], f"Uncaught page errors: {page_errors}"
+        assert unexpected_http_errors == [], f"Unexpected HTTP >= 400: {unexpected_http_errors}"
+        assert external_requests == [], f"Unexpected external requests: {external_requests}"
+    finally:
+        if agent_id:
+            page.request.delete(f"{live_daemon.base_url}/api/agents/{agent_id}")
+        context.close()

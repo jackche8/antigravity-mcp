@@ -4,12 +4,14 @@
  * preserves strict fail-closed Send/Stop (interrupt: false) and error-only toast channel.
  */
 
+import { SLASH_COMMANDS, resolveAvailableModels } from '../ui/composer_popovers.js';
 import { formatArgsValue, renderDrawer } from '../ui/drawer.js';
 import { ICONS } from '../ui/icons.js';
 import { esc } from '../ui/markdown.js';
 import { renderRail } from '../ui/rail.js';
 import { renderWorkspace } from '../ui/workspace.js';
 import { api } from './api.js';
+import { dispatchSlashCommand } from './slash_commands.js';
 import { createSseClient } from './sse.js';
 import { createStore } from './store.js';
 
@@ -22,6 +24,9 @@ const errorToastEl = document.getElementById('errorToast');
 const store = createStore();
 
 let detailReqSeq = 0;
+let loadOlderReqSeq = 0;
+let traceFetchEpoch = 0;
+const traceFetchInFlight = new Map();
 let catalogReqSeq = 0;
 let historyReqSeq = 0;
 let fsReqSeq = 0;
@@ -33,6 +38,18 @@ let resyncInFlight = null;
 let errorToastTimer = null;
 let copiedWaitTimer = null;
 let lastErrorToastId = 0;
+
+function resetTraceFetchState() {
+  traceFetchEpoch += 1;
+  traceFetchInFlight.clear();
+}
+
+function ensureModelsLoaded() {
+  const st = store.getState();
+  if (!st.modelsCatalog.loading && (!st.modelsCatalog.data || st.modelsCatalog.error)) {
+    void loadModels({ refresh: false });
+  }
+}
 
 function toEditableMcpRows(servers) {
   return (servers || []).map((srv) => ({
@@ -116,11 +133,17 @@ function fallbackCopy(value, label, onSuccess) {
 async function loadAgentDetail(agentId, { silentLoading = false } = {}) {
   if (!agentId) return;
   const reqId = ++detailReqSeq;
+  loadOlderReqSeq += 1;
+  resetTraceFetchState();
   if (!silentLoading) {
     store.setDetailLoading(true);
   }
   try {
-    const detail = await api.getAgent(agentId, { include_turns: true, turn_limit: 50 });
+    const detail = await api.getAgent(agentId, {
+      include_turns: true,
+      turn_limit: 10,
+      trace_mode: 'summary',
+    });
     if (reqId !== detailReqSeq) return;
     store.setAgentDetail(detail);
   } catch (err) {
@@ -128,6 +151,106 @@ async function loadAgentDetail(agentId, { silentLoading = false } = {}) {
     store.setDetailLoading(false);
     store.setComposerError(err);
     store.showErrorToast(`加载会话失败：${formatErrorBrief(err)}`);
+  }
+}
+
+async function handleLoadOlderTurns(agentId) {
+  const st = store.getState();
+  const detail = st.selectedAgentDetail;
+  if (!agentId || !detail || detail.agent_id !== agentId) return;
+  if (st.pagination.loading || !detail.has_more_turns || !detail.oldest_turn_id) return;
+
+  const sessionId = detail.active_session_id || '';
+  const beforeTurnId = detail.oldest_turn_id;
+  const reqId = ++loadOlderReqSeq;
+  store.setPaginationState({ loading: true, error: null });
+  try {
+    const res = await api.getMessages(agentId, {
+      session_id: sessionId || undefined,
+      before_turn_id: beforeTurnId,
+      limit: 10,
+      trace_mode: 'summary',
+    });
+    const latest = store.getState().selectedAgentDetail;
+    if (
+      reqId !== loadOlderReqSeq ||
+      !latest ||
+      latest.agent_id !== agentId ||
+      String(latest.active_session_id || '') !== String(sessionId)
+    ) {
+      return;
+    }
+    store.prependOlderMessages(agentId, sessionId, res);
+  } catch (err) {
+    const latest = store.getState().selectedAgentDetail;
+    if (
+      reqId !== loadOlderReqSeq ||
+      !latest ||
+      latest.agent_id !== agentId ||
+      String(latest.active_session_id || '') !== String(sessionId)
+    ) {
+      return;
+    }
+    store.setPaginationState({
+      loading: false,
+      error: { code: err.code, message: err.message },
+    });
+  }
+}
+
+async function handleFetchTurnTrace(agentId, turnId) {
+  const detail = store.getState().selectedAgentDetail;
+  if (!agentId || !turnId || !detail || detail.agent_id !== agentId) return;
+  const sessionId = detail.active_session_id || '';
+  const inflightKey = `${agentId}:${sessionId}:${turnId}`;
+  if (traceFetchInFlight.has(inflightKey)) return;
+
+  const epoch = traceFetchEpoch;
+  traceFetchInFlight.set(inflightKey, epoch);
+  store.setTraceFetchState(turnId, { loading: true, error: null });
+  try {
+    const res = await api.getMessages(agentId, {
+      session_id: sessionId || undefined,
+      turn_id: turnId,
+      trace_mode: 'full',
+    });
+    const latest = store.getState().selectedAgentDetail;
+    if (
+      epoch !== traceFetchEpoch ||
+      !latest ||
+      latest.agent_id !== agentId ||
+      String(latest.active_session_id || '') !== String(sessionId)
+    ) {
+      return;
+    }
+    const turns = Array.isArray(res?.turns) ? res.turns : [];
+    const fullTurn = turns.find((t) => t.turn_id === turnId) || turns[0] || null;
+    if (!fullTurn) {
+      store.setTraceFetchState(turnId, {
+        loading: false,
+        error: { code: 'TURN_NOT_FOUND', message: '未找到该轮次完整详情' },
+      });
+      return;
+    }
+    store.applyTurnFullTrace(agentId, sessionId, fullTurn);
+  } catch (err) {
+    const latest = store.getState().selectedAgentDetail;
+    if (
+      epoch !== traceFetchEpoch ||
+      !latest ||
+      latest.agent_id !== agentId ||
+      String(latest.active_session_id || '') !== String(sessionId)
+    ) {
+      return;
+    }
+    store.setTraceFetchState(turnId, {
+      loading: false,
+      error: { code: err.code, message: err.message },
+    });
+  } finally {
+    if (traceFetchInFlight.get(inflightKey) === epoch) {
+      traceFetchInFlight.delete(inflightKey);
+    }
   }
 }
 
@@ -634,19 +757,24 @@ async function handleSwitchAgentModel(agentId, modelId) {
     st.selectedAgentDetail?.agent_id === agentId
       ? st.selectedAgentDetail
       : st.agents.find((a) => a.agent_id === agentId);
-  if (agent && agent.model === cleaned) return;
+  if (agent && agent.model === cleaned) {
+    store.closePopover();
+    return;
+  }
 
   store.setSwitchingModel(agentId, true);
   try {
     const detail = await api.updateAgent(agentId, { model: cleaned });
-    store.setAgentDetail(detail);
+    store.recordRecentModelUsed(detail.model || cleaned);
+    store.mergeAgentSummary(detail);
+    store.setComposerError(null);
+    store.closePopover();
   } catch (err) {
+    store.setComposerError(err);
     store.showErrorToast(`切换模型失败：${formatErrorBrief(err)}`);
-    // Force UI select re-sync back to authoritative agent.model on error
+  } finally {
     store.setSwitchingModel(agentId, false);
-    return;
   }
-  store.setSwitchingModel(agentId, false);
 }
 
 async function handleUploadFiles(agentId, rawFiles, selection) {
@@ -684,23 +812,88 @@ async function handleUploadFiles(agentId, rawFiles, selection) {
 // Session Actions (Zero Success Toast)
 // ---------------------------------------------------------------------------
 
-async function handleNewSession(agentId) {
+async function handleNewSession(agentId, { title } = {}) {
   if (!agentId) return;
   try {
-    await api.createSession(agentId);
+    const cleanedTitle = String(title || '').trim();
+    await api.createSession(agentId, cleanedTitle ? { title: cleanedTitle } : {});
+    store.closePopover();
+    store.setComposerError(null);
     if (store.getState().drawer?.type === 'history') {
       store.setDrawer(null);
     }
     await loadAgentDetail(agentId, { silentLoading: true });
   } catch (err) {
+    store.setComposerError(err);
     store.showErrorToast(`新建对话失败：${formatErrorBrief(err)}`);
   }
 }
 
+async function handleCompactSession(agentId, { focus } = {}) {
+  if (!agentId) return;
+  store.setComposerError(null);
+  store.closePopover();
+  try {
+    const res = await api.compactSession(agentId, { focus, wait: false });
+    store.markCompactStartedFromRest(agentId, res, focus);
+  } catch (err) {
+    store.setComposerError(err);
+    store.showErrorToast(`压缩上下文失败：${formatErrorBrief(err)}`);
+  }
+}
+
+function handleExecuteSlashCommand(agentId, rawInput) {
+  const wsState = store.getWorkspaceState();
+  const agent = wsState.selectedAgent;
+  const availableModels = resolveAvailableModels(agent, wsState);
+  const res = dispatchSlashCommand({
+    rawInput,
+    agent,
+    availableModels,
+    handlers: {
+      onNewSession: (aid, opts) => handleNewSession(aid, opts),
+      onCompactSession: (aid, opts) => handleCompactSession(aid, opts),
+      onSwitchAgentModel: (aid, modelId) => handleSwitchAgentModel(aid, modelId),
+      onOpenModelPopover: ({ initialQuery }) => {
+        store.openModelPopover({ initialQuery });
+        ensureModelsLoaded();
+      },
+      onOpenHistory: (aid) => openHistoryDrawer(aid),
+      onOpenQuota: () => openQuotaDrawer(),
+      onOpenHelpPopover: () => store.openHelpPopover(),
+      onError: (err) => store.setComposerError(err),
+    },
+  });
+  if (!res.handled) return;
+  if (res.ok) {
+    store.setComposerError(null);
+    if (res.clearDraft && agentId) {
+      store.clearDraft(agentId, { focus: false });
+    }
+    if (res.closePopover) {
+      store.closePopover();
+    }
+  } else {
+    store.closePopover();
+  }
+}
+
+function handleInsertSlashCommand(agentId, cmdName) {
+  if (!agentId || !cmdName) return;
+  const spec = SLASH_COMMANDS.find((c) => c.name === cmdName);
+  const nextDraft = spec?.arg ? `${cmdName} ` : cmdName;
+  store.setDraftAndFocus(agentId, nextDraft, { closePopover: true });
+}
+
 async function handleSwitchSession(agentId, sessionId) {
   if (!agentId || !sessionId) return;
+  loadOlderReqSeq += 1;
+  resetTraceFetchState();
   try {
-    const detail = await api.activateSession(agentId, sessionId);
+    const detail = await api.activateSession(agentId, sessionId, {
+      turn_limit: 10,
+      trace_mode: 'summary',
+    });
     store.setAgentDetail(detail);
     store.setDrawer(null);
   } catch (err) {
@@ -845,7 +1038,10 @@ async function handleSubmitAgentUpdate(agentId, payload) {
   store.patchDrawer({ submitting: true, error: null, validationError: null });
   try {
     const detail = await api.updateAgent(agentId, payload);
-    store.setAgentDetail(detail);
+    if (payload?.model && detail?.model) {
+      store.recordRecentModelUsed(detail.model);
+    }
+    store.mergeAgentSummary(detail);
     store.setDrawer(null);
   } catch (err) {
     store.patchDrawer({
@@ -966,8 +1162,8 @@ const workspaceCallbacks = {
   onOpenHistory(agentId) {
     openHistoryDrawer(agentId);
   },
-  onNewSession(agentId) {
-    handleNewSession(agentId);
+  onNewSession(agentId, opts) {
+    handleNewSession(agentId, opts);
   },
   onCancelAgent(agentId) {
     handleCancelAgent(agentId);
@@ -978,11 +1174,28 @@ const workspaceCallbacks = {
   onCopyText(text, label) {
     copyText(text, label);
   },
+  onLoadOlderTurns(agentId) {
+    handleLoadOlderTurns(agentId);
+  },
   onToggleThinking(turnId, thinkingId) {
-    store.toggleThinking(turnId, thinkingId);
+    const res = store.toggleThinking(turnId, thinkingId);
+    const activeId = store.getState().selectedAgentId;
+    if (res?.needsFetch && activeId) {
+      handleFetchTurnTrace(activeId, turnId);
+    }
   },
   onToggleToolCall(turnId, toolCallId) {
-    store.toggleToolCall(turnId, toolCallId);
+    const res = store.toggleToolCall(turnId, toolCallId);
+    const activeId = store.getState().selectedAgentId;
+    if (res?.needsFetch && activeId) {
+      handleFetchTurnTrace(activeId, turnId);
+    }
+  },
+  onRetryTraceDetail(agentId, turnId) {
+    handleFetchTurnTrace(agentId, turnId);
+  },
+  onToggleCompactCard(compactId) {
+    store.toggleCompactCard(compactId);
   },
   onRetryTurn(agentId, turnId) {
     handleRetryTurn(agentId, turnId);
@@ -993,6 +1206,31 @@ const workspaceCallbacks = {
   },
   onSendMessage(agentId, opts) {
     handleSendMessage(agentId, opts);
+  },
+  onToggleModelPopover() {
+    const opened = store.toggleModelPopover();
+    if (opened) ensureModelsLoaded();
+  },
+  onToggleSlashMenu() {
+    store.toggleSlashMenu();
+  },
+  onClosePopover() {
+    store.closePopover();
+  },
+  onModelSearchChange(query) {
+    store.setModelQuery(query, { syncInput: query === '' });
+  },
+  onRefreshModels({ force = true } = {}) {
+    loadModels({ refresh: Boolean(force) });
+  },
+  onSlashNav(delta) {
+    store.moveSlashSelection(delta);
+  },
+  onExecuteSlashCommand(agentId, rawInput) {
+    handleExecuteSlashCommand(agentId, rawInput);
+  },
+  onInsertSlashCommand(agentId, cmdName) {
+    handleInsertSlashCommand(agentId, cmdName);
   },
   onSwitchAgentModel(agentId, modelId) {
     handleSwitchAgentModel(agentId, modelId);
@@ -1175,7 +1413,7 @@ function renderErrorToast(errorToast) {
   }, 3800);
 }
 
-function render(reason) {
+function render(reason, meta = {}) {
   const st = store.getState();
   if (reason === 'error-toast') {
     renderErrorToast(st.errorToast);
@@ -1199,6 +1437,19 @@ function render(reason) {
     return;
   }
 
+  if (reason === 'models') {
+    renderRail(railEl, store.getRailState(), railCallbacks);
+    if (st.popover?.type === 'model') {
+      renderWorkspace(workspaceEl, store.getWorkspaceState(), workspaceCallbacks, {
+        reason: 'popover',
+      });
+    }
+    if (st.drawer?.type === 'quota') {
+      renderDrawer(drawerBackdropEl, store.getDrawerState(), drawerCallbacks);
+    }
+    return;
+  }
+
   if (
     reason === 'drawer' ||
     reason === 'drawer-form' ||
@@ -1215,16 +1466,48 @@ function render(reason) {
     reason === 'composer-sending' ||
     reason === 'composer-error' ||
     reason === 'clear-draft' ||
-    reason === 'copied-wait' ||
-    reason === 'toggle-trace'
+    reason === 'draft-change' ||
+    reason === 'popover' ||
+    reason === 'model-search' ||
+    reason === 'slash-nav' ||
+    reason === 'copied-wait'
   ) {
-    renderWorkspace(workspaceEl, store.getWorkspaceState(), workspaceCallbacks);
+    renderWorkspace(workspaceEl, store.getWorkspaceState(), workspaceCallbacks, { reason });
+    return;
+  }
+
+  if (
+    reason === 'toggle-trace' ||
+    reason === 'trace-fetch' ||
+    reason === 'patch-trace' ||
+    reason === 'prepend-older' ||
+    reason === 'load-older-state' ||
+    reason === 'toggle-compact'
+  ) {
+    renderWorkspace(workspaceEl, store.getWorkspaceState(), workspaceCallbacks, {
+      reason,
+      targetTurnId: meta.targetTurnId ?? null,
+      targetCompactId: meta.targetCompactId ?? null,
+    });
     return;
   }
 
   if (reason === 'switching-model') {
-    renderWorkspace(workspaceEl, store.getWorkspaceState(), workspaceCallbacks);
+    renderWorkspace(workspaceEl, store.getWorkspaceState(), workspaceCallbacks, {
+      reason: 'switching-model',
+    });
     if (st.drawer?.type === 'quota' || st.drawer?.type === 'inspector') {
+      renderDrawer(drawerBackdropEl, store.getDrawerState(), drawerCallbacks);
+    }
+    return;
+  }
+
+  if (reason === 'agent-summary' || reason === 'sse:agent.updated') {
+    renderRail(railEl, store.getRailState(), railCallbacks);
+    renderWorkspace(workspaceEl, store.getWorkspaceState(), workspaceCallbacks, {
+      reason: 'agent-summary',
+    });
+    if (st.drawer) {
       renderDrawer(drawerBackdropEl, store.getDrawerState(), drawerCallbacks);
     }
     return;
@@ -1232,18 +1515,62 @@ function render(reason) {
 
   if (reason === 'tick') {
     renderRail(railEl, store.getRailState(), railCallbacks);
-    renderWorkspace(workspaceEl, store.getWorkspaceState(), workspaceCallbacks);
+    renderWorkspace(workspaceEl, store.getWorkspaceState(), workspaceCallbacks, { reason: 'tick' });
+    return;
+  }
+
+  if (
+    reason === 'sse:turn.thought_delta' ||
+    reason === 'sse:turn.message_delta' ||
+    reason === 'sse:turn.tool_call' ||
+    reason === 'sse:turn.tool_call_update' ||
+    reason === 'sse:turn.usage'
+  ) {
+    renderWorkspace(workspaceEl, store.getWorkspaceState(), workspaceCallbacks, {
+      reason: 'patch-turn',
+      targetTurnId: meta.targetTurnId ?? null,
+    });
+    return;
+  }
+
+  if (
+    reason === 'dispatched-turn' ||
+    reason === 'sse:turn.started' ||
+    reason === 'sse:turn.completed' ||
+    reason === 'sse:turn.cancelled' ||
+    reason === 'sse:turn.error'
+  ) {
+    renderRail(railEl, store.getRailState(), railCallbacks);
+    renderWorkspace(workspaceEl, store.getWorkspaceState(), workspaceCallbacks, {
+      reason: 'patch-turn',
+      targetTurnId: meta.targetTurnId ?? null,
+    });
+    if (st.drawer) {
+      renderDrawer(drawerBackdropEl, store.getDrawerState(), drawerCallbacks);
+    }
+    return;
+  }
+
+  if (reason === 'compact-state' || reason === 'patch-compact') {
+    renderRail(railEl, store.getRailState(), railCallbacks);
+    renderWorkspace(workspaceEl, store.getWorkspaceState(), workspaceCallbacks, {
+      reason,
+      targetCompactId: meta.targetCompactId ?? null,
+    });
+    if (st.drawer) {
+      renderDrawer(drawerBackdropEl, store.getDrawerState(), drawerCallbacks);
+    }
     return;
   }
 
   renderRail(railEl, store.getRailState(), railCallbacks);
-  renderWorkspace(workspaceEl, store.getWorkspaceState(), workspaceCallbacks);
+  renderWorkspace(workspaceEl, store.getWorkspaceState(), workspaceCallbacks, { reason: 'full' });
   renderDrawer(drawerBackdropEl, store.getDrawerState(), drawerCallbacks);
   renderErrorToast(st.errorToast);
 }
 
-store.subscribe((_state, reason) => {
-  render(reason);
+store.subscribe((_state, reason, meta) => {
+  render(reason, meta);
 });
 
 if (railBackdropEl) {
@@ -1264,6 +1591,10 @@ document.addEventListener('keydown', (event) => {
   if (event.key === 'Escape') {
     if (store.getState().drawer) {
       store.setDrawer(null);
+      return;
+    }
+    if (store.getState().popover?.type) {
+      store.closePopover();
       return;
     }
     if (store.getState().mobileRailOpen) {

@@ -10,7 +10,7 @@ import subprocess
 import sys
 import threading
 from collections.abc import AsyncIterator, Callable, Sequence
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -216,6 +216,7 @@ def test_route_mount_table_and_endpoint_signatures(tmp_path: Path) -> None:
         ("POST", "/api/agents/{agent_id}/sessions"),
         ("POST", "/api/agents/{agent_id}/sessions/{session_id}/activate"),
         ("DELETE", "/api/agents/{agent_id}/sessions/{session_id}"),
+        ("POST", "/api/agents/{agent_id}/compact"),
         ("GET", "/api/presets"),
         ("GET", "/api/presets/{preset_id}"),
         ("POST", "/api/presets"),
@@ -842,3 +843,183 @@ async def test_help_routes_tool_profile_standard_mcp_json_anti_recursion_and_las
         )
         assert r_rec_preset.status_code == 400
         assert r_rec_preset.json()["error"]["code"] == "RECURSIVE_MCP_FORBIDDEN"
+
+
+async def test_v3_lightweight_pagination_fast_model_switch_and_compact_real_chain(
+    tmp_path: Path,
+) -> None:
+    """Real HTTP + live SSE verification for lightweight load, cursor paging, PATCH & /compact."""
+    async with (
+        _live_server(tmp_path / "v3_live") as (base_url, _gemini, proj),
+        httpx.AsyncClient(base_url=base_url) as client,
+    ):
+        r_create = await client.post(
+            "/api/agents", json={"name": "V3 Real Chain", "cwd": str(proj)}
+        )
+        assert r_create.status_code == 201
+        aid = r_create.json()["agent_id"]
+        ses1_id = r_create.json()["active_session_id"]
+
+        # Send 12 real turns (turns 1 & 12 include [TOOL] trace)
+        turn_ids: list[str] = []
+        for idx in range(1, 13):
+            prefix = "[TOOL] " if idx in (1, 12) else ""
+            r_turn = await client.post(
+                f"/api/agents/{aid}/send",
+                json={"prompt": f"{prefix}turn #{idx}", "wait": True},
+            )
+            assert r_turn.status_code == 200
+            turn_ids.append(r_turn.json()["turn_id"])
+
+        # 1. Default GET /api/agents/{id} -> latest 10 turns in SUMMARY mode
+        r_det = await client.get(f"/api/agents/{aid}")
+        assert r_det.status_code == 200
+        det = r_det.json()
+        assert len(det["turns"]) == 10
+        assert det["total_turns"] == 12
+        assert det["has_more_turns"] is True
+        assert det["remaining_turns"] == 2
+        assert det["oldest_turn_id"] == turn_ids[2]
+        last_turn = det["turns"][-1]
+        assert last_turn["tool_calls"][0]["detail_loaded"] is False
+        assert last_turn["tool_calls"][0]["output"] == ""
+        assert last_turn["tool_calls"][0]["size_bytes"] > 0
+
+        # 2. Cursor pagination fetches oldest 2 turns; single-turn FULL fetches complete tool output
+        r_older = await client.get(
+            f"/api/agents/{aid}/messages",
+            params={"before_turn_id": det["oldest_turn_id"], "limit": 10, "trace_mode": "summary"},
+        )
+        assert r_older.status_code == 200
+        older = r_older.json()
+        assert [t["turn_id"] for t in older["turns"]] == turn_ids[:2]
+        assert older["has_more"] is False and older["remaining_turns"] == 0
+        assert older["turns"][0]["tool_calls"][0]["detail_loaded"] is False
+
+        r_full = await client.get(
+            f"/api/agents/{aid}/messages",
+            params={"turn_id": turn_ids[0], "trace_mode": "full"},
+        )
+        assert r_full.status_code == 200
+        full_tc = r_full.json()["turns"][0]["tool_calls"][0]
+        assert full_tc["detail_loaded"] is True
+        assert full_tc["output"] == "README content ok"
+
+        r_bad_page = await client.get(
+            f"/api/agents/{aid}/messages",
+            params={"turn_id": turn_ids[0], "before_turn_id": turn_ids[5]},
+        )
+        assert r_bad_page.status_code == 400
+        assert r_bad_page.json()["error"]["code"] == "INVALID_PAGINATION"
+
+        # 3. Model-only PATCH returns 0 turns & hot-switches live ACP
+        r_patch = await client.patch(
+            f"/api/agents/{aid}", json={"model": "claude-opus-5-5-high"}
+        )
+        assert r_patch.status_code == 200
+        patch_body = r_patch.json()
+        assert patch_body["model"] == "claude-opus-5-5-high"
+        assert patch_body["turns"] == []
+        assert patch_body["total_turns"] == 12
+
+        # 4. Async POST /compact (202) + live SSE session.compact_started/compacted + replay
+        compact_evs: list[tuple[int | None, str, dict[str, Any]]] = []
+        sse_ready = asyncio.Event()
+
+        async def _watch_compact_sse() -> None:
+            async with client.stream(
+                "GET", f"/api/events?agent_id={aid}", timeout=httpx.Timeout(10.0)
+            ) as resp:
+                assert resp.status_code == 200
+                cur_id: int | None = None
+                cur_ev: str | None = None
+                async for line in resp.aiter_lines():
+                    if line.startswith(": connected"):
+                        sse_ready.set()
+                    elif line.startswith("id: "):
+                        cur_id = int(line[4:].strip())
+                    elif line.startswith("event: "):
+                        cur_ev = line[7:].strip()
+                    elif line.startswith("data: ") and cur_ev is not None:
+                        compact_evs.append((cur_id, cur_ev, json.loads(line[6:])))
+                        if cur_ev == "session.compacted":
+                            return
+                        cur_id = None
+                        cur_ev = None
+
+        sse_task = asyncio.create_task(_watch_compact_sse())
+        try:
+            await asyncio.wait_for(sse_ready.wait(), timeout=5.0)
+
+            r_cmp = await client.post(
+                f"/api/agents/{aid}/compact",
+                json={"focus": "保留HTTP真链路状态", "wait": False},
+            )
+            assert r_cmp.status_code == 202
+            assert r_cmp.json()["status"] == "running"
+
+            await asyncio.wait_for(sse_task, timeout=10.0)
+        finally:
+            if not sse_task.done():
+                sse_task.cancel()
+                with suppress(asyncio.CancelledError, httpx.HTTPError):
+                    await sse_task
+        ev_types = [ev_name for _, ev_name, _ in compact_evs]
+        assert "session.compact_started" in ev_types
+        assert "session.compacted" in ev_types
+        started_seq = next(
+            seq for seq, name, _ in compact_evs if name == "session.compact_started" and seq
+        )
+        compacted_data = next(
+            data["payload"] for _, name, data in compact_evs if name == "session.compacted"
+        )
+        assert compacted_data["compact_count"] == 1
+        assert compacted_data["checkpoint"]["covered_turns"] == 12
+
+        # Last-Event-ID replay from session.compact_started replays session.compacted
+        replayed: list[str] = []
+
+        async def _read_compact_replay() -> None:
+            async with client.stream(
+                "GET",
+                f"/api/events?agent_id={aid}",
+                headers={"Last-Event-ID": str(started_seq)},
+                timeout=httpx.Timeout(5.0),
+            ) as resp:
+                cur_ev: str | None = None
+                async for line in resp.aiter_lines():
+                    if line.startswith("event: "):
+                        cur_ev = line[7:].strip()
+                    elif line.startswith("data: ") and cur_ev is not None:
+                        replayed.append(cur_ev)
+                        if cur_ev == "session.compacted":
+                            return
+                        cur_ev = None
+
+        await asyncio.wait_for(_read_compact_replay(), timeout=3.0)
+        assert "session.compacted" in replayed
+        assert "session.compact_started" not in replayed
+
+        # 5. Next turn after compact carries seeded context & switched model with clean user_prompt
+        r_next = await client.post(
+            f"/api/agents/{aid}/send",
+            json={"prompt": "压缩后的下一轮", "wait": True},
+        )
+        assert r_next.status_code == 200
+        next_turn = r_next.json()["turn"]
+        assert next_turn["user_prompt"] == "压缩后的下一轮"
+        assert "[claude-opus-5-5-high|" in next_turn["assistant_markdown"]
+        assert "<compacted_context_summary>" in next_turn["assistant_markdown"]
+
+        # 6. Activate session returns default 10-turn SUMMARY + checkpoint in window
+        r_s2 = await client.post(f"/api/agents/{aid}/sessions", json={"title": "Temp Session"})
+        assert r_s2.status_code == 201
+        r_act = await client.post(f"/api/agents/{aid}/sessions/{ses1_id}/activate")
+        assert r_act.status_code == 200
+        act_body = r_act.json()
+        assert len(act_body["turns"]) == 10
+        assert act_body["total_turns"] == 13
+        assert act_body["has_more_turns"] is True
+        assert act_body["remaining_turns"] == 3
+        assert len(act_body["compacts"]) == 1
+        assert act_body["turns"][-2]["tool_calls"][0]["detail_loaded"] is False

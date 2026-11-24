@@ -15,6 +15,7 @@ from agy_hub.logic.models import (
     HubEvent,
     SessionListResponse,
     SessionSummary,
+    TraceMode,
 )
 from agy_hub.logic.sqlite_store import SQLiteStore
 
@@ -89,7 +90,14 @@ class SessionService:
                 await evicted.close()
         return session
 
-    async def activate_session(self, agent_id: str, session_id: str) -> AgentDetail:
+    async def activate_session(
+        self,
+        agent_id: str,
+        session_id: str,
+        *,
+        turn_limit: int = 10,
+        trace_mode: TraceMode = TraceMode.SUMMARY,
+    ) -> AgentDetail:
         async with self._agent_service.agent_lock(agent_id):
             cur = self._agent_service.assert_idle_and_open_locked(agent_id)
             if self._store.get_session(agent_id, session_id) is None:
@@ -121,7 +129,9 @@ class SessionService:
                     },
                 )
             )
-            detail = self._agent_service.get_agent_detail(agent_id)
+            detail = self._agent_service.get_agent_detail(
+                agent_id, turn_limit=turn_limit, trace_mode=trace_mode
+            )
 
         if evicted is not None:
             with suppress(Exception):

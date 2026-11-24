@@ -175,10 +175,10 @@ def test_all_router_modules_mounted_with_concrete_signatures() -> None:
 
     app = create_app()
     mounted = _iter_mounted_api_routes(app.routes)
-    assert len(mounted) >= 38
+    assert len(mounted) >= 39
     mounted_paths = {full_path for full_path, _ in mounted}
-    assert {"/api/help", "/help"} <= mounted_paths, (
-        f"Missing required /help or /api/help routes; mounted={sorted(mounted_paths)}"
+    assert {"/api/help", "/help", "/api/agents/{agent_id}/compact"} <= mounted_paths, (
+        f"Missing required /help, /api/help, or /compact routes; mounted={sorted(mounted_paths)}"
     )
 
     mounted_modules = {route.endpoint.__module__ for _, route in mounted}
@@ -209,10 +209,18 @@ def test_frontend_pure_ui_isolation() -> None:
     assert ui_dir.is_dir(), "web/ui/ directory must exist"
 
     js_files = sorted(ui_dir.glob("*.js"))
-    assert len(js_files) >= 9, (
-        f"Expected >=9 pure UI JS modules under {ui_dir}, got {len(js_files)}"
+    assert len(js_files) >= 11, (
+        f"Expected >=11 pure UI JS modules under {ui_dir}, got {len(js_files)}"
+    )
+    names = {f.name for f in js_files}
+    assert {"composer_popovers.js", "stream_renderer.js"} <= names, (
+        f"Missing required pure UI modules; got {sorted(names)}"
     )
     for js_file in js_files:
         code = _strip_js_comments(js_file.read_text(encoding="utf-8"))
         assert not re.search(r"\bfetch\s*\(", code), f"Pure UI {js_file.name} calls fetch()"
         assert "EventSource" not in code, f"Pure UI {js_file.name} references EventSource"
+        assert "localStorage" not in code, f"Pure UI {js_file.name} accesses localStorage"
+        assert not re.search(r"""['"]\.\./biz/""", code), (
+            f"Pure UI {js_file.name} imports from ../biz/"
+        )

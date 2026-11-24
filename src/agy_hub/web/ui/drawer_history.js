@@ -117,6 +117,9 @@ export function renderHistoryDrawerBody(state) {
       const title = session.title || '未命名会话';
       const preview = session.preview || '空白会话，等待首条指令';
       const turnCount = Number.isFinite(Number(session.turn_count)) ? Number(session.turn_count) : 0;
+      const compactCount = Number.isFinite(Number(session.compact_count))
+        ? Math.max(0, Math.trunc(Number(session.compact_count)))
+        : 0;
       const timeLabel = formatRelativeTime(session.last_activity_at || session.created_at);
 
       return `
@@ -136,6 +139,7 @@ export function renderHistoryDrawerBody(state) {
               <div class="session-card-preview truncate" title="${esc(preview)}">${esc(preview)}</div>
               <div class="session-card-meta mono">
                 <span>${turnCount} 轮</span>
+                ${compactCount > 0 ? `<span class="session-compact-tag">· 已压缩 ${compactCount} 次</span>` : ''}
                 ${timeLabel ? `<span>· ${esc(timeLabel)}</span>` : ''}
               </div>
             </button>

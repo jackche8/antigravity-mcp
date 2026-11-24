@@ -46,6 +46,22 @@ class ToolCallStatus(StrEnum):
     CANCELLED = "cancelled"
 
 
+class TraceMode(StrEnum):
+    """Projection granularity for turn thinking/tool_calls trace payloads."""
+
+    SUMMARY = "summary"
+    FULL = "full"
+    NONE = "none"
+
+
+class CompactStatus(StrEnum):
+    """Canonical lifecycle status for in-place session compaction responses."""
+
+    RUNNING = "running"
+    COMPLETED = "completed"
+    CANCELLED = "cancelled"
+
+
 class McpTransport(StrEnum):
     STDIO = "stdio"
     HTTP = "http"
@@ -344,6 +360,8 @@ class ThinkingBlock(BaseModel):
     content: str = ""
     duration_ms: int = 0
     streaming: bool = False
+    size_bytes: int = 0
+    detail_loaded: bool = True
 
 
 class ToolCallRecord(BaseModel):
@@ -353,6 +371,22 @@ class ToolCallRecord(BaseModel):
     duration_ms: int = 0
     args: str = ""
     output: str = ""
+    summary: str = ""
+    size_bytes: int = 0
+    detail_loaded: bool = True
+
+
+class CompactCheckpoint(BaseModel):
+    compact_id: str
+    agent_id: str
+    session_id: str
+    after_turn_id: str
+    covered_turns: int = 0
+    focus: str = ""
+    tokens_before: int = 0
+    tokens_after: int = 0
+    summary_markdown: str
+    created_at: str
 
 
 class ErrorDetail(BaseModel):
@@ -410,6 +444,11 @@ class AgentDetail(AgentSummary):
     active_session_title: str = ""
     session_count: int = 0
     turns: list[Turn] = Field(default_factory=list)
+    compacts: list[CompactCheckpoint] = Field(default_factory=list)
+    total_turns: int = 0
+    has_more_turns: bool = False
+    remaining_turns: int = 0
+    oldest_turn_id: str | None = None
 
 
 class AgentListResponse(BaseModel):
@@ -696,6 +735,10 @@ class MessagesResponse(BaseModel):
     active_turn_id: str | None = None
     turns: list[Turn]
     total: int
+    compacts: list[CompactCheckpoint] = Field(default_factory=list)
+    has_more: bool = False
+    remaining_turns: int = 0
+    oldest_turn_id: str | None = None
 
 
 class DeleteAgentResponse(BaseModel):
@@ -810,6 +853,7 @@ class SessionSummary(BaseModel):
     title: str
     preview: str = ""
     turn_count: int = 0
+    compact_count: int = 0
     is_active: bool = False
     token_usage: TokenUsage = Field(default_factory=TokenUsage)
     created_at: str
@@ -841,6 +885,31 @@ class DeleteSessionResponse(BaseModel):
     deleted: Literal[True] = True
     agent_id: str
     session_id: str
+
+
+class CompactSessionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    focus: str | None = None
+    wait: bool = False
+    timeout_sec: float = Field(default=120.0, ge=MIN_WAIT_TIMEOUT_SEC, le=MAX_WAIT_TIMEOUT_SEC)
+
+    @field_validator("focus")
+    @classmethod
+    def _normalize_focus(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        return cleaned if cleaned else None
+
+
+class CompactSessionResponse(BaseModel):
+    agent_id: str
+    session_id: str
+    compact_id: str
+    status: CompactStatus
+    timed_out: bool = False
+    checkpoint: CompactCheckpoint | None = None
 
 
 class UsageWindowModel(BaseModel):

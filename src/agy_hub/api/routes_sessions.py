@@ -4,14 +4,17 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Annotated
 
-from fastapi import APIRouter, Body, Query, Request
+from fastapi import APIRouter, Body, Query, Request, Response
 
 from agy_hub.logic.models import (
     AgentDetail,
+    CompactSessionRequest,
+    CompactSessionResponse,
     CreateSessionRequest,
     DeleteSessionResponse,
     SessionListResponse,
     SessionSummary,
+    TraceMode,
 )
 
 if TYPE_CHECKING:
@@ -50,8 +53,12 @@ async def activate_agent_session(
     agent_id: str,
     session_id: str,
     request: Request,
+    turn_limit: Annotated[int, Query(ge=1, le=500)] = 10,
+    trace_mode: Annotated[TraceMode, Query()] = TraceMode.SUMMARY,
 ) -> AgentDetail:
-    return await _state(request).session_service.activate_session(agent_id, session_id)
+    return await _state(request).session_service.activate_session(
+        agent_id, session_id, turn_limit=turn_limit, trace_mode=trace_mode
+    )
 
 
 @router.delete("/{agent_id}/sessions/{session_id}", response_model=DeleteSessionResponse)
@@ -61,3 +68,16 @@ async def delete_agent_session(
     request: Request,
 ) -> DeleteSessionResponse:
     return await _state(request).session_service.delete_session(agent_id, session_id)
+
+
+@router.post("/{agent_id}/compact", response_model=CompactSessionResponse)
+async def compact_agent_session(
+    agent_id: str,
+    request: Request,
+    response: Response,
+    payload: Annotated[CompactSessionRequest | None, Body()] = None,
+) -> CompactSessionResponse:
+    req = payload or CompactSessionRequest()
+    res = await _state(request).compact_service.compact_session(agent_id, req)
+    response.status_code = 200 if (req.wait and not res.timed_out) else 202
+    return res

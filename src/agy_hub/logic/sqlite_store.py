@@ -12,10 +12,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from agy_hub.logic.migrations import DEFAULT_SESSION_TITLE, migrate_to_v2
+from agy_hub.logic.migrations import DEFAULT_SESSION_TITLE, migrate_to_v3
 from agy_hub.logic.models import (
     AgentStatus,
     AgentSummary,
+    CompactCheckpoint,
     ErrorDetail,
     HubError,
     HubEvent,
@@ -34,6 +35,17 @@ from agy_hub.logic.models import (
     TurnStatus,
     new_id,
     utc_now_iso,
+)
+from agy_hub.logic.store_compacts import (
+    SessionCompactState,
+    TurnPage,
+    clear_pending_compact_summary_tx,
+    commit_session_compact_tx,
+    get_pending_compact_summary_tx,
+    list_session_compacts_tx,
+    query_session_compact_state,
+    query_turns_page,
+    query_uncovered_turns,
 )
 from agy_sdk.catalog import DEFAULT_MODEL, TOOL_PROFILES
 
@@ -99,6 +111,10 @@ SELECT
         SELECT COUNT(*) FROM turns t
         WHERE t.agent_id = s.agent_id AND t.session_id = s.session_id
     ) AS turn_count,
+    (
+        SELECT COUNT(*) FROM session_compacts c
+        WHERE c.agent_id = s.agent_id AND c.session_id = s.session_id
+    ) AS compact_count,
     COALESCE(
         (
             SELECT t.assistant_markdown FROM turns t
@@ -169,6 +185,7 @@ def _row_to_session(row: sqlite3.Row) -> SessionSummary:
         title=row["title"],
         preview=_summarize_preview(str(row["raw_preview"] or "")),
         turn_count=int(row["turn_count"]),
+        compact_count=int(row["compact_count"]),
         is_active=bool(row["is_active"]),
         token_usage=TokenUsage.model_validate_json(row["token_usage_json"]),
         created_at=row["created_at"],
@@ -298,7 +315,7 @@ class SQLiteStore:
 
     def _init_schema(self) -> None:
         with self._tx() as conn:
-            migrate_to_v2(conn)
+            migrate_to_v3(conn)
 
     def seed_default_presets_if_empty(self) -> list[Preset]:
         """Seed 3 starter presets once on a brand-new database (never re-seeds if user deletes)."""
@@ -1172,6 +1189,87 @@ class SQLiteStore:
                 (agent_id, target_sid, limit, offset),
             ).fetchall()
             return [_row_to_turn(r) for r in rows]
+
+    def list_turns_page(
+        self,
+        agent_id: str,
+        *,
+        session_id: str | None = None,
+        limit: int = 10,
+        before_turn_id: str | None = None,
+    ) -> TurnPage:
+        with self._tx() as conn:
+            target_sid = self._resolve_session_id_conn(conn, agent_id, session_id)
+            if target_sid is None:
+                return TurnPage(
+                    turns=[],
+                    compacts=[],
+                    total_turns=0,
+                    has_more=False,
+                    remaining_turns=0,
+                    oldest_turn_id=None,
+                )
+            return query_turns_page(
+                conn,
+                agent_id=agent_id,
+                session_id=target_sid,
+                limit=limit,
+                before_turn_id=before_turn_id,
+                row_to_turn=_row_to_turn,
+            )
+
+    # ------------------------------------------------------------------
+    # In-Place Session Compaction Primitives (delegated to store_compacts)
+    # ------------------------------------------------------------------
+
+    def get_session_compact_state(self, agent_id: str, session_id: str) -> SessionCompactState:
+        with self._tx() as conn:
+            return query_session_compact_state(conn, agent_id=agent_id, session_id=session_id)
+
+    def get_uncovered_turns(
+        self, agent_id: str, session_id: str
+    ) -> tuple[CompactCheckpoint | None, list[Turn]]:
+        with self._tx() as conn:
+            return query_uncovered_turns(
+                conn, agent_id=agent_id, session_id=session_id, row_to_turn=_row_to_turn
+            )
+
+    def commit_session_compact(
+        self,
+        *,
+        checkpoint: CompactCheckpoint,
+        pending_compact_summary: str,
+        new_token_usage: TokenUsage,
+        active_step: str,
+    ) -> tuple[CompactCheckpoint, int, AgentSummary]:
+        with self._tx() as conn:
+            saved, compact_count = commit_session_compact_tx(
+                conn,
+                checkpoint=checkpoint,
+                pending_compact_summary=pending_compact_summary,
+                new_token_usage=new_token_usage,
+                active_step=active_step,
+            )
+            row = self._get_agent_row_conn(conn, checkpoint.agent_id)
+            assert row is not None
+            return saved, compact_count, _row_to_agent_with_secrets(row).summary
+
+    def get_pending_compact_summary(self, session_id: str) -> str:
+        with self._tx() as conn:
+            return get_pending_compact_summary_tx(conn, session_id)
+
+    def clear_pending_compact_summary(self, session_id: str) -> bool:
+        with self._tx() as conn:
+            return clear_pending_compact_summary_tx(conn, session_id)
+
+    def list_session_compacts(
+        self, agent_id: str, *, session_id: str | None = None
+    ) -> list[CompactCheckpoint]:
+        with self._tx() as conn:
+            target_sid = self._resolve_session_id_conn(conn, agent_id, session_id)
+            if target_sid is None:
+                return []
+            return list_session_compacts_tx(conn, agent_id=agent_id, session_id=target_sid)
 
     # ------------------------------------------------------------------
     # Durable Events & Atomic Startup Recovery

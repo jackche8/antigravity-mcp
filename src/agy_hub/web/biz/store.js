@@ -4,7 +4,9 @@
  * Never recomputes backend business rules. Error-only toast channel (zero success toasts).
  */
 
-import { DEFAULT_THINKING_EXPANDED } from '../ui/workspace.js';
+import { filterSlashCommands, isSlashAutocompleteActive } from '../ui/composer_popovers.js';
+import { DEFAULT_THINKING_EXPANDED } from '../ui/stream_renderer.js';
+import { loadRecentModels, recordRecentModel } from './slash_commands.js';
 
 const COLLAPSED_PROJECTS_STORAGE_KEY = 'agy_hub_collapsed_projects_v2';
 
@@ -95,6 +97,52 @@ function upsertTurn(turns, turn) {
   return [...turns, { ...turn }];
 }
 
+function upsertCompact(compacts, checkpoint) {
+  if (!checkpoint || !checkpoint.compact_id) return compacts;
+  const idx = compacts.findIndex((c) => c.compact_id === checkpoint.compact_id);
+  if (idx >= 0) {
+    return compacts.map((c, i) => (i === idx ? { ...checkpoint } : c));
+  }
+  return [...compacts, { ...checkpoint }];
+}
+
+function mergeCompactsChronological(existing, incoming) {
+  const byId = new Map();
+  for (const cp of incoming || []) {
+    if (cp && cp.compact_id) byId.set(cp.compact_id, { ...cp });
+  }
+  for (const cp of existing || []) {
+    if (cp && cp.compact_id) byId.set(cp.compact_id, { ...cp });
+  }
+  return Array.from(byId.values()).sort((a, b) =>
+    String(a.created_at || '').localeCompare(String(b.created_at || '')),
+  );
+}
+
+function reconcileCompactingState(state, agentRecord) {
+  if (!agentRecord || !agentRecord.agent_id) return;
+  const aid = agentRecord.agent_id;
+  if (agentRecord.status === 'running' && !agentRecord.active_turn_id) {
+    if (!state.compactingByAgent[aid]) {
+      const usage = agentRecord.token_usage || {};
+      const tokensBefore =
+        (Number(usage.input) || 0) + (Number(usage.output) || 0) + (Number(usage.thinking) || 0);
+      state.compactingByAgent[aid] = {
+        compact_id: '',
+        session_id: agentRecord.active_session_id || '',
+        focus: '',
+        covered_turns: 0,
+        tokens_before: tokensBefore,
+        active_step: agentRecord.active_step || '正在压缩上下文…',
+      };
+    }
+    return;
+  }
+  if (state.compactingByAgent[aid]) {
+    delete state.compactingByAgent[aid];
+  }
+}
+
 function updateAgentFields(state, agentId, patch) {
   let changed = false;
   const nextAgents = state.agents.map((agent) => {
@@ -173,6 +221,19 @@ export function createStore() {
       error: null,
       data: null,
     },
+    recentModels: loadRecentModels(),
+    popover: {
+      type: null,
+      modelQuery: '',
+      modelQuerySyncSeq: 0,
+      slashSelectedIdx: 0,
+    },
+    pagination: {
+      loading: false,
+      error: null,
+    },
+    traceFetchByTurn: {},
+    compactingByAgent: {},
     history: {
       agentId: null,
       loading: false,
@@ -207,15 +268,32 @@ export function createStore() {
     mobileRailOpen: false,
     expandedTraceIds: new Set(),
     collapsedTraceIds: new Set(),
+    expandedCompactIds: new Set(),
     errorToast: null,
   };
 
   let errorToastSeq = 0;
   let draftSyncCounter = 0;
+  let modelQuerySyncCounter = 0;
+  const settledTurnIds = new Set();
+  const settledCompactIds = new Set();
+  const MAX_SETTLED_TURN_IDS = 200;
+  const MAX_SETTLED_COMPACT_IDS = 100;
 
-  function emit(reason = 'state') {
+  function rememberSettledId(set, id, maxSize) {
+    if (!id) return;
+    set.delete(id);
+    set.add(id);
+    while (set.size > maxSize) {
+      const oldest = set.values().next().value;
+      if (oldest === undefined) break;
+      set.delete(oldest);
+    }
+  }
+
+  function emit(reason = 'state', meta = {}) {
     for (const listener of listeners) {
-      listener(state, reason);
+      listener(state, reason, meta);
     }
   }
 
@@ -267,6 +345,10 @@ export function createStore() {
         agents: state.agents,
         selectedAgent: activeDetail,
         modelsCatalog: state.modelsCatalog,
+        recentModels: state.recentModels,
+        pagination: state.pagination,
+        traceFetchByTurn: state.traceFetchByTurn,
+        compacting: activeId ? state.compactingByAgent[activeId] || null : null,
         loading: state.loading,
         detailLoading: state.detailLoading,
         error: state.error,
@@ -281,8 +363,10 @@ export function createStore() {
           switchingModel: activeId ? Boolean(state.switchingModelByAgent[activeId]) : false,
           error: state.composerError,
         },
+        popover: state.popover,
         expandedTraceIds: state.expandedTraceIds,
         collapsedTraceIds: state.collapsedTraceIds,
+        expandedCompactIds: state.expandedCompactIds,
         latestWaitCommand: activeId ? state.latestWaitByAgent[activeId] || null : null,
       };
     },
@@ -346,6 +430,9 @@ export function createStore() {
       }
       if (agentList) {
         state.agents = sortAgentsByActivity(agentList.items || []);
+        for (const ag of state.agents) {
+          reconcileCompactingState(state, ag);
+        }
       }
       if (presetList) {
         state.presets = [...(presetList.items || [])];
@@ -429,9 +516,18 @@ export function createStore() {
     },
 
     setSelectedAgent(agentId) {
+      const changed = state.selectedAgentId !== (agentId || null);
       state.selectedAgentId = agentId || null;
       state.composerError = null;
       state.mobileRailOpen = false;
+      state.popover = { ...state.popover, type: null, slashSelectedIdx: 0 };
+      if (changed) {
+        state.pagination = { loading: false, error: null };
+        state.traceFetchByTurn = {};
+        state.expandedTraceIds = new Set();
+        state.collapsedTraceIds = new Set();
+        state.expandedCompactIds = new Set();
+      }
       if (state.selectedAgentDetail && state.selectedAgentDetail.agent_id !== agentId) {
         state.selectedAgentDetail = null;
       }
@@ -445,13 +541,58 @@ export function createStore() {
 
     setAgentDetail(detail) {
       if (!detail || !detail.agent_id) return;
-      const { turns, ...summary } = detail;
+      const { turns, compacts, ...summary } = detail;
       state.agents = upsertAgentSummary(state.agents, summary);
+      reconcileCompactingState(state, detail);
       if (state.selectedAgentId === detail.agent_id) {
-        state.selectedAgentDetail = { ...detail, turns: Array.isArray(turns) ? [...turns] : [] };
+        const prev = state.selectedAgentDetail;
+        const switchedSession =
+          !prev ||
+          prev.agent_id !== detail.agent_id ||
+          String(prev.active_session_id || '') !== String(detail.active_session_id || '');
+        state.traceFetchByTurn = {};
+        state.pagination = { loading: false, error: null };
+        if (switchedSession) {
+          state.expandedTraceIds = new Set();
+          state.collapsedTraceIds = new Set();
+          state.expandedCompactIds = new Set();
+        }
+        state.selectedAgentDetail = {
+          ...detail,
+          turns: Array.isArray(turns) ? [...turns] : [],
+          compacts: Array.isArray(compacts) ? [...compacts] : [],
+        };
         state.detailLoading = false;
       }
       emit('agent-detail');
+    },
+
+    mergeAgentSummary(detail) {
+      if (!detail || !detail.agent_id) return;
+      const {
+        turns: _turns,
+        compacts: _compacts,
+        total_turns: _totalTurns,
+        has_more_turns: _hasMore,
+        remaining_turns: _remaining,
+        oldest_turn_id: _oldest,
+        ...summary
+      } = detail;
+      state.agents = upsertAgentSummary(state.agents, summary);
+      reconcileCompactingState(state, summary);
+      if (state.selectedAgentDetail && state.selectedAgentDetail.agent_id === detail.agent_id) {
+        state.selectedAgentDetail = {
+          ...state.selectedAgentDetail,
+          ...summary,
+          turns: state.selectedAgentDetail.turns,
+          compacts: state.selectedAgentDetail.compacts,
+          total_turns: state.selectedAgentDetail.total_turns,
+          has_more_turns: state.selectedAgentDetail.has_more_turns,
+          remaining_turns: state.selectedAgentDetail.remaining_turns,
+          oldest_turn_id: state.selectedAgentDetail.oldest_turn_id,
+        };
+      }
+      emit('agent-summary');
     },
 
     setFilter(patch) {
@@ -471,16 +612,234 @@ export function createStore() {
 
     setDraft(agentId, text) {
       if (!agentId) return;
-      state.draftsByAgent[agentId] = String(text ?? '');
-      // No DOM re-render while typing so focus & IME stay intact.
+      const nextText = String(text ?? '');
+      state.draftsByAgent[agentId] = nextText;
+      if (state.selectedAgentId !== agentId) return;
+
+      if (isSlashAutocompleteActive(nextText)) {
+        const list = filterSlashCommands(nextText);
+        const wasSlash = state.popover.type === 'slash';
+        const nextIdx = wasSlash
+          ? Math.min(state.popover.slashSelectedIdx, Math.max(0, list.length - 1))
+          : 0;
+        state.popover = { ...state.popover, type: 'slash', slashSelectedIdx: nextIdx };
+        emit('popover');
+      } else if (state.popover.type === 'slash') {
+        state.popover = { ...state.popover, type: null, slashSelectedIdx: 0 };
+        emit('popover');
+      }
+      // Plain text typing emits nothing so focus & IME stay completely untouched.
     },
 
-    clearDraft(agentId) {
+    setDraftAndFocus(agentId, text, { closePopover = true } = {}) {
+      if (!agentId) return;
+      const nextText = String(text ?? '');
+      state.draftsByAgent[agentId] = nextText;
+      draftSyncCounter += 1;
+      state.draftSyncByAgent[agentId] = { seq: draftSyncCounter, caretPos: nextText.length };
+      if (closePopover && state.popover.type) {
+        state.popover = { ...state.popover, type: null, slashSelectedIdx: 0 };
+      }
+      emit('draft-change');
+    },
+
+    clearDraft(agentId, { focus = true } = {}) {
       if (!agentId) return;
       state.draftsByAgent[agentId] = '';
-      draftSyncCounter += 1;
-      state.draftSyncByAgent[agentId] = { seq: draftSyncCounter, caretPos: 0 };
+      if (focus) {
+        draftSyncCounter += 1;
+        state.draftSyncByAgent[agentId] = { seq: draftSyncCounter, caretPos: 0 };
+      }
       emit('clear-draft');
+    },
+
+    recordRecentModelUsed(modelId) {
+      state.recentModels = recordRecentModel(state.recentModels, modelId);
+    },
+
+    openModelPopover({ initialQuery = '' } = {}) {
+      modelQuerySyncCounter += 1;
+      state.popover = {
+        type: 'model',
+        modelQuery: String(initialQuery || ''),
+        modelQuerySyncSeq: modelQuerySyncCounter,
+        slashSelectedIdx: 0,
+      };
+      emit('popover');
+    },
+
+    toggleModelPopover() {
+      if (state.popover.type === 'model') {
+        state.popover = { ...state.popover, type: null };
+        emit('popover');
+        return false;
+      }
+      modelQuerySyncCounter += 1;
+      state.popover = {
+        type: 'model',
+        modelQuery: '',
+        modelQuerySyncSeq: modelQuerySyncCounter,
+        slashSelectedIdx: 0,
+      };
+      emit('popover');
+      return true;
+    },
+
+    toggleSlashMenu() {
+      if (state.popover.type === 'slash') {
+        state.popover = { ...state.popover, type: null, slashSelectedIdx: 0 };
+      } else {
+        state.popover = { ...state.popover, type: 'slash', slashSelectedIdx: 0 };
+      }
+      emit('popover');
+    },
+
+    openHelpPopover() {
+      state.popover = { ...state.popover, type: 'help', slashSelectedIdx: 0 };
+      emit('popover');
+    },
+
+    closePopover() {
+      if (!state.popover.type) return;
+      state.popover = { ...state.popover, type: null, slashSelectedIdx: 0 };
+      emit('popover');
+    },
+
+    setModelQuery(query, { syncInput = false } = {}) {
+      const next = String(query ?? '');
+      if (syncInput) {
+        modelQuerySyncCounter += 1;
+      }
+      state.popover = {
+        ...state.popover,
+        modelQuery: next,
+        ...(syncInput ? { modelQuerySyncSeq: modelQuerySyncCounter } : {}),
+      };
+      emit('model-search');
+    },
+
+    moveSlashSelection(delta) {
+      if (state.popover.type !== 'slash') return;
+      const activeId = state.selectedAgentId || '';
+      const draft = activeId ? state.draftsByAgent[activeId] || '' : '';
+      const list = filterSlashCommands(draft);
+      if (list.length === 0) return;
+      const cur = Math.max(0, Math.min(state.popover.slashSelectedIdx, list.length - 1));
+      const nextIdx = (cur + delta + list.length) % list.length;
+      state.popover = { ...state.popover, slashSelectedIdx: nextIdx };
+      emit('slash-nav');
+    },
+
+    setPaginationState(patch) {
+      state.pagination = { ...state.pagination, ...patch };
+      emit('load-older-state');
+    },
+
+    prependOlderMessages(agentId, sessionId, response) {
+      const detail = state.selectedAgentDetail;
+      if (!detail || detail.agent_id !== agentId) return;
+      if (String(detail.active_session_id || '') !== String(sessionId || '')) return;
+
+      const existingTurns = Array.isArray(detail.turns) ? detail.turns : [];
+      const existingIds = new Set(existingTurns.map((t) => t.turn_id));
+      const olderTurns = Array.isArray(response?.turns)
+        ? response.turns.filter((t) => t && t.turn_id && !existingIds.has(t.turn_id))
+        : [];
+      const mergedTurns = [...olderTurns, ...existingTurns];
+      const mergedCompacts = mergeCompactsChronological(detail.compacts, response?.compacts);
+
+      state.selectedAgentDetail = {
+        ...detail,
+        turns: mergedTurns,
+        compacts: mergedCompacts,
+        has_more_turns: Boolean(response?.has_more),
+        remaining_turns: Math.max(0, Number(response?.remaining_turns) || 0),
+        oldest_turn_id: response?.oldest_turn_id ?? (mergedTurns[0]?.turn_id || null),
+        total_turns: Math.max(
+          Number(response?.total) || 0,
+          Number(detail.total_turns) || 0,
+          mergedTurns.length,
+        ),
+      };
+      state.pagination = { loading: false, error: null };
+      emit('prepend-older');
+    },
+
+    setTraceFetchState(turnId, patch) {
+      if (!turnId) return;
+      state.traceFetchByTurn = {
+        ...state.traceFetchByTurn,
+        [turnId]: {
+          loading: Boolean(patch?.loading),
+          error: patch?.error ? { code: patch.error.code, message: patch.error.message } : null,
+        },
+      };
+      emit('trace-fetch', { targetTurnId: turnId });
+    },
+
+    applyTurnFullTrace(agentId, sessionId, fullTurn) {
+      const detail = state.selectedAgentDetail;
+      if (!detail || detail.agent_id !== agentId || !fullTurn || !fullTurn.turn_id) return;
+      if (String(detail.active_session_id || '') !== String(sessionId || '')) return;
+
+      const turns = (detail.turns || []).map((t) =>
+        t.turn_id === fullTurn.turn_id ? { ...fullTurn } : t,
+      );
+      const nextFetch = { ...state.traceFetchByTurn };
+      delete nextFetch[fullTurn.turn_id];
+      state.traceFetchByTurn = nextFetch;
+      state.selectedAgentDetail = { ...detail, turns };
+      emit('patch-trace', { targetTurnId: fullTurn.turn_id });
+    },
+
+    toggleCompactCard(compactId) {
+      if (!compactId) return;
+      const next = new Set(state.expandedCompactIds);
+      if (next.has(compactId)) {
+        next.delete(compactId);
+      } else {
+        next.add(compactId);
+      }
+      state.expandedCompactIds = next;
+      emit('toggle-compact', { targetCompactId: compactId });
+    },
+
+    markCompactStartedFromRest(agentId, response, focus = '') {
+      if (!agentId || !response || response.status !== 'running') return;
+      const compactId = response.compact_id || '';
+      const detail = state.selectedAgentDetail;
+      const compactAlreadyInDetail =
+        Boolean(compactId) &&
+        detail?.agent_id === agentId &&
+        (detail.compacts || []).some((c) => c.compact_id === compactId);
+      if (
+        (compactId && settledCompactIds.has(compactId)) ||
+        compactAlreadyInDetail ||
+        Boolean(state.compactingByAgent[agentId])
+      ) {
+        return;
+      }
+      const usage =
+        detail?.agent_id === agentId
+          ? detail.token_usage
+          : state.agents.find((a) => a.agent_id === agentId)?.token_usage;
+      const tokensBefore =
+        (Number(usage?.input) || 0) + (Number(usage?.output) || 0) + (Number(usage?.thinking) || 0);
+      state.compactingByAgent[agentId] = {
+        compact_id: compactId,
+        session_id: response.session_id || detail?.active_session_id || '',
+        focus: String(focus || '').trim(),
+        covered_turns: 0,
+        tokens_before: tokensBefore,
+        active_step: '正在压缩上下文…',
+      };
+      updateAgentFields(state, agentId, {
+        status: 'running',
+        active_turn_id: null,
+        active_step: '正在压缩上下文…',
+        elapsed_ms: 0,
+      });
+      emit('compact-state');
     },
 
     beginUpload(agentId, count = 1) {
@@ -542,6 +901,16 @@ export function createStore() {
     recordDispatchedTurn(agentId, sendResponse) {
       if (!sendResponse || !sendResponse.turn) return;
       const turn = sendResponse.turn;
+      if (sendResponse.wait_command && !state.latestWaitByAgent[agentId]) {
+        state.latestWaitByAgent[agentId] = sendResponse.wait_command;
+      }
+      const existingTurnInDetail =
+        state.selectedAgentDetail?.agent_id === agentId &&
+        (state.selectedAgentDetail.turns || []).some((t) => t.turn_id === turn.turn_id);
+      if (settledTurnIds.has(turn.turn_id) || existingTurnInDetail) {
+        return;
+      }
+      delete state.compactingByAgent[agentId];
       if (sendResponse.wait_command) {
         state.latestWaitByAgent[agentId] = sendResponse.wait_command;
       }
@@ -557,37 +926,28 @@ export function createStore() {
         state.selectedAgentDetail.agent_id === agentId &&
         turnSessionMatchesDetail(state.selectedAgentDetail, turn.session_id)
       ) {
+        const prevTurns = state.selectedAgentDetail.turns || [];
+        const existed = prevTurns.some((t) => t.turn_id === turn.turn_id);
+        const nextTurns = upsertTurn(prevTurns, turn);
         state.selectedAgentDetail = {
           ...state.selectedAgentDetail,
-          turns: upsertTurn(state.selectedAgentDetail.turns || [], turn),
+          turns: nextTurns,
+          total_turns: Math.max(
+            nextTurns.length,
+            (Number(state.selectedAgentDetail.total_turns) || 0) + (existed ? 0 : 1),
+          ),
+          oldest_turn_id: state.selectedAgentDetail.oldest_turn_id || nextTurns[0]?.turn_id || null,
         };
       }
-      emit('dispatched-turn');
+      emit('dispatched-turn', { targetTurnId: turn.turn_id });
     },
 
     toggleThinking(turnId, thinkingId) {
       const key = `th:${turnId}:${thinkingId}`;
-      const currentlyOpen = state.expandedTraceIds.has(key)
-        ? true
-        : state.collapsedTraceIds.has(key)
-          ? false
-          : DEFAULT_THINKING_EXPANDED;
-
-      if (currentlyOpen) {
-        state.expandedTraceIds.delete(key);
-        state.collapsedTraceIds.add(key);
-      } else {
-        state.collapsedTraceIds.delete(key);
-        state.expandedTraceIds.add(key);
-      }
-      emit('toggle-trace');
-    },
-
-    toggleToolCall(turnId, toolCallId) {
-      const key = `tc:${turnId}:${toolCallId}`;
       const turn = state.selectedAgentDetail?.turns?.find((t) => t.turn_id === turnId);
-      const call = turn?.tool_calls?.find((c) => c.id === toolCallId);
-      const defaultOpen = call?.status === 'running' || call?.status === 'error';
+      const th = turn?.thinking?.find((b) => b.id === thinkingId);
+      const defaultOpen =
+        turn?.status === 'running' ? Boolean(th?.streaming) : DEFAULT_THINKING_EXPANDED;
       const currentlyOpen = state.expandedTraceIds.has(key)
         ? true
         : state.collapsedTraceIds.has(key)
@@ -601,7 +961,33 @@ export function createStore() {
         state.collapsedTraceIds.delete(key);
         state.expandedTraceIds.add(key);
       }
-      emit('toggle-trace');
+      const nextExpanded = !currentlyOpen;
+      emit('toggle-trace', { targetTurnId: turnId });
+      return { expanded: nextExpanded, needsFetch: nextExpanded && th?.detail_loaded === false };
+    },
+
+    toggleToolCall(turnId, toolCallId) {
+      const key = `tc:${turnId}:${toolCallId}`;
+      const turn = state.selectedAgentDetail?.turns?.find((t) => t.turn_id === turnId);
+      const call = turn?.tool_calls?.find((c) => c.id === toolCallId);
+      // All historical tool calls (including error/cancelled) default collapsed; only live running expands.
+      const defaultOpen = turn?.status === 'running' && call?.status === 'running';
+      const currentlyOpen = state.expandedTraceIds.has(key)
+        ? true
+        : state.collapsedTraceIds.has(key)
+          ? false
+          : defaultOpen;
+
+      if (currentlyOpen) {
+        state.expandedTraceIds.delete(key);
+        state.collapsedTraceIds.add(key);
+      } else {
+        state.collapsedTraceIds.delete(key);
+        state.expandedTraceIds.add(key);
+      }
+      const nextExpanded = !currentlyOpen;
+      emit('toggle-trace', { targetTurnId: turnId });
+      return { expanded: nextExpanded, needsFetch: nextExpanded && call?.detail_loaded === false };
     },
 
     setMcpCatalog(patch) {
@@ -737,11 +1123,17 @@ export function createStore() {
           const updated = payload.agent;
           if (!updated) return { needsResync: false };
           state.agents = upsertAgentSummary(state.agents, updated);
+          reconcileCompactingState(state, updated);
           if (state.selectedAgentDetail && state.selectedAgentDetail.agent_id === updated.agent_id) {
             state.selectedAgentDetail = {
               ...state.selectedAgentDetail,
               ...updated,
               turns: state.selectedAgentDetail.turns,
+              compacts: state.selectedAgentDetail.compacts,
+              total_turns: state.selectedAgentDetail.total_turns,
+              has_more_turns: state.selectedAgentDetail.has_more_turns,
+              remaining_turns: state.selectedAgentDetail.remaining_turns,
+              oldest_turn_id: state.selectedAgentDetail.oldest_turn_id,
             };
           }
           emit('sse:agent.updated');
@@ -757,12 +1149,16 @@ export function createStore() {
           delete state.uploadingCountByAgent[deletedId];
           delete state.switchingModelByAgent[deletedId];
           delete state.latestWaitByAgent[deletedId];
+          delete state.compactingByAgent[deletedId];
           let nextSelectedId = null;
           let selectionChanged = false;
           if (state.selectedAgentId === deletedId) {
             state.selectedAgentId = state.agents[0]?.agent_id || null;
             state.selectedAgentDetail = null;
             state.composerError = null;
+            state.popover = { ...state.popover, type: null, slashSelectedIdx: 0 };
+            state.pagination = { loading: false, error: null };
+            state.traceFetchByTurn = {};
             nextSelectedId = state.selectedAgentId;
             selectionChanged = true;
           }
@@ -784,6 +1180,10 @@ export function createStore() {
           const updatedAgent = payload.agent;
           if (updatedAgent) {
             state.agents = upsertAgentSummary(state.agents, updatedAgent);
+            reconcileCompactingState(state, updatedAgent);
+          }
+          if (agentId) {
+            delete state.compactingByAgent[agentId];
           }
           if (agentId && session && state.history.agentId === agentId) {
             state.history = {
@@ -799,7 +1199,17 @@ export function createStore() {
               active_session_title:
                 session?.title || updatedAgent?.active_session_title || '新对话',
               turns: [],
+              compacts: [],
+              total_turns: 0,
+              has_more_turns: false,
+              remaining_turns: 0,
+              oldest_turn_id: null,
             };
+            state.traceFetchByTurn = {};
+            state.pagination = { loading: false, error: null };
+            state.expandedTraceIds = new Set();
+            state.collapsedTraceIds = new Set();
+            state.expandedCompactIds = new Set();
             state.composerError = null;
           }
           emit('sse:session.created');
@@ -834,6 +1244,9 @@ export function createStore() {
           const updatedAgent = payload.agent;
           if (updatedAgent) {
             state.agents = upsertAgentSummary(state.agents, updatedAgent);
+            reconcileCompactingState(state, updatedAgent);
+          } else if (agentId) {
+            delete state.compactingByAgent[agentId];
           }
           if (agentId && session && state.history.agentId === agentId) {
             state.history = {
@@ -862,7 +1275,17 @@ export function createStore() {
                   active_session_title:
                     session?.title || updatedAgent?.active_session_title || '当前对话',
                   turns: [],
+                  compacts: [],
+                  total_turns: 0,
+                  has_more_turns: false,
+                  remaining_turns: 0,
+                  oldest_turn_id: null,
                 };
+                state.traceFetchByTurn = {};
+                state.pagination = { loading: false, error: null };
+                state.expandedTraceIds = new Set();
+                state.collapsedTraceIds = new Set();
+                state.expandedCompactIds = new Set();
               }
               reloadDetailForAgentId = agentId;
             }
@@ -890,9 +1313,169 @@ export function createStore() {
           return { needsResync: false };
         }
 
+        case 'session.compact_started': {
+          if (!agentId) return { needsResync: false };
+          if (payload.compact_id && settledCompactIds.has(payload.compact_id)) {
+            return { needsResync: false };
+          }
+          state.compactingByAgent[agentId] = {
+            compact_id: payload.compact_id || '',
+            session_id: payload.session_id || '',
+            focus: payload.focus || '',
+            covered_turns: Number(payload.covered_turns) || 0,
+            tokens_before: Number(payload.tokens_before) || 0,
+            active_step: payload.active_step || '正在压缩上下文…',
+          };
+          updateAgentFields(state, agentId, {
+            status: payload.agent_status || 'running',
+            active_turn_id: null,
+            active_step: payload.active_step || '正在压缩上下文…',
+            elapsed_ms: 0,
+            last_activity_at: ev.timestamp,
+          });
+          emit('compact-state');
+          return { needsResync: false };
+        }
+
+        case 'session.compacted': {
+          if (!agentId) return { needsResync: false };
+          delete state.compactingByAgent[agentId];
+          const updatedAgent = payload.agent || null;
+          const checkpoint = payload.checkpoint || null;
+          rememberSettledId(
+            settledCompactIds,
+            checkpoint?.compact_id || payload.compact_id,
+            MAX_SETTLED_COMPACT_IDS,
+          );
+          const tokenUsage = payload.token_usage || updatedAgent?.token_usage || null;
+          if (updatedAgent) {
+            state.agents = upsertAgentSummary(state.agents, {
+              ...updatedAgent,
+              ...(tokenUsage ? { token_usage: tokenUsage } : {}),
+            });
+          } else if (tokenUsage) {
+            updateAgentFields(state, agentId, { token_usage: tokenUsage });
+          }
+
+          if (payload.session_id && state.history.agentId === agentId) {
+            state.history = {
+              ...state.history,
+              sessions: state.history.sessions.map((s) =>
+                s.session_id === payload.session_id && payload.compact_count !== undefined
+                  ? { ...s, compact_count: payload.compact_count }
+                  : s,
+              ),
+            };
+          }
+
+          if (state.selectedAgentDetail && state.selectedAgentDetail.agent_id === agentId) {
+            const detail = state.selectedAgentDetail;
+            const matchesSession =
+              !payload.session_id ||
+              !detail.active_session_id ||
+              String(detail.active_session_id) === String(payload.session_id);
+            const nextCompacts =
+              matchesSession && checkpoint
+                ? upsertCompact(detail.compacts || [], checkpoint)
+                : detail.compacts || [];
+            if (matchesSession && checkpoint?.compact_id) {
+              const nextExpanded = new Set(state.expandedCompactIds);
+              nextExpanded.add(checkpoint.compact_id);
+              state.expandedCompactIds = nextExpanded;
+            }
+            state.selectedAgentDetail = {
+              ...detail,
+              ...(updatedAgent || {}),
+              ...(tokenUsage ? { token_usage: tokenUsage } : {}),
+              turns: detail.turns,
+              compacts: nextCompacts,
+              total_turns: detail.total_turns,
+              has_more_turns: detail.has_more_turns,
+              remaining_turns: detail.remaining_turns,
+              oldest_turn_id: detail.oldest_turn_id,
+            };
+          }
+          emit('patch-compact', { targetCompactId: checkpoint?.compact_id || null });
+          return { needsResync: false };
+        }
+
+        case 'session.compact_cancelled': {
+          if (!agentId) return { needsResync: false };
+          delete state.compactingByAgent[agentId];
+          rememberSettledId(settledCompactIds, payload.compact_id, MAX_SETTLED_COMPACT_IDS);
+          const updatedAgent = payload.agent || null;
+          if (updatedAgent) {
+            state.agents = upsertAgentSummary(state.agents, updatedAgent);
+            if (state.selectedAgentDetail && state.selectedAgentDetail.agent_id === agentId) {
+              const detail = state.selectedAgentDetail;
+              state.selectedAgentDetail = {
+                ...detail,
+                ...updatedAgent,
+                turns: detail.turns,
+                compacts: detail.compacts,
+                total_turns: detail.total_turns,
+                has_more_turns: detail.has_more_turns,
+                remaining_turns: detail.remaining_turns,
+                oldest_turn_id: detail.oldest_turn_id,
+              };
+            }
+          } else {
+            updateAgentFields(state, agentId, {
+              status: 'interrupted',
+              active_turn_id: null,
+              active_step: payload.reason || '上下文压缩已被取消',
+              elapsed_ms: 0,
+            });
+          }
+          emit('compact-state');
+          return { needsResync: false };
+        }
+
+        case 'session.compact_failed': {
+          if (!agentId) return { needsResync: false };
+          delete state.compactingByAgent[agentId];
+          rememberSettledId(settledCompactIds, payload.compact_id, MAX_SETTLED_COMPACT_IDS);
+          const updatedAgent = payload.agent || null;
+          if (updatedAgent) {
+            state.agents = upsertAgentSummary(state.agents, updatedAgent);
+            if (state.selectedAgentDetail && state.selectedAgentDetail.agent_id === agentId) {
+              const detail = state.selectedAgentDetail;
+              state.selectedAgentDetail = {
+                ...detail,
+                ...updatedAgent,
+                turns: detail.turns,
+                compacts: detail.compacts,
+                total_turns: detail.total_turns,
+                has_more_turns: detail.has_more_turns,
+                remaining_turns: detail.remaining_turns,
+                oldest_turn_id: detail.oldest_turn_id,
+              };
+            }
+          } else {
+            updateAgentFields(state, agentId, {
+              status: 'error',
+              active_turn_id: null,
+              active_step: '上下文压缩失败',
+              elapsed_ms: 0,
+            });
+          }
+          if (state.selectedAgentId === agentId && payload.error) {
+            state.composerError = {
+              code: payload.error.code || 'COMPACT_FAILED',
+              message: payload.error.message || '上下文压缩失败',
+            };
+          }
+          emit('compact-state');
+          return { needsResync: false };
+        }
+
         case 'turn.started': {
           const turn = payload.turn;
           if (!agentId || !turn) return { needsResync: false };
+          if (settledTurnIds.has(turn.turn_id)) {
+            return { needsResync: false };
+          }
+          delete state.compactingByAgent[agentId];
           if (turn.wait_command) {
             state.latestWaitByAgent[agentId] = turn.wait_command;
           }
@@ -909,12 +1492,21 @@ export function createStore() {
             state.selectedAgentDetail.agent_id === agentId &&
             turnSessionMatchesDetail(state.selectedAgentDetail, turn.session_id)
           ) {
+            const prevTurns = state.selectedAgentDetail.turns || [];
+            const existed = prevTurns.some((t) => t.turn_id === turn.turn_id);
+            const nextTurns = upsertTurn(prevTurns, turn);
             state.selectedAgentDetail = {
               ...state.selectedAgentDetail,
-              turns: upsertTurn(state.selectedAgentDetail.turns || [], turn),
+              turns: nextTurns,
+              total_turns: Math.max(
+                nextTurns.length,
+                (Number(state.selectedAgentDetail.total_turns) || 0) + (existed ? 0 : 1),
+              ),
+              oldest_turn_id:
+                state.selectedAgentDetail.oldest_turn_id || nextTurns[0]?.turn_id || null,
             };
           }
-          emit('sse:turn.started');
+          emit('sse:turn.started', { targetTurnId: turn.turn_id });
           return { needsResync: false };
         }
 
@@ -942,6 +1534,7 @@ export function createStore() {
                 duration_ms:
                   payload.duration_ms !== undefined ? payload.duration_ms : prev.duration_ms,
                 streaming: payload.streaming !== undefined ? Boolean(payload.streaming) : true,
+                detail_loaded: true,
               };
             } else {
               list.push({
@@ -950,12 +1543,13 @@ export function createStore() {
                 content: payload.delta || '',
                 duration_ms: Number(payload.duration_ms) || 0,
                 streaming: payload.streaming !== undefined ? Boolean(payload.streaming) : true,
+                detail_loaded: true,
               });
             }
             return { ...t, thinking: list };
           });
           state.selectedAgentDetail = { ...detail, turns };
-          emit('sse:turn.thought_delta');
+          emit('sse:turn.thought_delta', { targetTurnId: turnId });
           return { needsResync: false };
         }
 
@@ -965,12 +1559,12 @@ export function createStore() {
             updateAgentFields(state, agentId, { active_step: payload.active_step });
           }
           const detail = state.selectedAgentDetail;
+          const turnId = payload.turn_id || ev.turn_id;
           if (
             detail &&
             detail.agent_id === agentId &&
             turnSessionMatchesDetail(detail, payload.session_id)
           ) {
-            const turnId = payload.turn_id || ev.turn_id;
             const call = payload.tool_call;
             if (
               turnId &&
@@ -992,7 +1586,7 @@ export function createStore() {
               state.selectedAgentDetail = { ...detail, turns };
             }
           }
-          emit(`sse:${ev.type}`);
+          emit(`sse:${ev.type}`, { targetTurnId: turnId || null });
           return { needsResync: false };
         }
 
@@ -1012,7 +1606,7 @@ export function createStore() {
               : t,
           );
           state.selectedAgentDetail = { ...detail, turns };
-          emit('sse:turn.message_delta');
+          emit('sse:turn.message_delta', { targetTurnId: turnId });
           return { needsResync: false };
         }
 
@@ -1043,7 +1637,7 @@ export function createStore() {
             );
             state.selectedAgentDetail = { ...state.selectedAgentDetail, turns };
           }
-          emit('sse:turn.usage');
+          emit('sse:turn.usage', { targetTurnId: turnId || null });
           return { needsResync: false };
         }
 
@@ -1052,6 +1646,7 @@ export function createStore() {
         case 'turn.error': {
           const turn = payload.turn;
           if (!agentId) return { needsResync: false };
+          rememberSettledId(settledTurnIds, turn?.turn_id || ev.turn_id, MAX_SETTLED_TURN_IDS);
           const fallbackStatus =
             ev.type === 'turn.completed'
               ? 'idle'
@@ -1076,7 +1671,7 @@ export function createStore() {
               turns: upsertTurn(state.selectedAgentDetail.turns || [], turn),
             };
           }
-          emit(`sse:${ev.type}`);
+          emit(`sse:${ev.type}`, { targetTurnId: turn?.turn_id || ev.turn_id || null });
           return { needsResync: false };
         }
 

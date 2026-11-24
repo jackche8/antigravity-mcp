@@ -1,4 +1,4 @@
-"""Idempotent SQLite schema v2 DDL and lossless v1 -> v2 migration (`PRAGMA user_version = 2`)."""
+"""Idempotent SQLite schema DDL and lossless v1 -> v2 -> v3 migrations (`user_version = 3`)."""
 
 from __future__ import annotations
 
@@ -8,7 +8,8 @@ from pathlib import Path
 
 from agy_hub.logic.models import TokenUsage, new_id, utc_now_iso
 
-SCHEMA_VERSION = 2
+V2_SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 DEFAULT_SESSION_TITLE = "新对话"
 
 _CREATE_PROJECTS_SQL = """
@@ -32,6 +33,26 @@ CREATE TABLE IF NOT EXISTS sessions (
     last_activity_at TEXT NOT NULL
 )
 """
+
+_CREATE_SESSION_COMPACTS_SQL = """
+CREATE TABLE IF NOT EXISTS session_compacts (
+    compact_id TEXT PRIMARY KEY,
+    agent_id TEXT NOT NULL REFERENCES agents(agent_id) ON DELETE CASCADE,
+    session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+    after_turn_id TEXT NOT NULL,
+    covered_turns INTEGER NOT NULL,
+    focus TEXT NOT NULL DEFAULT '',
+    tokens_before INTEGER NOT NULL DEFAULT 0,
+    tokens_after INTEGER NOT NULL DEFAULT 0,
+    summary_markdown TEXT NOT NULL,
+    created_at TEXT NOT NULL
+)
+"""
+
+_CREATE_SESSION_COMPACTS_INDEX_SQL = (
+    "CREATE INDEX IF NOT EXISTS idx_session_compacts_session "
+    "ON session_compacts(session_id, created_at)"
+)
 
 _CREATE_PROJECTS_GUARD_TRIGGER_SQL = """
 CREATE TRIGGER IF NOT EXISTS trg_projects_prevent_delete_non_empty
@@ -182,10 +203,10 @@ def migrate_to_v2(conn: sqlite3.Connection) -> None:
         for idx_stmt in _V2_INDEX_STATEMENTS:
             conn.execute(idx_stmt)
         conn.execute(_CREATE_PROJECTS_GUARD_TRIGGER_SQL)
-        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        conn.execute(f"PRAGMA user_version = {V2_SCHEMA_VERSION}")
         return
 
-    # Case 2: Existing database (v1 or already v2) -> ensure idempotent tables/trigger/indexes.
+    # Case 2: Existing database (v1, v2, or v3) -> ensure idempotent v2 tables/trigger/indexes.
     conn.execute(_CREATE_PROJECTS_SQL)
     conn.execute(_CREATE_SESSIONS_SQL)
 
@@ -206,7 +227,7 @@ def migrate_to_v2(conn: sqlite3.Connection) -> None:
         conn.execute(idx_stmt)
     conn.execute(_CREATE_PROJECTS_GUARD_TRIGGER_SQL)
 
-    if user_version >= SCHEMA_VERSION:
+    if user_version >= V2_SCHEMA_VERSION:
         return
 
     has_legacy_conv = "conversation_id" in agent_cols
@@ -330,5 +351,35 @@ def migrate_to_v2(conn: sqlite3.Connection) -> None:
     if fk_violations:
         details = [tuple(v) for v in fk_violations]
         raise RuntimeError(f"SQLite v2 migration failed PRAGMA foreign_key_check: {details}")
+
+    conn.execute(f"PRAGMA user_version = {V2_SCHEMA_VERSION}")
+
+
+def migrate_to_v3(conn: sqlite3.Connection) -> None:
+    """Losslessly initialize or migrate a database to schema v3 (`PRAGMA user_version = 3`).
+
+    Chains `migrate_to_v2(conn)` first, then idempotently adds `sessions.pending_compact_summary`
+    and `session_compacts` (with `idx_session_compacts_session` on `(session_id, created_at)`).
+    Must be invoked inside an active transaction.
+    """
+    migrate_to_v2(conn)
+
+    session_cols = _table_columns(conn, "sessions")
+    if "pending_compact_summary" not in session_cols:
+        conn.execute(
+            "ALTER TABLE sessions ADD COLUMN pending_compact_summary TEXT NOT NULL DEFAULT ''"
+        )
+
+    conn.execute(_CREATE_SESSION_COMPACTS_SQL)
+    conn.execute(_CREATE_SESSION_COMPACTS_INDEX_SQL)
+
+    user_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+    if user_version >= SCHEMA_VERSION:
+        return
+
+    fk_violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+    if fk_violations:
+        details = [tuple(v) for v in fk_violations]
+        raise RuntimeError(f"SQLite v3 migration failed PRAGMA foreign_key_check: {details}")
 
     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")

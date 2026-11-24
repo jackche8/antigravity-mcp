@@ -1,26 +1,49 @@
 /**
  * Pure UI component: Right live workspace (MYAI breadcrumb header, meta/telemetry bar,
- * real-time conversation stream, strict dual-state Send/Stop composer with model switcher
+ * incremental lightweight conversation stream, strict dual-state Send/Stop composer,
+ * anchored quick model switcher / 6-command slash autocomplete / inline /help popovers,
  * and drag-drop/paste/picker file attachment upload).
  * Data in via `state`, user intents out via `callbacks`. Zero network, zero localStorage.
  */
 
 import {
+  filterSlashCommands,
+  isSlashCommandSubmission,
+  renderComposerPopover,
+} from './composer_popovers.js';
+import {
   ICONS,
-  TOOL_STATUS_META,
   formatCompactTokens,
-  formatDurationMs,
   formatNumber,
-  formatShortTime,
   renderOriginBadge,
   renderStatusBadge,
   shortProjectName,
 } from './icons.js';
-import { esc, renderMarkdown } from './markdown.js';
-
-export const DEFAULT_THINKING_EXPANDED = true;
+import { esc } from './markdown.js';
+import { patchStreamDom } from './stream_renderer.js';
 
 const mountedCtx = new WeakMap();
+
+const COMPOSER_ONLY_REASONS = new Set([
+  'upload-state',
+  'composer-sending',
+  'composer-error',
+  'clear-draft',
+  'draft-change',
+  'popover',
+  'model-search',
+  'slash-nav',
+  'switching-model',
+]);
+
+const STREAM_ONLY_REASONS = new Set([
+  'toggle-trace',
+  'trace-fetch',
+  'patch-trace',
+  'prepend-older',
+  'load-older-state',
+  'toggle-compact',
+]);
 
 export function computeTokenMeter(usage) {
   const input = Math.max(0, Number(usage?.input) || 0);
@@ -42,14 +65,11 @@ export function computeTokenMeter(usage) {
   };
 }
 
-function isTraceExpanded(state, key, defaultExpanded) {
-  if (state.expandedTraceIds instanceof Set && state.expandedTraceIds.has(key)) {
-    return true;
-  }
-  if (state.collapsedTraceIds instanceof Set && state.collapsedTraceIds.has(key)) {
-    return false;
-  }
-  return Boolean(defaultExpanded);
+function syncRegionHtml(el, nextHtml) {
+  if (!el) return;
+  if (el.dataset.lastHtml === nextHtml) return;
+  el.innerHTML = nextHtml;
+  el.dataset.lastHtml = nextHtml;
 }
 
 function resolveProjectForAgent(agent, projects) {
@@ -81,6 +101,14 @@ function dispatchComposerSend(container, ctx) {
   const agent = ctx.state.selectedAgent;
   const textarea = container.querySelector('[data-el="composer-input"]');
   if (!agent || !textarea) return;
+  const prompt = textarea.value;
+  if (!prompt.trim()) return;
+
+  if (isSlashCommandSubmission(prompt)) {
+    ctx.callbacks.onExecuteSlashCommand?.(agent.agent_id, prompt.trim());
+    return;
+  }
+
   if (
     agent.status === 'running' ||
     agent.status === 'closed' ||
@@ -89,8 +117,6 @@ function dispatchComposerSend(container, ctx) {
   ) {
     return;
   }
-  const prompt = textarea.value;
-  if (!prompt.trim()) return;
   ctx.callbacks.onSendMessage?.(agent.agent_id, { prompt });
 }
 
@@ -99,13 +125,15 @@ function bindWorkspaceEvents(container) {
   let composerDragDepth = 0;
 
   container.addEventListener('compositionstart', (event) => {
-    if (event.target?.dataset?.el === 'composer-input') {
+    const targetEl = event.target?.dataset?.el;
+    if (targetEl === 'composer-input' || targetEl === 'model-search-input') {
       imeComposing = true;
     }
   });
 
   container.addEventListener('compositionend', (event) => {
-    if (event.target?.dataset?.el === 'composer-input') {
+    const targetEl = event.target?.dataset?.el;
+    if (targetEl === 'composer-input' || targetEl === 'model-search-input') {
       imeComposing = false;
     }
   });
@@ -113,8 +141,25 @@ function bindWorkspaceEvents(container) {
   container.addEventListener('click', (event) => {
     const ctx = mountedCtx.get(container);
     if (!ctx) return;
-    const { callbacks } = ctx;
+    const { state, callbacks } = ctx;
+    const agent = state.selectedAgent;
+    const popoverOpen = Boolean(state.popover?.type);
+
     const btn = event.target.closest('button');
+    const insidePopover = Boolean(event.target.closest('[data-region="composer-popover"]'));
+    const isPopoverTrigger = Boolean(
+      btn &&
+        (btn.dataset.action === 'toggle-model-popover' ||
+          btn.dataset.action === 'toggle-slash-menu'),
+    );
+    const insideSlashInput =
+      state.popover?.type === 'slash' &&
+      Boolean(event.target.closest('[data-el="composer-input"]'));
+
+    if (popoverOpen && !insidePopover && !isPopoverTrigger && !insideSlashInput) {
+      callbacks.onClosePopover?.();
+    }
+
     if (!btn) return;
 
     if (btn.dataset.action === 'toggle-rail') {
@@ -139,6 +184,61 @@ function bindWorkspaceEvents(container) {
     }
     if (btn.dataset.action === 'dismiss-composer-error') {
       callbacks.onDismissComposerError?.();
+      return;
+    }
+    if (btn.dataset.action === 'load-older') {
+      if (agent?.agent_id) callbacks.onLoadOlderTurns?.(agent.agent_id);
+      return;
+    }
+    if (btn.dataset.retryTrace) {
+      if (agent?.agent_id) callbacks.onRetryTraceDetail?.(agent.agent_id, btn.dataset.retryTrace);
+      return;
+    }
+    if (btn.dataset.toggleCompact) {
+      callbacks.onToggleCompactCard?.(btn.dataset.toggleCompact);
+      return;
+    }
+    if (btn.dataset.action === 'toggle-model-popover') {
+      callbacks.onToggleModelPopover?.();
+      return;
+    }
+    if (btn.dataset.action === 'toggle-slash-menu') {
+      callbacks.onToggleSlashMenu?.();
+      return;
+    }
+    if (btn.dataset.action === 'close-popover') {
+      callbacks.onClosePopover?.();
+      return;
+    }
+    if (btn.dataset.action === 'clear-model-search') {
+      callbacks.onModelSearchChange?.('');
+      return;
+    }
+    if (btn.dataset.action === 'refresh-models-popover') {
+      callbacks.onRefreshModels?.({ force: true });
+      return;
+    }
+    if (btn.dataset.pickModel) {
+      if (
+        !agent ||
+        agent.status === 'running' ||
+        agent.status === 'closed' ||
+        state.composer?.switchingModel
+      ) {
+        return;
+      }
+      callbacks.onSwitchAgentModel?.(agent.agent_id, btn.dataset.pickModel);
+      return;
+    }
+    if (btn.dataset.runSlash) {
+      if (btn.disabled) return;
+      if (agent?.agent_id) callbacks.onExecuteSlashCommand?.(agent.agent_id, btn.dataset.runSlash);
+      return;
+    }
+    if (btn.dataset.insertSlash) {
+      if (agent?.agent_id) {
+        callbacks.onInsertSlashCommand?.(agent.agent_id, btn.dataset.insertSlash);
+      }
       return;
     }
     if (btn.dataset.revealProject) {
@@ -215,6 +315,10 @@ function bindWorkspaceEvents(container) {
     if (!ctx) return;
     if (event.target?.dataset?.el === 'composer-input') {
       ctx.callbacks.onDraftChange?.(event.target.value);
+      return;
+    }
+    if (event.target?.dataset?.el === 'model-search-input') {
+      ctx.callbacks.onModelSearchChange?.(event.target.value);
     }
   });
 
@@ -223,12 +327,6 @@ function bindWorkspaceEvents(container) {
     if (!ctx) return;
     const agent = ctx.state.selectedAgent;
     if (!agent) return;
-
-    if (event.target?.dataset?.el === 'composer-model-select') {
-      if (agent.status === 'running' || agent.status === 'closed') return;
-      ctx.callbacks.onSwitchAgentModel?.(agent.agent_id, event.target.value);
-      return;
-    }
 
     if (event.target?.dataset?.el === 'composer-file-input') {
       const files = Array.from(event.target.files || []);
@@ -251,9 +349,64 @@ function bindWorkspaceEvents(container) {
   container.addEventListener('keydown', (event) => {
     const ctx = mountedCtx.get(container);
     if (!ctx) return;
-    if (event.target?.dataset?.el !== 'composer-input') return;
+    if (event.isComposing || imeComposing) return;
+
+    const popoverType = ctx.state.popover?.type || null;
+    if (event.key === 'Escape' && popoverType) {
+      event.preventDefault();
+      ctx.callbacks.onClosePopover?.();
+      return;
+    }
+
+    const targetEl = event.target?.dataset?.el;
+    if (targetEl !== 'composer-input') return;
+
+    const agent = ctx.state.selectedAgent;
+
+    if (popoverType === 'slash') {
+      const list = filterSlashCommands(event.target.value);
+      const rawIdx = Number(ctx.state.popover?.slashSelectedIdx) || 0;
+      const idx = list.length > 0 ? Math.max(0, Math.min(rawIdx, list.length - 1)) : 0;
+
+      if (event.key === 'ArrowDown' && list.length > 0) {
+        event.preventDefault();
+        ctx.callbacks.onSlashNav?.(1);
+        return;
+      }
+      if (event.key === 'ArrowUp' && list.length > 0) {
+        event.preventDefault();
+        ctx.callbacks.onSlashNav?.(-1);
+        return;
+      }
+      if (event.key === 'Tab' && list.length > 0) {
+        event.preventDefault();
+        const picked = list[idx];
+        if (agent?.agent_id && picked) {
+          ctx.callbacks.onInsertSlashCommand?.(agent.agent_id, picked.name);
+        }
+        return;
+      }
+      if (event.key === 'Enter' && !event.shiftKey) {
+        event.preventDefault();
+        if (!agent?.agent_id) return;
+        const raw = event.target.value.trim();
+        if (list.length > 0 && !raw.includes(' ')) {
+          const picked = list[idx];
+          const isLocked = agent.status === 'running' || agent.status === 'closed';
+          if (picked && !(isLocked && picked.mutating)) {
+            ctx.callbacks.onExecuteSlashCommand?.(agent.agent_id, picked.name);
+          }
+          return;
+        }
+        if (raw) {
+          ctx.callbacks.onExecuteSlashCommand?.(agent.agent_id, raw);
+        }
+        return;
+      }
+    }
+
     // Enter sends, Shift+Enter inserts newline, strictly IME-safe
-    if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && !imeComposing) {
+    if (event.key === 'Enter' && !event.shiftKey) {
       event.preventDefault();
       dispatchComposerSend(container, ctx);
     }
@@ -444,172 +597,6 @@ function renderErrorWorkspace(state) {
   `;
 }
 
-function renderTurnHtml(agent, turn, state) {
-  const isTurnRunning = turn.status === 'running';
-  const isTurnCancelled = turn.status === 'cancelled';
-
-  const thinkingList = Array.isArray(turn.thinking) ? turn.thinking : [];
-  const toolCalls = Array.isArray(turn.tool_calls) ? turn.tool_calls : [];
-
-  const thinkingHtml = thinkingList
-    .map((th) => {
-      const traceKey = `th:${turn.turn_id}:${th.id}`;
-      const expanded = isTraceExpanded(state, traceKey, DEFAULT_THINKING_EXPANDED);
-      return `
-        <div class="trace-item trace-thinking-item ${th.streaming ? 'running' : ''}">
-          <button
-            class="trace-toggle"
-            data-toggle-thinking="${esc(turn.turn_id)}::${esc(th.id)}"
-            type="button"
-            aria-expanded="${expanded ? 'true' : 'false'}"
-          >
-            <span class="trace-toggle-left truncate">
-              ${expanded ? ICONS.chevronDown : ICONS.chevronRight}
-              ${th.streaming ? '<span class="pulse-dot" aria-hidden="true"></span>' : ICONS.thought}
-              <span class="truncate">思考过程 · ${esc(th.summary || '推理中')}</span>
-            </span>
-            <span class="mono trace-duration">${esc(formatDurationMs(th.duration_ms))}</span>
-          </button>
-          ${expanded ? `<div class="trace-body trace-thinking-prose">${renderMarkdown(th.content || '')}</div>` : ''}
-        </div>
-      `;
-    })
-    .join('');
-
-  const toolsHtml = toolCalls
-    .map((tc) => {
-      const traceKey = `tc:${turn.turn_id}:${tc.id}`;
-      const defaultOpen = tc.status === 'running' || tc.status === 'error';
-      const expanded = isTraceExpanded(state, traceKey, defaultOpen);
-      const statusLabel = TOOL_STATUS_META[tc.status] || String(tc.status || '');
-      const railCls = tc.status === 'running' ? 'running' : tc.status === 'error' ? 'error' : '';
-      return `
-        <div class="trace-item ${railCls}">
-          <button
-            class="trace-toggle"
-            data-toggle-tool="${esc(turn.turn_id)}::${esc(tc.id)}"
-            type="button"
-            aria-expanded="${expanded ? 'true' : 'false'}"
-          >
-            <span class="trace-toggle-left truncate">
-              ${expanded ? ICONS.chevronDown : ICONS.chevronRight}
-              ${tc.status === 'running' ? '<span class="pulse-dot" aria-hidden="true"></span>' : ICONS.terminal}
-              <span class="mono trace-tool-name">${esc(tc.tool_name)}</span>
-              <span class="truncate">· ${esc(statusLabel)}</span>
-            </span>
-            <span class="mono trace-duration">${esc(formatDurationMs(tc.duration_ms))}</span>
-          </button>
-          ${
-            expanded
-              ? `
-            <div class="trace-body">
-              <div class="trace-section-label">调用参数 (Arguments)</div>
-              <pre>${esc(tc.args || '（无参数）')}</pre>
-              <div class="trace-section-label">执行输出 (Output)</div>
-              <pre>${esc(tc.output || (tc.status === 'running' ? '等待输出…' : '（无输出）'))}</pre>
-            </div>
-          `
-              : ''
-          }
-        </div>
-      `;
-    })
-    .join('');
-
-  const durationText = isTurnRunning
-    ? `${formatDurationMs(agent.elapsed_ms || turn.duration_ms)} (进行中)`
-    : formatDurationMs(turn.duration_ms);
-  const waitCmd = turn.wait_command || `agy-agent wait ${agent.agent_id} --turn ${turn.turn_id}`;
-  const hasProse = Boolean(turn.assistant_markdown);
-  const showWaitingNote =
-    isTurnRunning && !hasProse && thinkingList.length === 0 && toolCalls.length === 0;
-
-  return `
-    <article class="turn-block" data-turn-id="${esc(turn.turn_id)}">
-      <div class="user-msg-wrap">
-        <div class="user-msg-meta">
-          ${renderOriginBadge(turn.source)}
-          <span class="mono">${esc(turn.turn_id)}</span>
-          <span title="${esc(turn.created_at)}">${esc(formatShortTime(turn.created_at))}</span>
-          <span class="mono">· ${esc(durationText)}</span>
-          <button
-            class="btn btn-ghost btn-xs"
-            data-copy-text="${esc(waitCmd)}"
-            data-copy-label="等待命令"
-            type="button"
-            title="复制该轮次等待命令"
-          >
-            ${ICONS.copy}<span class="mono">wait</span>
-          </button>
-        </div>
-        <div class="user-bubble">${esc(turn.user_prompt)}</div>
-      </div>
-
-      <div class="assistant-msg">
-        <div class="assistant-head">
-          <span class="assistant-name">${esc(agent.name)}</span>
-          <span class="mono">${esc(agent.model)}</span>
-          <span class="mono">${esc(turn.turn_id)}</span>
-        </div>
-
-        ${thinkingHtml || toolsHtml ? `<div class="trace-stack">${thinkingHtml}${toolsHtml}</div>` : ''}
-
-        ${
-          hasProse
-            ? `
-          <div class="assistant-prose">
-            ${renderMarkdown(turn.assistant_markdown)}
-            ${isTurnRunning ? '<span class="streaming-cursor" aria-label="输出中"></span>' : ''}
-          </div>
-        `
-            : ''
-        }
-
-        ${
-          showWaitingNote
-            ? `<div class="waiting-note"><span class="pulse-dot" aria-hidden="true"></span><span>正在等待模型输出…</span></div>`
-            : ''
-        }
-
-        ${
-          isTurnCancelled
-            ? `<div class="interrupted-note">${ICONS.slash}<span>该轮次已手动停止，已产出上下文已保留。</span></div>`
-            : ''
-        }
-
-        ${
-          turn.error_detail
-            ? `
-          <div class="inline-error-box" role="alert">
-            <div class="inline-error-text">
-              <span class="error-icon-wrap">${ICONS.alert}</span>
-              <div>
-                <div class="mono error-code-label">${esc(turn.error_detail.code || 'ERROR')}</div>
-                <div>${esc(turn.error_detail.message || '执行发生异常')}</div>
-              </div>
-            </div>
-            ${
-              turn.error_detail.retryable !== false
-                ? `
-              <button
-                class="btn btn-outline btn-sm"
-                data-retry-turn="${esc(agent.agent_id)}::${esc(turn.turn_id)}"
-                type="button"
-              >
-                ${ICONS.refresh}<span>重试本轮</span>
-              </button>
-            `
-                : ''
-            }
-          </div>
-        `
-            : ''
-        }
-      </div>
-    </article>
-  `;
-}
-
 function renderTopbarHtml(agent, state) {
   const proj = resolveProjectForAgent(agent, state.projects);
   const tools = Array.isArray(agent.tools) ? agent.tools : [];
@@ -729,35 +716,6 @@ function renderTopbarHtml(agent, state) {
   `;
 }
 
-function renderStreamContentHtml(agent, state) {
-  const turns = Array.isArray(agent.turns) ? agent.turns : [];
-  if (state.detailLoading && turns.length === 0) {
-    return `
-      <div class="stream-inner">
-        <div class="stack-col-md">
-          <div class="skel skel-line-sm"></div>
-          <div class="skel skel-block-sm"></div>
-          <div class="skel skel-block-md"></div>
-        </div>
-      </div>
-    `;
-  }
-
-  if (turns.length === 0) {
-    return `
-      <div class="stream-inner">
-        <div class="center-state center-state-compact">
-          <div class="state-icon-box">${ICONS.spark}</div>
-          <h2 class="state-title">新对话已就绪</h2>
-          <p class="state-desc">当前对话归属 Hub 独立会话库，输入消息后按 Enter 发送，支持拖入或粘贴文件附件自动转为本地路径。</p>
-        </div>
-      </div>
-    `;
-  }
-
-  return `<div class="stream-inner">${turns.map((t) => renderTurnHtml(agent, t, state)).join('')}</div>`;
-}
-
 function renderClosedBannerHtml(agent) {
   if (agent.status !== 'closed') return '';
   return `
@@ -800,6 +758,7 @@ function mountAgentWorkspaceShell(container) {
     <div data-region="closed-banner"></div>
     <footer class="composer-wrap">
       <div class="composer-inner">
+        <div class="composer-popover-anchor" data-region="composer-popover"></div>
         <div data-region="composer-error"></div>
         <div id="composerBox" class="composer-box" data-el="composer-box">
           <div class="composer-drop-overlay" aria-hidden="true">
@@ -812,7 +771,7 @@ function mountAgentWorkspaceShell(container) {
             class="composer-textarea"
             data-el="composer-input"
             rows="2"
-            aria-label="向当前常驻 Agent 发送指令"
+            aria-label="向当前常驻 Agent 发送指令或输入 / 唤起斜杠命令"
           ></textarea>
 
           <input
@@ -826,15 +785,7 @@ function mountAgentWorkspaceShell(container) {
           <div class="composer-foot">
             <div class="composer-foot-left" data-region="composer-left"></div>
             <div class="composer-foot-right">
-              <div class="composer-model-wrap" data-region="composer-model">
-                <select
-                  id="composerModelSelect"
-                  class="composer-model-select"
-                  data-el="composer-model-select"
-                  aria-label="切换当前 Agent 模型"
-                ></select>
-                <span class="composer-model-caret" aria-hidden="true">${ICONS.chevronDown}</span>
-              </div>
+              <div class="composer-model-slot" data-region="composer-model"></div>
               <div class="composer-primary-slot" data-region="composer-primary"></div>
             </div>
           </div>
@@ -844,21 +795,122 @@ function mountAgentWorkspaceShell(container) {
   `;
 }
 
-function resolveAvailableModels(agent, state) {
-  const raw = Array.isArray(state.modelsCatalog?.data?.models)
-    ? state.modelsCatalog.data.models
-    : Array.isArray(state.meta?.models)
-      ? state.meta.models
-      : [];
-  const currentId = String(agent?.model || '').trim();
-  const hasCurrent = currentId && raw.some((m) => m.id === currentId);
-  if (currentId && !hasCurrent) {
-    return [{ id: currentId, label: currentId }, ...raw];
+function updateComposerRegion(container, agent, state, switchedContext) {
+  syncRegionHtml(
+    container.querySelector('[data-region="composer-error"]'),
+    renderComposerErrorHtml(state.composer?.error),
+  );
+
+  const isRunning = agent.status === 'running';
+  const isClosed = agent.status === 'closed';
+  const isLocked = isRunning || isClosed;
+  const sending = Boolean(state.composer?.sending);
+  const uploading = Boolean(state.composer?.uploading);
+  const uploadingCount = Number(state.composer?.uploadingCount) || 0;
+  const switchingModel = Boolean(state.composer?.switchingModel);
+  const compacting = Boolean(state.compacting);
+  const draft = String(state.composer?.draft || '');
+  const draftSyncSeq = String(state.composer?.draftSyncSeq ?? '');
+
+  const composerBox = container.querySelector('[data-el="composer-box"]');
+  if (composerBox) {
+    composerBox.classList.toggle('is-running', isRunning);
+    composerBox.classList.toggle('is-closed', isClosed);
+    if (isLocked) composerBox.classList.remove('is-file-dragover');
   }
-  return raw;
+
+  const textarea = container.querySelector('[data-el="composer-input"]');
+  if (textarea) {
+    textarea.disabled = isLocked || sending;
+    textarea.placeholder = isRunning
+      ? compacting
+        ? '正在压缩当前会话上下文，点击右侧「停止」可安全取消…'
+        : '当前 Agent 正在执行，请先点击右侧「停止」后再发送下一条消息…'
+      : isClosed
+        ? '当前 Agent 已关闭，请先点击上方「重新激活 Agent」…'
+        : `向 ${agent.name} 发送指令，或以 / 开头唤起斜杠命令（/new /compact /model /history /usage /help）…`;
+
+    const forceSync = Boolean(draftSyncSeq && textarea.dataset.lastSyncSeq !== draftSyncSeq);
+    if (forceSync) {
+      textarea.dataset.lastSyncSeq = draftSyncSeq;
+      textarea.value = draft;
+      if (!textarea.disabled) {
+        textarea.focus();
+        const caretPos = state.composer?.caretPos;
+        if (typeof caretPos === 'number' && typeof textarea.setSelectionRange === 'function') {
+          try {
+            textarea.setSelectionRange(caretPos, caretPos);
+          } catch (_err) {
+            // ignore unsupported selection range
+          }
+        }
+      }
+    } else if (draft === '' || document.activeElement !== textarea || switchedContext) {
+      if (textarea.value !== draft) textarea.value = draft;
+    }
+  }
+
+  const slashOpen = state.popover?.type === 'slash';
+  const uploadLabel = uploadingCount > 1 ? `上传中 (${uploadingCount})…` : '上传中…';
+  const leftHtml = `
+    <button
+      id="btnAttachFile"
+      class="composer-ctl-btn"
+      data-action="attach-file"
+      type="button"
+      title="选择或拖拽文件上传至临时目录，自动插入本地路径"
+      aria-label="添加附件"
+      ${isLocked || uploading ? 'disabled' : ''}
+    >${ICONS.paperclip}<span>附件</span></button>
+    <button
+      id="btnSlashMenu"
+      class="composer-ctl-btn ${slashOpen ? 'is-open' : ''}"
+      data-action="toggle-slash-menu"
+      type="button"
+      title="打开斜杠命令菜单 (/new /compact /model /history /usage /help)"
+      aria-expanded="${slashOpen ? 'true' : 'false'}"
+    ><span>/ 命令</span></button>
+    ${
+      uploading
+        ? `<span class="composer-upload-status" role="status"><span class="pulse-dot" aria-hidden="true"></span><span>${esc(uploadLabel)}</span></span>`
+        : isRunning
+          ? `<span class="composer-hint is-running truncate"><span class="pulse-dot" aria-hidden="true"></span><span class="truncate">${compacting ? '上下文压缩中 · 可点击停止安全取消' : '执行中 · 停止后方可发送或切换模型'}</span></span>`
+          : isClosed
+            ? `<span class="composer-hint truncate">会话已关闭 · 仅开放只读命令与模型查看</span>`
+            : `<span class="composer-hint composer-hint-kbd"><span class="kbd">/</span><span>命令</span><span class="kbd">Enter</span><span>发送</span></span>`
+    }
+  `;
+  syncRegionHtml(container.querySelector('[data-region="composer-left"]'), leftHtml);
+
+  const modelOpen = state.popover?.type === 'model';
+  const modelLabel = switchingModel ? '切换中…' : agent.model || '未配置模型';
+  const modelBtnHtml = `
+    <button
+      id="btnModelPicker"
+      class="composer-model-btn mono ${modelOpen ? 'is-open' : ''} ${isLocked ? 'is-locked' : ''}"
+      data-action="toggle-model-popover"
+      data-el="composer-model-btn"
+      type="button"
+      aria-expanded="${modelOpen ? 'true' : 'false'}"
+      title="${isLocked ? '查看模型目录（运行中/已关闭不可热切换）' : '点击快速切换模型 (/model)'}"
+    >
+      ${switchingModel ? '<span class="pulse-dot" aria-hidden="true"></span>' : ICONS.cpu}
+      <span class="truncate">${esc(modelLabel)}</span>
+      ${modelOpen ? ICONS.chevronDown : ICONS.chevronUp}
+    </button>
+  `;
+  syncRegionHtml(container.querySelector('[data-region="composer-model"]'), modelBtnHtml);
+
+  const primaryHtml = isRunning
+    ? `<button id="btnStop" class="btn btn-danger-outline btn-sm" data-cancel-agent="${esc(agent.agent_id)}" type="button">${ICONS.stop}<span>停止</span></button>`
+    : `<button id="btnSend" class="btn btn-primary btn-sm" data-action="send-message" type="button" ${isClosed || sending || uploading ? 'disabled' : ''}>${ICONS.send}<span>${sending ? '发送中…' : '发送'}</span></button>`;
+  syncRegionHtml(container.querySelector('[data-region="composer-primary"]'), primaryHtml);
+
+  const popoverAnchor = container.querySelector('[data-region="composer-popover"]');
+  renderComposerPopover(popoverAnchor, state);
 }
 
-export function renderWorkspace(container, state, callbacks = {}) {
+export function renderWorkspace(container, state, callbacks = {}, options = {}) {
   if (!container) return;
 
   if (!mountedCtx.has(container)) {
@@ -911,7 +963,7 @@ export function renderWorkspace(container, state, callbacks = {}) {
     return;
   }
 
-  // State 4: Active Agent workspace (stable shell keeps composer focus & IME intact across SSE updates)
+  // State 4: Active Agent workspace (stable shell keeps composer & search input IME intact)
   if (container.dataset.viewMode !== 'agent') {
     mountAgentWorkspaceShell(container);
   }
@@ -923,122 +975,59 @@ export function renderWorkspace(container, state, callbacks = {}) {
   container.dataset.activeAgentId = agent.agent_id;
   container.dataset.activeSessionId = curSessionId;
 
-  const topbarEl = container.querySelector('[data-region="topbar"]');
-  if (topbarEl) topbarEl.innerHTML = renderTopbarHtml(agent, state);
-
+  const reason = options.reason || 'full';
+  const targetTurnId = options.targetTurnId ?? null;
+  const targetCompactId = options.targetCompactId ?? null;
   const streamEl = container.querySelector('[data-region="stream"]');
-  if (streamEl) {
-    const distanceFromBottom = streamEl.scrollHeight - streamEl.scrollTop - streamEl.clientHeight;
-    const wasNearBottom = distanceFromBottom < 80;
-    streamEl.innerHTML = renderStreamContentHtml(agent, state);
-    if (switchedContext || wasNearBottom) {
-      streamEl.scrollTop = streamEl.scrollHeight;
+
+  // Fast incremental paths when staying on the same Agent + Session
+  if (!switchedContext) {
+    if (reason === 'tick') {
+      patchStreamDom(streamEl, agent, state, { reason: 'tick' });
+      return;
+    }
+
+    if (reason === 'copied-wait') {
+      syncRegionHtml(container.querySelector('[data-region="topbar"]'), renderTopbarHtml(agent, state));
+      return;
+    }
+
+    if (reason === 'agent-summary') {
+      syncRegionHtml(container.querySelector('[data-region="topbar"]'), renderTopbarHtml(agent, state));
+      syncRegionHtml(
+        container.querySelector('[data-region="closed-banner"]'),
+        renderClosedBannerHtml(agent),
+      );
+      updateComposerRegion(container, agent, state, false);
+      return;
+    }
+
+    if (COMPOSER_ONLY_REASONS.has(reason)) {
+      updateComposerRegion(container, agent, state, false);
+      return;
+    }
+
+    if (STREAM_ONLY_REASONS.has(reason)) {
+      patchStreamDom(streamEl, agent, state, {
+        reason,
+        targetTurnId,
+        targetCompactId,
+        switchedContext: false,
+      });
+      return;
     }
   }
 
-  const closedBannerEl = container.querySelector('[data-region="closed-banner"]');
-  if (closedBannerEl) closedBannerEl.innerHTML = renderClosedBannerHtml(agent);
-
-  const composerErrEl = container.querySelector('[data-region="composer-error"]');
-  if (composerErrEl) composerErrEl.innerHTML = renderComposerErrorHtml(state.composer?.error);
-
-  const isRunning = agent.status === 'running';
-  const isClosed = agent.status === 'closed';
-  const isLocked = isRunning || isClosed;
-  const sending = Boolean(state.composer?.sending);
-  const uploading = Boolean(state.composer?.uploading);
-  const uploadingCount = Number(state.composer?.uploadingCount) || 0;
-  const switchingModel = Boolean(state.composer?.switchingModel);
-  const draft = String(state.composer?.draft || '');
-  const draftSyncSeq = String(state.composer?.draftSyncSeq ?? '');
-
-  const composerBox = container.querySelector('[data-el="composer-box"]');
-  if (composerBox) {
-    composerBox.classList.toggle('is-running', isRunning);
-    composerBox.classList.toggle('is-closed', isClosed);
-    if (isLocked) composerBox.classList.remove('is-file-dragover');
-  }
-
-  const textarea = container.querySelector('[data-el="composer-input"]');
-  if (textarea) {
-    textarea.disabled = isLocked || sending;
-    textarea.placeholder = isRunning
-      ? '当前 Agent 正在执行，请先点击右侧「停止」后再发送下一条消息…'
-      : isClosed
-        ? '当前 Agent 已关闭，请先点击上方「重新激活 Agent」…'
-        : `向 ${agent.name} 发送指令（Enter 发送，Shift+Enter 换行，支持拖入/粘贴文件附件）…`;
-
-    const forceSync = Boolean(draftSyncSeq && textarea.dataset.lastSyncSeq !== draftSyncSeq);
-    if (forceSync) {
-      textarea.dataset.lastSyncSeq = draftSyncSeq;
-      textarea.value = draft;
-      if (!textarea.disabled) {
-        textarea.focus();
-        const caretPos = state.composer?.caretPos;
-        if (typeof caretPos === 'number' && typeof textarea.setSelectionRange === 'function') {
-          try {
-            textarea.setSelectionRange(caretPos, caretPos);
-          } catch (_err) {
-            // ignore unsupported selection range
-          }
-        }
-      }
-    } else if (draft === '' || document.activeElement !== textarea || switchedContext) {
-      if (textarea.value !== draft) textarea.value = draft;
-    }
-  }
-
-  const leftEl = container.querySelector('[data-region="composer-left"]');
-  if (leftEl) {
-    const uploadLabel = uploadingCount > 1 ? `上传中 (${uploadingCount})…` : '上传中…';
-    leftEl.innerHTML = `
-      <button
-        id="btnAttachFile"
-        class="composer-ctl-btn"
-        data-action="attach-file"
-        type="button"
-        title="选择或拖拽文件上传至临时目录，自动插入本地路径"
-        aria-label="添加附件"
-        ${isLocked || uploading ? 'disabled' : ''}
-      >${ICONS.paperclip}<span>附件</span></button>
-      ${
-        uploading
-          ? `<span class="composer-upload-status" role="status"><span class="pulse-dot" aria-hidden="true"></span><span>${esc(uploadLabel)}</span></span>`
-          : isRunning
-            ? `<span class="composer-hint is-running truncate"><span class="pulse-dot" aria-hidden="true"></span><span class="truncate">执行中 · 停止后方可发送或切换模型</span></span>`
-            : isClosed
-              ? `<span class="composer-hint truncate">会话已关闭 · 切换模型与附件已禁用</span>`
-              : `<span class="composer-hint composer-hint-kbd"><span class="kbd">Enter</span><span>发送</span><span class="kbd">Shift+Enter</span><span>换行</span></span>`
-      }
-    `;
-  }
-
-  const modelSelect = container.querySelector('[data-el="composer-model-select"]');
-  if (modelSelect) {
-    const models = resolveAvailableModels(agent, state);
-    const optionsHtml =
-      models.length === 0
-        ? `<option value="${esc(agent.model || '')}">${esc(agent.model || '未配置模型')}</option>`
-        : models
-            .map(
-              (m) =>
-                `<option value="${esc(m.id)}" ${m.id === agent.model ? 'selected' : ''}>${esc(m.id)}</option>`,
-            )
-            .join('');
-    if (modelSelect.dataset.lastHtml !== optionsHtml) {
-      modelSelect.innerHTML = optionsHtml;
-      modelSelect.dataset.lastHtml = optionsHtml;
-    }
-    if (agent.model && modelSelect.value !== agent.model) {
-      modelSelect.value = agent.model;
-    }
-    modelSelect.disabled = isLocked || switchingModel;
-  }
-
-  const primarySlot = container.querySelector('[data-region="composer-primary"]');
-  if (primarySlot) {
-    primarySlot.innerHTML = isRunning
-      ? `<button id="btnStop" class="btn btn-danger-outline btn-sm" data-cancel-agent="${esc(agent.agent_id)}" type="button">${ICONS.stop}<span>停止</span></button>`
-      : `<button id="btnSend" class="btn btn-primary btn-sm" data-action="send-message" type="button" ${isClosed || sending || uploading ? 'disabled' : ''}>${ICONS.send}<span>${sending ? '发送中…' : '发送'}</span></button>`;
-  }
+  syncRegionHtml(container.querySelector('[data-region="topbar"]'), renderTopbarHtml(agent, state));
+  patchStreamDom(streamEl, agent, state, {
+    reason: switchedContext ? 'full' : reason,
+    targetTurnId,
+    targetCompactId,
+    switchedContext,
+  });
+  syncRegionHtml(
+    container.querySelector('[data-region="closed-banner"]'),
+    renderClosedBannerHtml(agent),
+  );
+  updateComposerRegion(container, agent, state, switchedContext);
 }

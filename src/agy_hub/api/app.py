@@ -20,6 +20,7 @@ from agy_hub.api import (
     routes_sessions,
 )
 from agy_hub.biz.agent_service import AgentService
+from agy_hub.biz.compact_service import CompactService
 from agy_hub.biz.preset_service import PresetService
 from agy_hub.biz.project_service import ProjectService
 from agy_hub.biz.session_service import SessionService
@@ -59,6 +60,7 @@ class HubAppState:
     project_service: ProjectService
     agent_service: AgentService
     session_service: SessionService
+    compact_service: CompactService
     started_at: str
     web_dir: Path
     heartbeat_sec: float
@@ -115,6 +117,11 @@ def create_app(
         event_bus=event_bus,
         agent_service=agent_service,
     )
+    compact_service = CompactService(
+        store=store,
+        event_bus=event_bus,
+        agent_service=agent_service,
+    )
     resolved_web_dir = (
         web_dir if web_dir is not None else Path(__file__).resolve().parent.parent / "web"
     )
@@ -130,6 +137,7 @@ def create_app(
         project_service=project_service,
         agent_service=agent_service,
         session_service=session_service,
+        compact_service=compact_service,
         started_at=utc_now_iso(),
         web_dir=resolved_web_dir,
         heartbeat_sec=heartbeat_sec,

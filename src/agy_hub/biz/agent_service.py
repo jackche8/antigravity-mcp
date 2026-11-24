@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from agy_hub.logic.compact_prompt import build_seeded_prompt
 from agy_hub.logic.event_bus import EventBus
 from agy_hub.logic.migrations import derive_session_title
 from agy_hub.logic.models import (
@@ -35,6 +36,7 @@ from agy_hub.logic.models import (
     TokenUsage,
     ToolCallRecord,
     ToolCallStatus,
+    TraceMode,
     Turn,
     TurnStatus,
     UpdateAgentRequest,
@@ -50,6 +52,7 @@ from agy_hub.logic.sdk_adapter import (
     sdk_catalog_ref_to_hub,
 )
 from agy_hub.logic.sqlite_store import AgentRecordWithSecrets, SQLiteStore
+from agy_hub.logic.trace_projection import project_tool_call, project_turn, project_turns
 from agy_hub.logic.upload_store import UploadStore
 from agy_sdk.acp_client import AcpClient, parse_acp_update
 from agy_sdk.catalog import (
@@ -66,6 +69,16 @@ _TERMINAL_TURN_STATUSES: frozenset[TurnStatus] = frozenset(
     {TurnStatus.COMPLETED, TurnStatus.CANCELLED, TurnStatus.ERROR}
 )
 _AUTO_TITLE_PLACEHOLDERS: frozenset[str] = frozenset({"新对话", "初始会话"})
+
+
+@dataclass(frozen=True)
+class CompactAcpHandle:
+    """Non-mutating ACP handle acquired by CompactService for in-place summarization."""
+
+    client: AcpClient
+    acp_session_id: str
+    is_fallback: bool
+    is_ephemeral: bool
 
 
 @dataclass(frozen=True)
@@ -134,6 +147,9 @@ class AgentService:
         self._active_turn_ids: dict[str, str] = {}
         self._turn_cancel_events: dict[str, asyncio.Event] = {}
         self._cancel_reasons: dict[str, str] = {}
+        self._active_cancel_events: dict[str, asyncio.Event] = {}
+        self._active_cancel_reasons: dict[str, str] = {}
+        self._active_operation_acp: dict[str, tuple[AcpClient, str]] = {}
         self._turn_waiters: dict[str, set[asyncio.Event]] = {}
         self._agent_waiters: dict[str, set[asyncio.Event]] = {}
         self._deleted_agents: set[str] = set()
@@ -164,9 +180,12 @@ class AgentService:
             agent_id in self._active_tasks and not self._active_tasks[agent_id].done()
         )
         if cur.status == AgentStatus.RUNNING or has_live_task:
+            busy_op = (
+                f"turn '{cur.active_turn_id}'" if cur.active_turn_id else "an active operation"
+            )
             raise HubError(
                 "AGENT_BUSY",
-                f"Agent '{agent_id}' is running turn '{cur.active_turn_id}'; cancel first.",
+                f"Agent '{agent_id}' is running {busy_op}; cancel first.",
                 status_code=409,
                 details={"agent_id": agent_id, "active_turn_id": cur.active_turn_id},
             )
@@ -186,9 +205,12 @@ class AgentService:
             agent_id in self._active_tasks and not self._active_tasks[agent_id].done()
         )
         if cur.status == AgentStatus.RUNNING or has_live_task:
+            busy_op = (
+                f"turn '{cur.active_turn_id}'" if cur.active_turn_id else "an active operation"
+            )
             raise HubError(
                 "AGENT_BUSY",
-                f"Agent '{agent_id}' is running turn '{cur.active_turn_id}'; cancel first.",
+                f"Agent '{agent_id}' is running {busy_op}; cancel first.",
                 status_code=409,
                 details={"agent_id": agent_id, "active_turn_id": cur.active_turn_id},
             )
@@ -197,6 +219,104 @@ class AgentService:
     def pop_live_client_locked(self, agent_id: str) -> AcpClient | None:
         """Evict live ACP client from pool under lock; caller MUST close() outside lock."""
         return self._acp_pool.pop(agent_id, None)
+
+    def is_deleted(self, agent_id: str) -> bool:
+        """Return True if agent_id has been marked deleted under single-lock lifecycle."""
+        return agent_id in self._deleted_agents
+
+    def register_active_operation_locked(
+        self, agent_id: str, task: asyncio.Task[None], cancel_ev: asyncio.Event
+    ) -> None:
+        """Register a non-turn active agent task (e.g. compaction) into unified cancel tracking."""
+        self._active_tasks[agent_id] = task
+        self._active_cancel_events[agent_id] = cancel_ev
+        self._active_cancel_reasons.pop(agent_id, None)
+        self._active_operation_acp.pop(agent_id, None)
+
+    def bind_active_operation_acp_locked(
+        self, agent_id: str, task: asyncio.Task[None], client: AcpClient, acp_session_id: str
+    ) -> None:
+        """Bind exact ACP client & session_id to an active operation for targeted session/cancel."""
+        if self._active_tasks.get(agent_id) is task:
+            self._active_operation_acp[agent_id] = (client, acp_session_id)
+
+    def get_active_cancel_reason(self, agent_id: str, default: str) -> str:
+        """Read cancellation reason recorded for an active non-turn operation."""
+        return self._active_cancel_reasons.get(agent_id, default)
+
+    def clear_active_operation_locked(self, agent_id: str, task: asyncio.Task[None]) -> None:
+        """Clear non-turn active operation tracking if `task` is still the registered task."""
+        if self._active_tasks.get(agent_id) is task:
+            self._active_tasks.pop(agent_id, None)
+            self._active_cancel_events.pop(agent_id, None)
+            self._active_cancel_reasons.pop(agent_id, None)
+            self._active_operation_acp.pop(agent_id, None)
+
+    async def acquire_acp_for_compact(self, agent_id: str) -> CompactAcpHandle:
+        """Acquire an ACP handle for compaction WITHOUT mutating DB or emitting session.recreated.
+
+        - Reuses a live pooled client when `conversation_id` is available (`is_ephemeral=False`).
+        - Otherwise spawns an ephemeral `AcpClient`: attempts `session/resume` first; falls back
+          to a fresh `session/new` (`is_fallback=True`) without touching `sessions.agy_session_id`.
+        """
+        rec = self._require_record(agent_id)
+        agent = rec.summary
+        existing = self._acp_pool.get(agent.agent_id)
+        if existing is not None and existing.is_alive and agent.conversation_id:
+            return CompactAcpHandle(
+                client=existing,
+                acp_session_id=agent.conversation_id,
+                is_fallback=False,
+                is_ephemeral=False,
+            )
+
+        profile_dir = self._build_profile_for(
+            agent_id=agent.agent_id,
+            name=agent.name,
+            cwd=Path(agent.cwd),
+            system_prompt=agent.system_prompt,
+            exclude_default_components=agent.exclude_default_components,
+            tools=agent.tools,
+            inherit_mcp=agent.inherit_mcp,
+            catalog_refs=agent.catalog_refs,
+            mcp_servers=rec.stored_mcp_servers,
+        )
+        client = AcpClient(
+            agy_bin=self._agy_bin,
+            profile_dir=profile_dir,
+            agent_id=agent.agent_id,
+            control_rpc_timeout_sec=self._control_rpc_timeout_sec,
+            terminate_grace_sec=self._terminate_grace_sec,
+            command_override=self._acp_command_override,
+        )
+        try:
+            await client.start()
+            await client.initialize()
+            is_fallback = False
+            if agent.conversation_id:
+                try:
+                    sid = await client.session_resume(
+                        session_id=agent.conversation_id, cwd=agent.cwd, mcp_servers=[]
+                    )
+                except AcpRpcError:
+                    sid = await client.session_new(cwd=agent.cwd, mcp_servers=[])
+                    is_fallback = True
+            else:
+                sid = await client.session_new(cwd=agent.cwd, mcp_servers=[])
+                is_fallback = True
+
+            await client.session_set_model(session_id=sid, model_id=agent.model)
+            return CompactAcpHandle(
+                client=client,
+                acp_session_id=sid,
+                is_fallback=is_fallback,
+                is_ephemeral=True,
+            )
+        except BaseException:
+            close_task = asyncio.create_task(client.close(force=True))
+            with suppress(BaseException):
+                await asyncio.shield(close_task)
+            raise
 
     def _require_record(self, agent_id: str) -> AgentRecordWithSecrets:
         rec = (
@@ -253,7 +373,7 @@ class AgentService:
     def _snapshot_cancel_target_locked(
         self, agent_id: str, cur: AgentSummary, reason: str
     ) -> _CancelTarget | None:
-        """Capture active task to cancel outside lock; returns None if no live task exists."""
+        """Capture active task (turn or non-turn operation) to cancel outside lock."""
         task = self._active_tasks.get(agent_id)
         if task is None or task.done():
             return None
@@ -263,11 +383,23 @@ class AgentService:
             ev = self._turn_cancel_events.get(turn_id)
             if ev is not None:
                 ev.set()
+            return _CancelTarget(
+                turn_id=turn_id,
+                task=task,
+                client=self._acp_pool.get(agent_id),
+                session_id=cur.conversation_id,
+            )
+
+        self._active_cancel_reasons[agent_id] = reason
+        op_ev = self._active_cancel_events.get(agent_id)
+        if op_ev is not None:
+            op_ev.set()
+        op_acp = self._active_operation_acp.get(agent_id)
         return _CancelTarget(
-            turn_id=turn_id,
+            turn_id=None,
             task=task,
-            client=self._acp_pool.get(agent_id),
-            session_id=cur.conversation_id,
+            client=op_acp[0] if op_acp is not None else self._acp_pool.get(agent_id),
+            session_id=op_acp[1] if op_acp is not None else cur.conversation_id,
         )
 
     # ------------------------------------------------------------------
@@ -281,9 +413,17 @@ class AgentService:
         for turn_id, ev in list(self._turn_cancel_events.items()):
             self._cancel_reasons.setdefault(turn_id, "守护进程关闭中止")
             ev.set()
+        for aid, ev in list(self._active_cancel_events.items()):
+            self._active_cancel_reasons.setdefault(aid, "守护进程关闭中止")
+            ev.set()
 
         tasks = list(self._active_tasks.values())
         clients = list(self._acp_pool.values())
+        seen_ids = {id(c) for c in clients}
+        for op_client, _sid in list(self._active_operation_acp.values()):
+            if id(op_client) not in seen_ids:
+                seen_ids.add(id(op_client))
+                clients.append(op_client)
         self._acp_pool.clear()
 
         for client in clients:
@@ -334,7 +474,8 @@ class AgentService:
         *,
         session_id: str | None = None,
         include_turns: bool = True,
-        turn_limit: int = 50,
+        turn_limit: int = 10,
+        trace_mode: TraceMode = TraceMode.SUMMARY,
     ) -> AgentDetail:
         if session_id is not None and self._store.get_session(summary.agent_id, session_id) is None:
             raise HubError(
@@ -349,16 +490,33 @@ class AgentService:
             if active_ses is not None:
                 active_title = active_ses.title
         session_count = self._store.count_sessions(summary.agent_id)
-        turns = (
-            self._store.list_turns(summary.agent_id, session_id=session_id, limit=turn_limit)
-            if include_turns
-            else []
-        )
+        if include_turns:
+            page = self._store.list_turns_page(
+                summary.agent_id, session_id=session_id, limit=turn_limit
+            )
+            turns = project_turns(page.turns, trace_mode)
+            compacts = page.compacts
+            total_turns = page.total_turns
+            has_more_turns = page.has_more
+            remaining_turns = page.remaining_turns
+            oldest_turn_id = page.oldest_turn_id
+        else:
+            total_turns = self._store.count_turns(summary.agent_id, session_id=session_id)
+            turns = []
+            compacts = []
+            has_more_turns = total_turns > 0
+            remaining_turns = total_turns
+            oldest_turn_id = None
         return AgentDetail(
             **summary.model_dump(),
             active_session_title=active_title,
             session_count=session_count,
             turns=turns,
+            compacts=compacts,
+            total_turns=total_turns,
+            has_more_turns=has_more_turns,
+            remaining_turns=remaining_turns,
+            oldest_turn_id=oldest_turn_id,
         )
 
     def get_agent_detail(
@@ -367,11 +525,16 @@ class AgentService:
         *,
         session_id: str | None = None,
         include_turns: bool = True,
-        turn_limit: int = 50,
+        turn_limit: int = 10,
+        trace_mode: TraceMode = TraceMode.SUMMARY,
     ) -> AgentDetail:
         summary = self._require_record(agent_id).summary
         return self._build_agent_detail(
-            summary, session_id=session_id, include_turns=include_turns, turn_limit=turn_limit
+            summary,
+            session_id=session_id,
+            include_turns=include_turns,
+            turn_limit=turn_limit,
+            trace_mode=trace_mode,
         )
 
     def get_messages(
@@ -380,11 +543,34 @@ class AgentService:
         *,
         session_id: str | None = None,
         turn_id: str | None = None,
+        before_turn_id: str | None = None,
         limit: int = 20,
         offset: int = 0,
         include_trace: bool = True,
+        trace_mode: TraceMode | None = None,
     ) -> MessagesResponse:
+        if turn_id is not None and before_turn_id is not None:
+            raise HubError(
+                "INVALID_PAGINATION",
+                "Cannot specify both 'turn_id' and 'before_turn_id'.",
+                status_code=400,
+                details={"turn_id": turn_id, "before_turn_id": before_turn_id},
+            )
+        if before_turn_id is not None and offset > 0:
+            raise HubError(
+                "INVALID_PAGINATION",
+                "Cannot combine 'before_turn_id' cursor pagination with non-zero 'offset'.",
+                status_code=400,
+                details={"before_turn_id": before_turn_id, "offset": offset},
+            )
+
+        effective_mode = (
+            trace_mode
+            if trace_mode is not None
+            else (TraceMode.FULL if include_trace else TraceMode.NONE)
+        )
         summary = self._require_record(agent_id).summary
+
         if turn_id is not None:
             turn = self._store.get_turn(agent_id, turn_id)
             if turn is None:
@@ -394,27 +580,63 @@ class AgentService:
                     status_code=404,
                     details={"agent_id": agent_id, "turn_id": turn_id},
                 )
-            turns, total = [turn], 1
+            projected_single = project_turn(turn, effective_mode)
             resolved_session_id = turn.session_id or summary.active_session_id
-        else:
-            if session_id is not None:
-                if self._store.get_session(agent_id, session_id) is None:
-                    raise HubError(
-                        "SESSION_NOT_FOUND",
-                        f"Session '{session_id}' was not found for agent '{agent_id}'.",
-                        status_code=404,
-                        details={"agent_id": agent_id, "session_id": session_id},
-                    )
-                resolved_session_id = session_id
-            else:
-                resolved_session_id = summary.active_session_id
-            turns = self._store.list_turns(
-                agent_id, session_id=resolved_session_id, limit=limit, offset=offset
+            return MessagesResponse(
+                agent_id=summary.agent_id,
+                session_id=resolved_session_id,
+                status=summary.status,
+                conversation_id=summary.conversation_id,
+                active_turn_id=summary.active_turn_id,
+                turns=[projected_single],
+                total=1,
+                compacts=[],
+                has_more=False,
+                remaining_turns=0,
+                oldest_turn_id=projected_single.turn_id,
             )
-            total = self._store.count_turns(agent_id, session_id=resolved_session_id)
 
-        if not include_trace:
-            turns = [t.model_copy(update={"thinking": [], "tool_calls": []}) for t in turns]
+        if session_id is not None:
+            if self._store.get_session(agent_id, session_id) is None:
+                raise HubError(
+                    "SESSION_NOT_FOUND",
+                    f"Session '{session_id}' was not found for agent '{agent_id}'.",
+                    status_code=404,
+                    details={"agent_id": agent_id, "session_id": session_id},
+                )
+            resolved_session_id = session_id
+        else:
+            resolved_session_id = summary.active_session_id
+
+        if before_turn_id is not None or offset == 0:
+            page = self._store.list_turns_page(
+                agent_id,
+                session_id=resolved_session_id,
+                limit=limit,
+                before_turn_id=before_turn_id,
+            )
+            return MessagesResponse(
+                agent_id=summary.agent_id,
+                session_id=resolved_session_id,
+                status=summary.status,
+                conversation_id=summary.conversation_id,
+                active_turn_id=summary.active_turn_id,
+                turns=project_turns(page.turns, effective_mode),
+                total=page.total_turns,
+                compacts=page.compacts,
+                has_more=page.has_more,
+                remaining_turns=page.remaining_turns,
+                oldest_turn_id=page.oldest_turn_id,
+            )
+
+        turns = project_turns(
+            self._store.list_turns(
+                agent_id, session_id=resolved_session_id, limit=limit, offset=offset
+            ),
+            effective_mode,
+        )
+        total = self._store.count_turns(agent_id, session_id=resolved_session_id)
+        remaining = max(0, total - offset - len(turns))
         return MessagesResponse(
             agent_id=summary.agent_id,
             session_id=resolved_session_id,
@@ -423,6 +645,10 @@ class AgentService:
             active_turn_id=summary.active_turn_id,
             turns=turns,
             total=total,
+            compacts=[],
+            has_more=remaining > 0,
+            remaining_turns=remaining,
+            oldest_turn_id=turns[0].turn_id if turns else None,
         )
 
     # ------------------------------------------------------------------
@@ -663,8 +889,17 @@ class AgentService:
                 or stored_mcps != rec.stored_mcp_servers
             )
             model_changed = model != cur.model
+            # Skip disk profile rewrite on model-only PATCH while still validating explicit MCP
+            # inputs and updating YAML frontmatter description on name edits.
+            needs_profile_rebuild = (
+                profile_changed
+                or name != cur.name
+                or req.catalog_refs is not None
+                or req.mcp_server_names is not None
+                or req.mcp_servers is not None
+            )
 
-            if cur.status != AgentStatus.CLOSED:
+            if cur.status != AgentStatus.CLOSED and needs_profile_rebuild:
                 self._build_profile_for(
                     agent_id=agent_id,
                     name=name,
@@ -712,7 +947,7 @@ class AgentService:
                 with suppress(Exception):
                     await client.close()
 
-        return self._build_agent_detail(updated, include_turns=True, turn_limit=50)
+        return self._build_agent_detail(updated, include_turns=False)
 
     def clone_agent(self, agent_id: str, req: CloneAgentRequest) -> AgentDetail:
         rec = self._require_record(agent_id)
@@ -917,10 +1152,15 @@ class AgentService:
                 )
                 if cur.status == AgentStatus.RUNNING and has_live_task:
                     if not req.interrupt:
+                        busy_op = (
+                            f"turn '{cur.active_turn_id}'"
+                            if cur.active_turn_id
+                            else "an active operation"
+                        )
                         raise HubError(
                             "AGENT_BUSY",
-                            f"Agent '{agent_id}' is currently running turn '{cur.active_turn_id}'. "
-                            "Pass interrupt=true or cancel the active turn first.",
+                            f"Agent '{agent_id}' is currently running {busy_op}. "
+                            "Pass interrupt=true or cancel the active operation first.",
                             status_code=409,
                             details={"agent_id": agent_id, "active_turn_id": cur.active_turn_id},
                         )
@@ -1217,8 +1457,11 @@ class AgentService:
         except TimeoutError:
             pass
 
-        # Cancel grace expired -> force-kill process group & evict so next turn respawns fresh
-        kill_client = self._acp_pool.pop(agent_id, None) or target.client
+        # Cancel grace expired -> force-kill process group & evict only if it is the pooled client
+        pooled = self._acp_pool.get(agent_id)
+        kill_client = target.client or pooled
+        if kill_client is not None and pooled is kill_client:
+            self._acp_pool.pop(agent_id, None)
         if kill_client is not None:
             with suppress(Exception):
                 await kill_client.close(force=True)
@@ -1338,6 +1581,16 @@ class AgentService:
             rec = self._store.get_agent_with_secrets(agent_id)
             if rec is None:
                 return
+            pending_seed = (
+                self._store.get_pending_compact_summary(turn.session_id)
+                if turn.session_id
+                else ""
+            )
+            # Capture BEFORE clearing pending_compact_summary so the first usage_update overwrites
+            # the estimated post-compact baseline with authoritative ACP token counts.
+            replace_usage_once: list[bool] = [bool(pending_seed)]
+            seed_cleared: list[bool] = [not bool(pending_seed)]
+
             client, sid = await self._ensure_acp_session(rec, turn.turn_id)
 
             if cancel_ev.is_set():
@@ -1345,6 +1598,26 @@ class AgentService:
                 final_agent_status = AgentStatus.INTERRUPTED
                 final_step = self._cancel_reasons.get(turn.turn_id, "回合已被取消")
                 return
+
+            acp_prompt_text = (
+                build_seeded_prompt(pending_seed, turn.user_prompt)
+                if pending_seed
+                else turn.user_prompt
+            )
+
+            def _on_prompt_update(params: dict[str, Any]) -> None:
+                if not seed_cleared[0] and turn.session_id:
+                    self._store.clear_pending_compact_summary(turn.session_id)
+                    seed_cleared[0] = True
+                self._apply_acp_update(
+                    agent_id=agent_id,
+                    turn=turn,
+                    params=params,
+                    elapsed_ms=_elapsed_ms(),
+                    tool_starts=tool_starts,
+                    thinking_start=thinking_start,
+                    replace_usage_once=replace_usage_once,
+                )
 
             async def _watch_cancel(c: AcpClient, session_id: str) -> None:
                 await cancel_ev.wait()
@@ -1356,20 +1629,17 @@ class AgentService:
             try:
                 res = await client.session_prompt(
                     session_id=sid,
-                    prompt_text=turn.user_prompt,
-                    on_update=lambda p: self._apply_acp_update(
-                        agent_id=agent_id,
-                        turn=turn,
-                        params=p,
-                        elapsed_ms=_elapsed_ms(),
-                        tool_starts=tool_starts,
-                        thinking_start=thinking_start,
-                    ),
+                    prompt_text=acp_prompt_text,
+                    on_update=_on_prompt_update,
                 )
             finally:
                 watcher.cancel()
                 with suppress(asyncio.CancelledError):
                     await watcher
+
+            if not seed_cleared[0] and turn.session_id:
+                self._store.clear_pending_compact_summary(turn.session_id)
+                seed_cleared[0] = True
 
             if res.stop_reason.lower() in ("cancelled", "canceled") or cancel_ev.is_set():
                 final_status = TurnStatus.CANCELLED
@@ -1433,7 +1703,8 @@ class AgentService:
                 self._cancel_reasons.pop(turn.turn_id, None)
 
                 if agent_id not in self._deleted_agents and self._store.get_agent(agent_id):
-                    self._store.update_turn(turn)
+                    finalized_turn = project_turn(turn, TraceMode.FULL)
+                    self._store.update_turn(finalized_turn)
                     self._store.update_agent_runtime(
                         agent_id,
                         status=final_agent_status,
@@ -1455,9 +1726,9 @@ class AgentService:
                         HubEvent(
                             type=ev_type,
                             agent_id=agent_id,
-                            turn_id=turn.turn_id,
+                            turn_id=finalized_turn.turn_id,
                             payload={
-                                "turn": turn.model_dump(mode="json"),
+                                "turn": finalized_turn.model_dump(mode="json"),
                                 "agent_status": final_agent_status.value,
                                 "active_step": final_step,
                             },
@@ -1475,6 +1746,7 @@ class AgentService:
         elapsed_ms: int,
         tool_starts: dict[str, float],
         thinking_start: list[float],
+        replace_usage_once: list[bool],
     ) -> None:
         ev = parse_acp_update(params)
         if ev is None:
@@ -1521,12 +1793,15 @@ class AgentService:
             tc_id = ev.tool_call_id or f"tc_{len(turn.tool_calls) + 1}"
             name = ev.tool_name or "tool"
             tool_starts[tc_id] = time.monotonic()
-            record = ToolCallRecord(
-                id=tc_id,
-                tool_name=name,
-                status=ToolCallStatus(ev.tool_status or "running"),
-                args=ev.tool_args,
-                output=ev.tool_output,
+            record = project_tool_call(
+                ToolCallRecord(
+                    id=tc_id,
+                    tool_name=name,
+                    status=ToolCallStatus(ev.tool_status or "running"),
+                    args=ev.tool_args,
+                    output=ev.tool_output,
+                ),
+                strip_body=False,
             )
             turn.tool_calls.append(record)
             step = f"运行工具 {name}"
@@ -1565,6 +1840,10 @@ class AgentService:
             target.duration_ms = max(
                 0, int((time.monotonic() - tool_starts.get(target.id, time.monotonic())) * 1000)
             )
+            projected_target = project_tool_call(target, strip_body=False)
+            target.summary = projected_target.summary
+            target.size_bytes = projected_target.size_bytes
+            target.detail_loaded = True
             step = f"工具 {target.tool_name} · {target.status.value}"
             self._store.update_turn(turn)
             self._store.update_agent_runtime(agent_id, active_step=step, elapsed_ms=elapsed_ms)
@@ -1607,12 +1886,21 @@ class AgentService:
                 out_tok,
                 th_tok,
             )
-            new_usage = TokenUsage(
-                input=max(prev.input, in_tok),
-                output=max(prev.output, out_tok),
-                thinking=max(prev.thinking, th_tok),
-                limit=ev.token_limit or prev.limit or 0,
-            )
+            if replace_usage_once[0]:
+                replace_usage_once[0] = False
+                new_usage = TokenUsage(
+                    input=in_tok,
+                    output=out_tok,
+                    thinking=th_tok,
+                    limit=ev.token_limit or prev.limit or 0,
+                )
+            else:
+                new_usage = TokenUsage(
+                    input=max(prev.input, in_tok),
+                    output=max(prev.output, out_tok),
+                    thinking=max(prev.thinking, th_tok),
+                    limit=ev.token_limit or prev.limit or 0,
+                )
             self._store.update_turn(turn)
             self._store.update_agent_runtime(agent_id, token_usage=new_usage, elapsed_ms=elapsed_ms)
             self._event_bus.publish_ephemeral(
