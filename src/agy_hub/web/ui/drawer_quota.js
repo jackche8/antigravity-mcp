@@ -76,9 +76,9 @@ function renderRuntimeSection(runtimeState, meta) {
   const prevVersion = rt?.previous_version || '';
   const diskTag = formatVersionTag(diskVersion);
   const sectionSub =
-    rt?.auto_update_on_startup === false
-      ? '已关闭启动自动检查，可随时手动触发更新'
-      : '守护进程启动时后台自动检查，可随时手动触发更新';
+    rt?.auto_update_on_startup === true
+      ? '守护进程启动时后台自动检查，可随时手动触发更新'
+      : '默认仅读本地版本，可随时手动触发检查并更新';
 
   const headHtml = `
     <div class="drawer-section-head">

@@ -188,7 +188,7 @@ def build_help_markdown(
         "- **CLI 跨项目与运维命令**：",
         "",
         "```bash",
-        "agy-agent daemon [--host 127.0.0.1] [--port 4319] [--no-auto-update]",
+        "agy-agent daemon [--host 127.0.0.1] [--port 4319] [--auto-update | --no-auto-update]",
         "agy-agent hub status [--json]",
         "agy-agent runtime {status | update | recycle [--agent ID ...] "
         "[--all-idle | --interrupt-running]} [--json]",

@@ -1024,7 +1024,7 @@ class RuntimeSnapshot(BaseModel):
     disk_version: str | None = None
     previous_version: str | None = None
     executable_path: str | None = None
-    auto_update_on_startup: bool = True
+    auto_update_on_startup: bool = False
     update_status: RuntimeUpdateStatus = RuntimeUpdateStatus.IDLE
     last_check_at: str | None = None
     last_check_trigger: RuntimeCheckTrigger | None = None

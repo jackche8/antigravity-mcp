@@ -80,7 +80,7 @@ class RuntimeService:
         agent_service: AgentService,
         runtime_client: AgyRuntimeClient,
         model_catalog: ModelCatalog,
-        auto_update_on_startup: bool = True,
+        auto_update_on_startup: bool = False,
         update_timeout_sec: float = 120.0,
     ) -> None:
         self._store = store

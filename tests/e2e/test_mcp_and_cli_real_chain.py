@@ -713,9 +713,14 @@ async def test_cli_runtime_commands_real_chain(tmp_path: Path) -> None:
     port = _free_port()
     hub_url = f"http://127.0.0.1:{port}"
 
-    # 1. daemon --help exposes --no-auto-update; invalid flag combo rejected; unreachable fails loud
+    # 1. daemon --help exposes --auto-update/--no-auto-update; default is off (local-only)
+    from agy_hub.config import HubConfig
+
+    assert HubConfig().auto_update_on_startup is False
+    assert HubConfig.from_env().auto_update_on_startup is False
     help_daemon = _run_cli(["daemon", "--help"], hub_url=hub_url)
     assert help_daemon.returncode == 0
+    assert "--auto-update" in help_daemon.stdout
     assert "--no-auto-update" in help_daemon.stdout
 
     bad_combo = _run_cli(

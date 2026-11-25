@@ -394,9 +394,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p_daemon.add_argument("--gemini-dir", type=Path, default=None, help="Global ~/.gemini path")
     p_daemon.add_argument("--agy-bin", default=None, help="Path to agy executable")
     p_daemon.add_argument(
-        "--no-auto-update",
-        action="store_true",
-        help="Skip background agy update check on daemon startup",
+        "--auto-update",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable/disable background agy update check on daemon startup (default: off)",
     )
 
     p_hub = sub.add_parser("hub", help="Inspect local Hub daemon")
@@ -527,7 +528,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
             data_dir=args.data_dir,
             global_gemini_dir=args.gemini_dir,
             agy_bin=args.agy_bin,
-            auto_update_on_startup=False if args.no_auto_update else None,
+            auto_update_on_startup=args.auto_update,
         )
         app = create_app(cfg)
         uvicorn.run(app, host=cfg.host, port=cfg.port, log_level="info")

@@ -57,7 +57,7 @@ class HubConfig:
     control_rpc_timeout_sec: float = 30.0
     cancel_grace_timeout_sec: float = 5.0
     models_cache_ttl_sec: float = 300.0
-    auto_update_on_startup: bool = True
+    auto_update_on_startup: bool = False
     agy_update_timeout_sec: float = DEFAULT_AGY_UPDATE_TIMEOUT_SEC
     hub_url_override: str | None = None
 
@@ -122,7 +122,7 @@ class HubConfig:
             else _parse_bool_env(
                 "AGY_HUB_AUTO_UPDATE",
                 os.environ.get("AGY_HUB_AUTO_UPDATE"),
-                default=True,
+                default=False,
             )
         )
         if agy_update_timeout_sec is not None:
