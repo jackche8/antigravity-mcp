@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -49,12 +49,14 @@ from agy_hub.logic.models import (
 from agy_hub.logic.sdk_adapter import (
     hub_catalog_ref_to_sdk,
     hub_mcp_server_to_sdk,
+    hub_token_usage_to_sdk,
     sdk_catalog_ref_to_hub,
+    sdk_token_usage_to_hub,
 )
 from agy_hub.logic.sqlite_store import AgentRecordWithSecrets, SQLiteStore
 from agy_hub.logic.trace_projection import project_tool_call, project_turn, project_turns
 from agy_hub.logic.upload_store import UploadStore
-from agy_sdk.acp_client import AcpClient, parse_acp_update
+from agy_sdk.acp_client import AcpClient, apply_usage_snapshot, parse_acp_update
 from agy_sdk.catalog import (
     DEFAULT_AGENT_TOOLS,
     DEFAULT_MODEL,
@@ -82,11 +84,25 @@ class CompactAcpHandle:
 
 
 @dataclass(frozen=True)
-class _CancelTarget:
+class CancelTarget:
+    """Snapshot of an active turn or non-turn operation to cancel outside `agent_lock`."""
+
     turn_id: str | None
     task: asyncio.Task[None] | None
     client: AcpClient | None
     session_id: str | None
+
+
+@dataclass(frozen=True)
+class LiveAcpProcessEntry:
+    """Read-only live snapshot of an alive pooled `agy acp` subprocess."""
+
+    agent_id: str
+    pid: int
+    server_version: str | None
+    is_running: bool
+    active_turn_id: str | None
+    live_elapsed_ms: int
 
 
 def _ready_step(tools: Sequence[str]) -> str:
@@ -145,6 +161,7 @@ class AgentService:
         self._acp_pool: dict[str, AcpClient] = {}
         self._active_tasks: dict[str, asyncio.Task[None]] = {}
         self._active_turn_ids: dict[str, str] = {}
+        self._active_started_mono: dict[str, float] = {}
         self._turn_cancel_events: dict[str, asyncio.Event] = {}
         self._cancel_reasons: dict[str, str] = {}
         self._active_cancel_events: dict[str, asyncio.Event] = {}
@@ -153,6 +170,8 @@ class AgentService:
         self._turn_waiters: dict[str, set[asyncio.Event]] = {}
         self._agent_waiters: dict[str, set[asyncio.Event]] = {}
         self._deleted_agents: set[str] = set()
+        self._on_pool_changed: Callable[[], None] | None = None
+        self._shutting_down = False
 
     @property
     def active_session_count(self) -> int:
@@ -216,9 +235,65 @@ class AgentService:
             )
         return cur
 
-    def pop_live_client_locked(self, agent_id: str) -> AcpClient | None:
+    def set_on_pool_changed(self, callback: Callable[[], None] | None) -> None:
+        """Register an observer notified whenever live ACP pool or active-task state changes."""
+        self._on_pool_changed = callback
+
+    def _notify_pool_changed(self) -> None:
+        if self._shutting_down or self._on_pool_changed is None:
+            return
+        with suppress(Exception):
+            self._on_pool_changed()
+
+    def _put_pool_client(self, agent_id: str, client: AcpClient) -> None:
+        self._acp_pool[agent_id] = client
+        self._notify_pool_changed()
+
+    def _evict_pool_client(
+        self, agent_id: str, *, expected: AcpClient | None = None
+    ) -> AcpClient | None:
+        if expected is not None and self._acp_pool.get(agent_id) is not expected:
+            return None
+        evicted = self._acp_pool.pop(agent_id, None)
+        if evicted is not None:
+            self._notify_pool_changed()
+        return evicted
+
+    def get_live_client_locked(self, agent_id: str) -> AcpClient | None:
+        """Return the alive pooled ACP client for `agent_id` if present; call under agent_lock."""
+        client = self._acp_pool.get(agent_id)
+        return client if (client is not None and client.is_alive) else None
+
+    def pop_live_client_locked(
+        self, agent_id: str, *, expected: AcpClient | None = None
+    ) -> AcpClient | None:
         """Evict live ACP client from pool under lock; caller MUST close() outside lock."""
-        return self._acp_pool.pop(agent_id, None)
+        return self._evict_pool_client(agent_id, expected=expected)
+
+    def list_live_acp_entries(self) -> list[LiveAcpProcessEntry]:
+        """Return read-only snapshots of all alive pooled ACP subprocesses (filters dead)."""
+        now_mono = time.monotonic()
+        entries: list[LiveAcpProcessEntry] = []
+        for agent_id, client in list(self._acp_pool.items()):
+            if not client.is_alive or client.pid is None:
+                continue
+            task = self._active_tasks.get(agent_id)
+            has_live_task = task is not None and not task.done()
+            started_mono = self._active_started_mono.get(agent_id) if has_live_task else None
+            live_elapsed_ms = (
+                max(0, int((now_mono - started_mono) * 1000)) if started_mono is not None else 0
+            )
+            entries.append(
+                LiveAcpProcessEntry(
+                    agent_id=agent_id,
+                    pid=client.pid,
+                    server_version=client.server_version,
+                    is_running=has_live_task,
+                    active_turn_id=self._active_turn_ids.get(agent_id) if has_live_task else None,
+                    live_elapsed_ms=live_elapsed_ms,
+                )
+            )
+        return entries
 
     def is_deleted(self, agent_id: str) -> bool:
         """Return True if agent_id has been marked deleted under single-lock lifecycle."""
@@ -229,9 +304,11 @@ class AgentService:
     ) -> None:
         """Register a non-turn active agent task (e.g. compaction) into unified cancel tracking."""
         self._active_tasks[agent_id] = task
+        self._active_started_mono[agent_id] = time.monotonic()
         self._active_cancel_events[agent_id] = cancel_ev
         self._active_cancel_reasons.pop(agent_id, None)
         self._active_operation_acp.pop(agent_id, None)
+        self._notify_pool_changed()
 
     def bind_active_operation_acp_locked(
         self, agent_id: str, task: asyncio.Task[None], client: AcpClient, acp_session_id: str
@@ -248,9 +325,11 @@ class AgentService:
         """Clear non-turn active operation tracking if `task` is still the registered task."""
         if self._active_tasks.get(agent_id) is task:
             self._active_tasks.pop(agent_id, None)
+            self._active_started_mono.pop(agent_id, None)
             self._active_cancel_events.pop(agent_id, None)
             self._active_cancel_reasons.pop(agent_id, None)
             self._active_operation_acp.pop(agent_id, None)
+            self._notify_pool_changed()
 
     async def acquire_acp_for_compact(self, agent_id: str) -> CompactAcpHandle:
         """Acquire an ACP handle for compaction WITHOUT mutating DB or emitting session.recreated.
@@ -370,9 +449,9 @@ class AgentService:
             mcp_servers=[hub_mcp_server_to_sdk(s) for s in mcp_servers],
         )
 
-    def _snapshot_cancel_target_locked(
+    def snapshot_cancel_target_locked(
         self, agent_id: str, cur: AgentSummary, reason: str
-    ) -> _CancelTarget | None:
+    ) -> CancelTarget | None:
         """Capture active task (turn or non-turn operation) to cancel outside lock."""
         task = self._active_tasks.get(agent_id)
         if task is None or task.done():
@@ -383,7 +462,7 @@ class AgentService:
             ev = self._turn_cancel_events.get(turn_id)
             if ev is not None:
                 ev.set()
-            return _CancelTarget(
+            return CancelTarget(
                 turn_id=turn_id,
                 task=task,
                 client=self._acp_pool.get(agent_id),
@@ -395,7 +474,7 @@ class AgentService:
         if op_ev is not None:
             op_ev.set()
         op_acp = self._active_operation_acp.get(agent_id)
-        return _CancelTarget(
+        return CancelTarget(
             turn_id=None,
             task=task,
             client=op_acp[0] if op_acp is not None else self._acp_pool.get(agent_id),
@@ -410,6 +489,7 @@ class AgentService:
         return self._store.recover_running_on_startup()
 
     async def shutdown_all_sessions(self) -> None:
+        self._shutting_down = True
         for turn_id, ev in list(self._turn_cancel_events.items()):
             self._cancel_reasons.setdefault(turn_id, "守护进程关闭中止")
             ev.set()
@@ -425,6 +505,7 @@ class AgentService:
                 seen_ids.add(id(op_client))
                 clients.append(op_client)
         self._acp_pool.clear()
+        self._active_started_mono.clear()
 
         for client in clients:
             with suppress(Exception):
@@ -928,7 +1009,7 @@ class AgentService:
             live_client = self._acp_pool.get(agent_id)
             if live_client is not None and live_client.is_alive:
                 if profile_changed:
-                    recycle_client = self._acp_pool.pop(agent_id, None)
+                    recycle_client = self._evict_pool_client(agent_id)
                 elif model_changed and updated.conversation_id:
                     model_update_target = (live_client, updated.conversation_id, updated.model)
 
@@ -942,8 +1023,7 @@ class AgentService:
             try:
                 await client.session_set_model(session_id=sid, model_id=new_model)
             except AcpError:
-                if self._acp_pool.get(agent_id) is client:
-                    self._acp_pool.pop(agent_id, None)
+                self._evict_pool_client(agent_id, expected=client)
                 with suppress(Exception):
                     await client.close()
 
@@ -1025,11 +1105,11 @@ class AgentService:
         while True:
             async with lock:
                 cur = self._require_record(agent_id).summary
-                target = self._snapshot_cancel_target_locked(
+                target = self.snapshot_cancel_target_locked(
                     agent_id, cur, "关闭会话前自动中止"
                 )
                 if target is None:
-                    live_client = self._acp_pool.pop(agent_id, None)
+                    live_client = self._evict_pool_client(agent_id)
                     if cur.status == AgentStatus.CLOSED:
                         updated = cur
                     else:
@@ -1045,7 +1125,7 @@ class AgentService:
                         updated = updated_opt
                         self._publish_agent_updated(updated)
                     break
-            await self._cancel_and_settle_unlocked(agent_id, target)
+            await self.cancel_and_settle_unlocked(agent_id, target)
 
         # Terminate agy acp BEFORE removing --gemini-dir so shutdown hooks cannot recreate it
         if live_client is not None:
@@ -1097,13 +1177,13 @@ class AgentService:
             # wait_for_turn waiters wake with 404 AGENT_DELETED right away.
             self._deleted_agents.add(agent_id)
             self._notify_agent_waiters(agent_id)
-            target = self._snapshot_cancel_target_locked(agent_id, cur, "删除 Agent 前自动中止")
+            target = self.snapshot_cancel_target_locked(agent_id, cur, "删除 Agent 前自动中止")
 
         if target is not None:
-            await self._cancel_and_settle_unlocked(agent_id, target)
+            await self.cancel_and_settle_unlocked(agent_id, target)
 
         async with lock:
-            live_client = self._acp_pool.pop(agent_id, None)
+            live_client = self._evict_pool_client(agent_id)
             # Delete DB row FIRST (cascading historical turns/events), THEN publish agent.deleted
             # with agent_id=None so FK stays satisfied and SSE subscribers still receive it.
             self._store.delete_agent(agent_id)
@@ -1131,13 +1211,31 @@ class AgentService:
     # Turn Dispatch, Cancel, Retry & Wait
     # ------------------------------------------------------------------
 
-    async def send_message(self, agent_id: str, req: SendMessageRequest) -> SendMessageResponse:
+    async def send_message(
+        self,
+        agent_id: str,
+        req: SendMessageRequest,
+        *,
+        expected_session_id: str | None = None,
+    ) -> SendMessageResponse:
         lock = self._lock_for(agent_id)
         interrupted_turn_id: str | None = None
 
         while True:
             async with lock:
                 cur = self._require_record(agent_id).summary
+                if expected_session_id is not None and cur.active_session_id != expected_session_id:
+                    raise HubError(
+                        "SESSION_MISMATCH",
+                        f"Agent '{agent_id}' active session changed to '{cur.active_session_id}', "
+                        f"expected '{expected_session_id}'.",
+                        status_code=409,
+                        details={
+                            "agent_id": agent_id,
+                            "expected_session_id": expected_session_id,
+                            "active_session_id": cur.active_session_id,
+                        },
+                    )
                 if cur.status == AgentStatus.CLOSED:
                     raise HubError(
                         "AGENT_CLOSED",
@@ -1164,7 +1262,7 @@ class AgentService:
                             status_code=409,
                             details={"agent_id": agent_id, "active_turn_id": cur.active_turn_id},
                         )
-                    target = self._snapshot_cancel_target_locked(
+                    target = self.snapshot_cancel_target_locked(
                         agent_id, cur, "被新消息 Interrupt & Send 打断"
                     )
                     assert target is not None
@@ -1193,6 +1291,7 @@ class AgentService:
                         elapsed_ms=0,
                     )
                     self._active_turn_ids[agent_id] = turn_id
+                    self._active_started_mono[agent_id] = time.monotonic()
                     cancel_ev = asyncio.Event()
                     self._turn_cancel_events[turn_id] = cancel_ev
                     self._event_bus.publish_durable(
@@ -1234,9 +1333,10 @@ class AgentService:
                         self._run_turn(agent_id=agent_id, turn=turn, cancel_ev=cancel_ev),
                         name=f"turn-{agent_id}-{turn_id}",
                     )
+                    self._notify_pool_changed()
                     break
 
-            await self._cancel_and_settle_unlocked(agent_id, target)
+            await self.cancel_and_settle_unlocked(agent_id, target)
 
         if not req.wait:
             return SendMessageResponse(
@@ -1312,7 +1412,7 @@ class AgentService:
                 return CancelAgentResponse(
                     agent_id=agent_id, cancelled_turn_id=None, status=cur.status
                 )
-            target = self._snapshot_cancel_target_locked(
+            target = self.snapshot_cancel_target_locked(
                 agent_id, cur, reason or "已被人工立即打断"
             )
             if target is None:
@@ -1320,7 +1420,7 @@ class AgentService:
                     agent_id=agent_id, cancelled_turn_id=None, status=cur.status
                 )
 
-        await self._cancel_and_settle_unlocked(agent_id, target)
+        await self.cancel_and_settle_unlocked(agent_id, target)
         after = self._store.get_agent(agent_id)
         return CancelAgentResponse(
             agent_id=agent_id,
@@ -1442,7 +1542,7 @@ class AgentService:
     # Internal Cancel Convergence, ACP Session Management & Turn Runner
     # ------------------------------------------------------------------
 
-    async def _cancel_and_settle_unlocked(self, agent_id: str, target: _CancelTarget) -> None:
+    async def cancel_and_settle_unlocked(self, agent_id: str, target: CancelTarget) -> None:
         if target.client is not None and target.client.is_alive and target.session_id:
             with suppress(AcpError):
                 await target.client.session_cancel(session_id=target.session_id)
@@ -1460,9 +1560,8 @@ class AgentService:
         # Cancel grace expired -> force-kill process group & evict only if it is the pooled client
         pooled = self._acp_pool.get(agent_id)
         kill_client = target.client or pooled
-        if kill_client is not None and pooled is kill_client:
-            self._acp_pool.pop(agent_id, None)
         if kill_client is not None:
+            self._evict_pool_client(agent_id, expected=kill_client)
             with suppress(Exception):
                 await kill_client.close(force=True)
         if not target.task.done():
@@ -1482,7 +1581,7 @@ class AgentService:
             return existing, agent.conversation_id
 
         if existing is not None:
-            self._acp_pool.pop(agent.agent_id, None)
+            self._evict_pool_client(agent.agent_id, expected=existing)
             with suppress(Exception):
                 await existing.close()
 
@@ -1548,7 +1647,7 @@ class AgentService:
 
             # ALWAYS enforce model via session/set_model after session/new and session/resume
             await client.session_set_model(session_id=sid, model_id=agent.model)
-            self._acp_pool[agent.agent_id] = client
+            self._put_pool_client(agent.agent_id, client)
             return client, sid
         except BaseException:
             # Must catch BaseException (including asyncio.CancelledError) so mid-startup cancel
@@ -1586,9 +1685,6 @@ class AgentService:
                 if turn.session_id
                 else ""
             )
-            # Capture BEFORE clearing pending_compact_summary so the first usage_update overwrites
-            # the estimated post-compact baseline with authoritative ACP token counts.
-            replace_usage_once: list[bool] = [bool(pending_seed)]
             seed_cleared: list[bool] = [not bool(pending_seed)]
 
             client, sid = await self._ensure_acp_session(rec, turn.turn_id)
@@ -1616,7 +1712,6 @@ class AgentService:
                     elapsed_ms=_elapsed_ms(),
                     tool_starts=tool_starts,
                     thinking_start=thinking_start,
-                    replace_usage_once=replace_usage_once,
                 )
 
             async def _watch_cancel(c: AcpClient, session_id: str) -> None:
@@ -1654,8 +1749,8 @@ class AgentService:
             final_agent_status = AgentStatus.INTERRUPTED
             final_step = self._cancel_reasons.get(turn.turn_id, "回合已被取消")
         except AcpError as exc:
-            if client is not None and self._acp_pool.get(agent_id) is client:
-                self._acp_pool.pop(agent_id, None)
+            if client is not None:
+                self._evict_pool_client(agent_id, expected=client)
             if cancel_ev.is_set():
                 final_status = TurnStatus.CANCELLED
                 final_agent_status = AgentStatus.INTERRUPTED
@@ -1699,6 +1794,7 @@ class AgentService:
                     self._active_turn_ids.pop(agent_id, None)
                 if self._active_tasks.get(agent_id) is asyncio.current_task():
                     self._active_tasks.pop(agent_id, None)
+                    self._active_started_mono.pop(agent_id, None)
                 self._turn_cancel_events.pop(turn.turn_id, None)
                 self._cancel_reasons.pop(turn.turn_id, None)
 
@@ -1734,6 +1830,7 @@ class AgentService:
                             },
                         )
                     )
+                self._notify_pool_changed()
 
             self._notify_turn_waiters(turn.turn_id)
 
@@ -1746,7 +1843,6 @@ class AgentService:
         elapsed_ms: int,
         tool_starts: dict[str, float],
         thinking_start: list[float],
-        replace_usage_once: list[bool],
     ) -> None:
         ev = parse_acp_update(params)
         if ev is None:
@@ -1880,27 +1976,12 @@ class AgentService:
         if ev.kind == "usage_update":
             agent = self._store.get_agent(agent_id)
             prev = agent.token_usage if agent is not None else TokenUsage()
-            in_tok, out_tok, th_tok = ev.input_tokens, ev.output_tokens, ev.thinking_tokens
-            turn.token_delta.input, turn.token_delta.output, turn.token_delta.thinking = (
-                in_tok,
-                out_tok,
-                th_tok,
-            )
-            if replace_usage_once[0]:
-                replace_usage_once[0] = False
-                new_usage = TokenUsage(
-                    input=in_tok,
-                    output=out_tok,
-                    thinking=th_tok,
-                    limit=ev.token_limit or prev.limit or 0,
-                )
-            else:
-                new_usage = TokenUsage(
-                    input=max(prev.input, in_tok),
-                    output=max(prev.output, out_tok),
-                    thinking=max(prev.thinking, th_tok),
-                    limit=ev.token_limit or prev.limit or 0,
-                )
+            next_snap = apply_usage_snapshot(hub_token_usage_to_sdk(prev), ev)
+            new_usage = sdk_token_usage_to_hub(next_snap)
+            if (ev.input_tokens + ev.output_tokens + ev.thinking_tokens) > 0:
+                turn.token_delta.input = ev.input_tokens
+                turn.token_delta.output = ev.output_tokens
+                turn.token_delta.thinking = ev.thinking_tokens
             self._store.update_turn(turn)
             self._store.update_agent_runtime(agent_id, token_usage=new_usage, elapsed_ms=elapsed_ms)
             self._event_bus.publish_ephemeral(

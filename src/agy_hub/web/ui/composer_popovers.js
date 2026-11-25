@@ -21,7 +21,7 @@ export const SLASH_COMMANDS = Object.freeze([
   Object.freeze({ name: '/compact', arg: '[侧重点]', desc: '压缩当前会话上下文', mutating: true }),
   Object.freeze({ name: '/model', arg: '[关键词]', desc: '快速切换模型', mutating: true }),
   Object.freeze({ name: '/history', arg: '', desc: '打开历史对话抽屉', mutating: false }),
-  Object.freeze({ name: '/usage', arg: '', desc: '查看额度与模型', mutating: false }),
+  Object.freeze({ name: '/usage', arg: '', desc: '查看运行环境与额度', mutating: false }),
   Object.freeze({ name: '/help', arg: '', desc: '显示斜杠命令速查', mutating: false }),
 ]);
 

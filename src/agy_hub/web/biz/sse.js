@@ -31,6 +31,7 @@ export const SSE_EVENT_TYPES = Object.freeze([
   'preset.created',
   'preset.updated',
   'preset.deleted',
+  'runtime.updated',
   'stream.resync_required',
 ]);
 

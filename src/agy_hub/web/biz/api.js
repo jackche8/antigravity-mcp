@@ -124,6 +124,41 @@ export const api = Object.freeze({
     return requestJson(`/api/models${query}`, options);
   },
 
+  // Runtime: agy CLI version, update & live ACP process switching
+  getRuntime(options) {
+    return requestJson('/api/runtime', options);
+  },
+
+  updateRuntime(options) {
+    return requestJson('/api/runtime/update', { ...options, method: 'POST' });
+  },
+
+  recycleRuntimeProcesses(agentIds = null, options) {
+    const body = {};
+    if (Array.isArray(agentIds)) {
+      const cleaned = agentIds.map((id) => String(id || '').trim()).filter(Boolean);
+      if (cleaned.length > 0) body.agent_ids = cleaned;
+    }
+    return requestJson('/api/runtime/processes/recycle', {
+      ...options,
+      method: 'POST',
+      body,
+    });
+  },
+
+  interruptResumeRuntimeProcesses(agentIds = null, source = 'human', options) {
+    const body = { source: String(source || 'human') };
+    if (Array.isArray(agentIds)) {
+      const cleaned = agentIds.map((id) => String(id || '').trim()).filter(Boolean);
+      if (cleaned.length > 0) body.agent_ids = cleaned;
+    }
+    return requestJson('/api/runtime/processes/interrupt-resume', {
+      ...options,
+      method: 'POST',
+      body,
+    });
+  },
+
   // Projects & Local Directory Browser
   listProjects(options) {
     return requestJson('/api/projects', options);

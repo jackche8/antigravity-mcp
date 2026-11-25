@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import socket
 import subprocess
@@ -40,6 +41,7 @@ from agy_hub.logic.models import (
 )
 from agy_hub.logic.sqlite_store import SQLiteStore
 from agy_sdk.catalog import ModelCatalog
+from agy_sdk.runtime import AgyRuntimeClient
 from agy_sdk.usage import UsageClient
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -105,7 +107,13 @@ class _TestUvicornServer(uvicorn.Server):
 class LiveDaemonHandle:
     """Runs real create_app() + uvicorn in a background thread; supports clean stop."""
 
-    def __init__(self, tmp_path: Path) -> None:
+    def __init__(
+        self,
+        tmp_path: Path,
+        *,
+        version_file: Path | None = None,
+        upgrade_to_version: str | None = None,
+    ) -> None:
         self.port = _free_port()
         self.base_url = f"http://127.0.0.1:{self.port}"
         self.root_tmp = tmp_path
@@ -115,6 +123,9 @@ class LiveDaemonHandle:
         self.proj_a = self.browse_parent / "project-alpha"
         self.proj_b = self.browse_parent / "project-beta"
         self.sample_upload = tmp_path / "说明附件.txt"
+        self.version_file = version_file
+        self.upgrade_to_version = upgrade_to_version
+        self.fail_next_update = False
         self._setup_workspace()
 
         self._server: _TestUvicornServer | None = None
@@ -163,8 +174,6 @@ class LiveDaemonHandle:
 
     def _build_model_catalog(self) -> ModelCatalog:
         def _runner(cmd: Sequence[str], _timeout: float) -> subprocess.CompletedProcess[str]:
-            if "--version" in cmd:
-                return subprocess.CompletedProcess(list(cmd), 0, stdout="1.5.15\n", stderr="")
             return subprocess.CompletedProcess(
                 list(cmd),
                 0,
@@ -185,6 +194,46 @@ class LiveDaemonHandle:
 
         return UsageClient("agy", runner=_runner)
 
+    def _read_disk_version(self) -> str:
+        if self.version_file is not None and self.version_file.is_file():
+            for line in self.version_file.read_text(encoding="utf-8").splitlines():
+                cleaned = line.strip()
+                if cleaned:
+                    return cleaned
+        return "1.5.15"
+
+    def _build_runtime_client(self) -> AgyRuntimeClient:
+        def _runner(cmd: Sequence[str], _timeout: float) -> subprocess.CompletedProcess[str]:
+            if "--version" in cmd:
+                return subprocess.CompletedProcess(
+                    list(cmd), 0, stdout=f"{self._read_disk_version()}\n", stderr=""
+                )
+            if self.fail_next_update:
+                self.fail_next_update = False
+                return subprocess.CompletedProcess(
+                    list(cmd),
+                    1,
+                    stdout="",
+                    stderr="simulated update network timeout",
+                )
+            cur = self._read_disk_version()
+            target = self.upgrade_to_version
+            if self.version_file is not None and target and cur != target:
+                self.version_file.write_text(f"{target}\n", encoding="utf-8")
+                return subprocess.CompletedProcess(
+                    list(cmd), 0, stdout=f"Updated {cur} -> {target}\n", stderr=""
+                )
+            return subprocess.CompletedProcess(
+                list(cmd), 0, stdout="Already up to date.\n", stderr=""
+            )
+
+        return AgyRuntimeClient(
+            "agy",
+            global_gemini_dir=self.gemini_dir,
+            runner=_runner,
+            which=lambda _bin: "/usr/local/bin/agy",
+        )
+
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
             return
@@ -196,12 +245,17 @@ class LiveDaemonHandle:
             agy_bin="agy",
             control_rpc_timeout_sec=5.0,
             cancel_grace_timeout_sec=1.0,
+            auto_update_on_startup=False,
         )
+        acp_cmd = [sys.executable, "-u", str(FAKE_ACP_SCRIPT)]
+        if self.version_file is not None:
+            acp_cmd.extend(["--version-file", str(self.version_file)])
         app = create_app(
             cfg,
-            acp_command_override=[sys.executable, "-u", str(FAKE_ACP_SCRIPT)],
+            acp_command_override=acp_cmd,
             model_catalog=self._build_model_catalog(),
             usage_client=self._build_usage_client(),
+            runtime_client=self._build_runtime_client(),
             web_dir=REAL_WEB_DIR,
             heartbeat_sec=0.25,
         )
@@ -1096,6 +1150,18 @@ def test_v3_lightweight_stream_model_picker_slash_and_compact_real_chain(
         # 5. AC #5: In-place /compact (Stop cancel zero corruption -> real compact + token drop ->
         #    duplicate 409 -> reload persistence -> clean next turn -> /new empty 409)
         # ------------------------------------------------------------------
+        # Earlier fake_acp turns legitimately replaced seeded 64.0k with live 300 tokens
+        # after v4 removed the high-water-mark max() lock; re-seed 64.0k to assert /compact drop.
+        SQLiteStore(live_daemon.data_dir / "hub.db").update_agent_runtime(
+            agent_id,
+            token_usage=TokenUsage(input=48000, output=12000, thinking=4000, limit=200000),
+        )
+        page.reload(wait_until="domcontentloaded")
+        expect(page.locator("#workspace")).to_have_attribute(
+            "data-active-agent-id", agent_id, timeout=5000
+        )
+        composer = page.locator("#composerInput")
+        expect(page.locator(".token-meter")).to_contain_text("64.0k", timeout=5000)
         meter_before = page.locator(".token-meter").inner_text()
         assert "64.0k" in meter_before, f"Expected seeded 64.0k meter, got {meter_before}"
 
@@ -1201,3 +1267,299 @@ def test_v3_lightweight_stream_model_picker_slash_and_compact_real_chain(
         if agent_id:
             page.request.delete(f"{live_daemon.base_url}/api/agents/{agent_id}")
         context.close()
+
+
+def test_v4_runtime_version_management_and_usage_drop_real_chain(
+    tmp_path: Path,
+    browser: Browser,
+) -> None:
+    """Real-chain Playwright E2E for v4 post-compaction usage drop, CLI updates & ACP switching."""
+    ver_file = tmp_path / "agy_version.txt"
+    ver_file.write_text("1.5.16\n", encoding="utf-8")
+    v4_daemon = LiveDaemonHandle(
+        tmp_path / "daemon",
+        version_file=ver_file,
+        upgrade_to_version="1.5.17",
+    )
+    v4_daemon.start()
+
+    context = browser.new_context(viewport={"width": 1280, "height": 800})
+    page = context.new_page()
+
+    console_errors: list[str] = []
+    page_errors: list[str] = []
+    unexpected_http_errors: list[str] = []
+    external_requests: list[str] = []
+    allow_error_status: set[int] = set()
+
+    def _on_request(req: Any) -> None:
+        parsed = urlparse(req.url)
+        if parsed.scheme in ("http", "https") and parsed.hostname not in ("127.0.0.1", "localhost"):
+            external_requests.append(req.url)
+
+    def _on_response(resp: Any) -> None:
+        if resp.status >= 400 and resp.status not in allow_error_status:
+            unexpected_http_errors.append(f"{resp.status} {resp.request.method} {resp.url}")
+
+    def _on_console(msg: Any) -> None:
+        if msg.type != "error":
+            return
+        if allow_error_status and "Failed to load resource" in msg.text:
+            return
+        console_errors.append(msg.text)
+
+    page.on("console", _on_console)
+    page.on("pageerror", lambda err: page_errors.append(str(err)))
+    page.on("request", _on_request)
+    page.on("response", _on_response)
+
+    screenshot_dir_raw = os.environ.get("AGY_V4_SCREENSHOT_DIR", "").strip()
+    screenshot_dir = Path(screenshot_dir_raw) if screenshot_dir_raw else None
+    if screenshot_dir is not None:
+        screenshot_dir.mkdir(parents=True, exist_ok=True)
+
+    idle_agent_id = ""
+    running_agent_id = ""
+    try:
+        # Create two real persistent agents while disk CLI is v1.5.16
+        r1 = page.request.post(
+            f"{v4_daemon.base_url}/api/agents",
+            data=json.dumps({"name": "架构助手", "cwd": str(v4_daemon.proj_a)}),
+            headers={"Content-Type": "application/json"},
+        )
+        assert r1.status == 201, r1.text()
+        idle_agent_id = r1.json()["agent_id"]
+
+        r2 = page.request.post(
+            f"{v4_daemon.base_url}/api/agents",
+            data=json.dumps({"name": "前端与门禁联调测试执行器", "cwd": str(v4_daemon.proj_a)}),
+            headers={"Content-Type": "application/json"},
+        )
+        assert r2.status == 201, r2.text()
+        running_agent_id = r2.json()["agent_id"]
+
+        # ------------------------------------------------------------------
+        # 1. Post-compaction live token meter drop ([USAGE_DROP] -> 53.7k / 1.0M)
+        #    + zero auto-compact threshold config UI (Decision #20)
+        # ------------------------------------------------------------------
+        page.goto(v4_daemon.base_url, wait_until="domcontentloaded")
+        expect(page.locator(f'[data-select-agent="{idle_agent_id}"]')).to_be_visible(timeout=5000)
+        expect(page.locator('[data-el="rail-cli-ver"]')).to_have_text("agy v1.5.16", timeout=5000)
+        expect(page.locator('[data-el="rail-cli-badge"]')).to_contain_text("就绪", timeout=5000)
+        initial_footer_h = page.locator("#btnOpenQuota").evaluate(
+            "el => Math.round(el.getBoundingClientRect().height * 10) / 10"
+        )
+
+        page.locator(f'[data-select-agent="{idle_agent_id}"]').click()
+        expect(page.locator("#workspace")).to_have_attribute(
+            "data-active-agent-id", idle_agent_id, timeout=5000
+        )
+
+        composer = page.locator("#composerInput")
+        composer.fill("[USAGE_DROP] 验证自动压缩用量回落")
+        composer.press("Enter")
+        expect(page.locator(".turn-block").last.locator(".assistant-prose")).to_contain_text(
+            "[USAGE_DROP]", timeout=8000
+        )
+        # Must reflect post-compaction 53.7k / 1.0M, NEVER stuck at high-water 530.0k!
+        expect(page.locator(".token-meter")).to_contain_text("53.7k / 1.0M", timeout=5000)
+        assert "530" not in page.locator(".token-meter").inner_text()
+        assert page.locator("text=自动压缩阈值").count() == 0
+
+        # Reload verifies reduced 53.7k / 1.0M persisted cleanly in SQLite
+        page.reload(wait_until="domcontentloaded")
+        page.locator(f'[data-select-agent="{idle_agent_id}"]').click()
+        expect(page.locator(".token-meter")).to_contain_text("53.7k / 1.0M", timeout=5000)
+
+        # Tag turn DOM node to later prove SSE runtime.updated never rebuilds workspace stream
+        first_turn_id = page.locator(".turn-block").first.get_attribute("data-turn-id")
+        assert first_turn_id
+        page.evaluate(
+            "(tid) => {"
+            ' const el = document.querySelector(`.turn-block[data-turn-id="${tid}"]`);'
+            ' if (el) el.__domIdentity = "v4-stream-alive";'
+            " }",
+            first_turn_id,
+        )
+
+        # Start a live running [HOLD] turn on Running Agent (now both processes live on v1.5.16)
+        send_hold = page.request.post(
+            f"{v4_daemon.base_url}/api/agents/{running_agent_id}/send",
+            data=json.dumps(
+                {"prompt": "[HOLD] long running task", "source": "human", "wait": False}
+            ),
+            headers={"Content-Type": "application/json"},
+        )
+        assert send_hold.status == 202, send_hold.text()
+        expect(
+            page.locator(f'[data-select-agent="{running_agent_id}"].is-running')
+        ).to_be_visible(timeout=5000)
+
+        # ------------------------------------------------------------------
+        # 2. Failed manual `agy update` (502 AGY_UPDATE_FAILED) surfaces inline + rail badge
+        # ------------------------------------------------------------------
+        page.locator("#btnOpenQuota").click()
+        expect(page.locator('[data-el="drawer-title"]')).to_have_text(
+            "运行环境与额度", timeout=5000
+        )
+        expect(page.locator('[data-el="runtime-disk-version"]')).to_have_text(
+            "v1.5.16", timeout=5000
+        )
+
+        v4_daemon.fail_next_update = True
+        allow_error_status.add(502)
+        try:
+            page.locator('[data-action="runtime-update"]').click()
+            expect(page.locator('[data-el="runtime-update-error"]')).to_contain_text(
+                "AGY_UPDATE_FAILED", timeout=8000
+            )
+            expect(page.locator('[data-el="rail-cli-badge"]')).to_contain_text(
+                "更新失败", timeout=5000
+            )
+            err_footer_h = page.locator("#btnOpenQuota").evaluate(
+                "el => Math.round(el.getBoundingClientRect().height * 10) / 10"
+            )
+            assert err_footer_h == initial_footer_h, (
+                f"Rail footer height jitter on error: {initial_footer_h} -> {err_footer_h}"
+            )
+        finally:
+            allow_error_status.discard(502)
+
+        # ------------------------------------------------------------------
+        # 3. Retry manual `agy update` (1.5.16 -> 1.5.17) via inline error Retry button:
+        #    auto-recycles idle outdated process & flags running outdated process (`1 旧版`)
+        # ------------------------------------------------------------------
+        page.locator('[data-el="runtime-update-error"] [data-action="runtime-update"]').click()
+        expect(page.locator('[data-el="runtime-disk-version"]')).to_have_text(
+            "v1.5.17", timeout=8000
+        )
+        expect(page.locator('[data-el="runtime-status-badge"]')).to_contain_text(
+            "已更新 1.5.16 → 1.5.17", timeout=5000
+        )
+        expect(page.locator('[data-el="rail-cli-ver"]')).to_have_text("agy v1.5.17", timeout=5000)
+        expect(page.locator('[data-el="rail-cli-badge"]')).to_contain_text("1 旧版", timeout=5000)
+        expect(page.locator('[data-el="runtime-action-notice"]')).to_contain_text(
+            "自动回收 1 个空闲旧进程", timeout=5000
+        )
+        expect(
+            page.locator(f'[data-runtime-resume-agent="{running_agent_id}"]')
+        ).to_be_visible(timeout=5000)
+        expect(
+            page.locator(f'[data-runtime-process-row="{idle_agent_id}"]')
+        ).to_have_count(0, timeout=5000)
+
+        # ------------------------------------------------------------------
+        # 4. Both idle & running outdated processes (`2 旧版`):
+        #    respawn Idle Agent on v1.5.17, bump disk to v1.5.18, test manual batch idle
+        #    recycle + per-process interrupt-and-resume + responsive 1280x800 & 375x812
+        # ------------------------------------------------------------------
+        send_idle_17 = page.request.post(
+            f"{v4_daemon.base_url}/api/agents/{idle_agent_id}/send",
+            data=json.dumps({"prompt": "respawn on 1.5.17", "source": "human", "wait": True}),
+            headers={"Content-Type": "application/json"},
+        )
+        assert send_idle_17.status == 200, send_idle_17.text()
+
+        # Simulate external CLI upgrade to v1.5.18 on disk and refresh via drawer reopen
+        ver_file.write_text("1.5.18\n", encoding="utf-8")
+        v4_daemon.upgrade_to_version = "1.5.18"
+        page.locator('[data-action="close-drawer"]').first.click()
+        page.locator("#btnOpenQuota").click()
+
+        expect(page.locator('[data-el="runtime-disk-version"]')).to_have_text(
+            "v1.5.18", timeout=5000
+        )
+        expect(page.locator('[data-el="rail-cli-badge"]')).to_contain_text("2 旧版", timeout=5000)
+        expect(page.locator('[data-action="runtime-recycle-idle"]')).to_contain_text(
+            "回收全部空闲旧进程 (1)", timeout=5000
+        )
+        expect(page.locator('[data-action="runtime-resume-running"]')).to_contain_text(
+            "打断并切新版续跑 (1)", timeout=5000
+        )
+        stale_footer_h = page.locator("#btnOpenQuota").evaluate(
+            "el => Math.round(el.getBoundingClientRect().height * 10) / 10"
+        )
+        assert stale_footer_h == initial_footer_h, (
+            f"Rail footer height jitter on stale: {initial_footer_h} -> {stale_footer_h}"
+        )
+
+        _assert_no_horizontal_overflow(page, "v4-desktop-1280x800-outdated")
+        if screenshot_dir is not None:
+            page.evaluate(
+                '() => { const b = document.querySelector(\'[data-el="drawer-body"]\');'
+                " if (b) b.scrollTop = 0; }"
+            )
+            page.screenshot(
+                path=str(screenshot_dir / "v4-live-outdated-desktop.png"),
+                animations="disabled",
+            )
+
+        page.set_viewport_size({"width": 375, "height": 812})
+        _assert_no_horizontal_overflow(page, "v4-mobile-375x812-outdated")
+        if screenshot_dir is not None:
+            page.evaluate(
+                '() => { const b = document.querySelector(\'[data-el="drawer-body"]\');'
+                " if (b) b.scrollTop = 0; }"
+            )
+            page.screenshot(
+                path=str(screenshot_dir / "v4-live-mobile-375.png"),
+                animations="disabled",
+            )
+        page.set_viewport_size({"width": 1280, "height": 800})
+
+        # Manual batch idle recycle -> removes Idle Agent from live pool (2 旧版 -> 1 旧版)
+        page.locator('[data-action="runtime-recycle-idle"]').click()
+        expect(page.locator('[data-el="rail-cli-badge"]')).to_contain_text("1 旧版", timeout=8000)
+        expect(
+            page.locator(f'[data-runtime-process-row="{idle_agent_id}"]')
+        ).to_have_count(0, timeout=5000)
+
+        # Per-process interrupt-and-resume on Running Agent -> switches to v1.5.18 & settles
+        page.locator(f'[data-runtime-resume-agent="{running_agent_id}"]').click()
+        expect(
+            page.locator(f'[data-runtime-process-row="{running_agent_id}"]')
+        ).to_contain_text("v1.5.18 · 最新", timeout=10000)
+        expect(page.locator('[data-el="rail-cli-badge"]')).not_to_contain_text("旧版", timeout=5000)
+
+        # ------------------------------------------------------------------
+        # 5. Out-of-band SSE `runtime.updated` push updates left rail & drawer live
+        #    WITHOUT any browser click/reload AND preserves workspace DOM identity
+        # ------------------------------------------------------------------
+        ext_update = page.request.post(f"{v4_daemon.base_url}/api/runtime/update")
+        assert ext_update.status == 200, ext_update.text()
+        expect(page.locator('[data-el="runtime-status-badge"]')).to_contain_text(
+            "已是最新 1.5.18", timeout=5000
+        )
+        expect(page.locator('[data-el="rail-cli-badge"]')).to_contain_text("已最新", timeout=5000)
+        latest_footer_h = page.locator("#btnOpenQuota").evaluate(
+            "el => Math.round(el.getBoundingClientRect().height * 10) / 10"
+        )
+        assert latest_footer_h == initial_footer_h, (
+            f"Rail footer height jitter on latest: {initial_footer_h} -> {latest_footer_h}"
+        )
+
+        # Verify workspace turn DOM node survived SSE runtime.updated untouched!
+        assert _read_dom_identity(page, first_turn_id) == "v4-stream-alive", (
+            "SSE runtime.updated unexpectedly rebuilt workspace stream DOM!"
+        )
+
+        if screenshot_dir is not None:
+            page.evaluate(
+                '() => { const b = document.querySelector(\'[data-el="drawer-body"]\');'
+                " if (b) b.scrollTop = 0; }"
+            )
+            page.screenshot(
+                path=str(screenshot_dir / "v4-live-updated-desktop.png"),
+                animations="disabled",
+            )
+
+        assert console_errors == [], f"Console errors: {console_errors}"
+        assert page_errors == [], f"Uncaught page errors: {page_errors}"
+        assert unexpected_http_errors == [], f"Unexpected HTTP >= 400: {unexpected_http_errors}"
+        assert external_requests == [], f"Unexpected external requests: {external_requests}"
+    finally:
+        for aid in (idle_agent_id, running_agent_id):
+            if aid:
+                page.request.delete(f"{v4_daemon.base_url}/api/agents/{aid}")
+        context.close()
+        v4_daemon.stop()

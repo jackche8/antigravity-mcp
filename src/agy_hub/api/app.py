@@ -17,12 +17,14 @@ from agy_hub.api import (
     routes_meta,
     routes_presets,
     routes_projects,
+    routes_runtime,
     routes_sessions,
 )
 from agy_hub.biz.agent_service import AgentService
 from agy_hub.biz.compact_service import CompactService
 from agy_hub.biz.preset_service import PresetService
 from agy_hub.biz.project_service import ProjectService
+from agy_hub.biz.runtime_service import RuntimeService
 from agy_hub.biz.session_service import SessionService
 from agy_hub.config import HubConfig
 from agy_hub.logic.event_bus import EventBus
@@ -33,6 +35,7 @@ from agy_hub.logic.upload_store import UploadStore
 from agy_sdk.catalog import ModelCatalog
 from agy_sdk.errors import AgySdkError
 from agy_sdk.profile_store import ProfileStore
+from agy_sdk.runtime import AgyRuntimeClient
 from agy_sdk.usage import UsageClient
 
 _STATIC_MEDIA_TYPES: dict[str, str] = {
@@ -56,14 +59,32 @@ class HubAppState:
     upload_store: UploadStore
     model_catalog: ModelCatalog
     usage_client: UsageClient
+    runtime_client: AgyRuntimeClient
     preset_service: PresetService
     project_service: ProjectService
     agent_service: AgentService
     session_service: SessionService
     compact_service: CompactService
+    runtime_service: RuntimeService
     started_at: str
     web_dir: Path
     heartbeat_sec: float
+
+
+def _sanitize_validation_errors(errors: Sequence[object]) -> list[object]:
+    sanitized: list[object] = []
+    for err in errors:
+        if isinstance(err, dict):
+            item = dict(err)
+            ctx = item.get("ctx")
+            if isinstance(ctx, dict):
+                item["ctx"] = {
+                    k: str(v) if isinstance(v, BaseException) else v for k, v in ctx.items()
+                }
+            sanitized.append(item)
+        else:
+            sanitized.append(str(err))
+    return sanitized
 
 
 def _error_response(
@@ -81,6 +102,7 @@ def create_app(
     acp_command_override: Sequence[str] | None = None,
     model_catalog: ModelCatalog | None = None,
     usage_client: UsageClient | None = None,
+    runtime_client: AgyRuntimeClient | None = None,
     web_dir: Path | None = None,
     heartbeat_sec: float = 15.0,
     subscriber_queue_size: int = 256,
@@ -95,6 +117,11 @@ def create_app(
         cfg.agy_bin, cache_ttl_sec=cfg.models_cache_ttl_sec
     )
     usage = usage_client or UsageClient(cfg.agy_bin)
+    rt_client = runtime_client or AgyRuntimeClient(
+        cfg.agy_bin,
+        global_gemini_dir=cfg.global_gemini_dir,
+        update_timeout_sec=cfg.agy_update_timeout_sec,
+    )
     preset_service = PresetService(
         store=store,
         event_bus=event_bus,
@@ -122,6 +149,16 @@ def create_app(
         event_bus=event_bus,
         agent_service=agent_service,
     )
+    runtime_service = RuntimeService(
+        store=store,
+        event_bus=event_bus,
+        agent_service=agent_service,
+        runtime_client=rt_client,
+        model_catalog=catalog,
+        auto_update_on_startup=cfg.auto_update_on_startup,
+        update_timeout_sec=cfg.agy_update_timeout_sec,
+    )
+    agent_service.set_on_pool_changed(runtime_service.broadcast_snapshot)
     resolved_web_dir = (
         web_dir if web_dir is not None else Path(__file__).resolve().parent.parent / "web"
     )
@@ -133,11 +170,13 @@ def create_app(
         upload_store=upload_store,
         model_catalog=catalog,
         usage_client=usage,
+        runtime_client=rt_client,
         preset_service=preset_service,
         project_service=project_service,
         agent_service=agent_service,
         session_service=session_service,
         compact_service=compact_service,
+        runtime_service=runtime_service,
         started_at=utc_now_iso(),
         web_dir=resolved_web_dir,
         heartbeat_sec=heartbeat_sec,
@@ -147,9 +186,12 @@ def create_app(
     async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
         hub_state.preset_service.seed_defaults()
         hub_state.agent_service.recover_on_startup()
+        if hub_state.config.auto_update_on_startup:
+            hub_state.runtime_service.start_startup_check()
         try:
             yield
         finally:
+            await hub_state.runtime_service.shutdown()
             await hub_state.agent_service.shutdown_all_sessions()
 
     app = FastAPI(title="Antigravity Agent Hub", version="0.1.0", lifespan=_lifespan)
@@ -177,7 +219,7 @@ def create_app(
             422,
             "VALIDATION_ERROR",
             "Request validation failed.",
-            {"errors": list(exc.errors())},
+            {"errors": _sanitize_validation_errors(exc.errors())},
         )
 
     @app.exception_handler(StarletteHTTPException)
@@ -195,6 +237,7 @@ def create_app(
     # Mount all API & page routers (single registration source)
     app.include_router(routes_meta.router)
     app.include_router(routes_meta.page_router)
+    app.include_router(routes_runtime.router)
     app.include_router(routes_projects.router)
     app.include_router(routes_agents.router)
     app.include_router(routes_sessions.router)

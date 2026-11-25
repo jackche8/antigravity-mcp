@@ -305,6 +305,72 @@ async def _cmd_sessions(
     return EXIT_ERROR
 
 
+async def _cmd_runtime(
+    hub_url: str,
+    *,
+    action: str,
+    agent_ids: list[str] | None = None,
+    interrupt_running: bool = False,
+    as_json: bool,
+) -> int:
+    try:
+        async with HubClient(hub_url) as client:
+            if action == "status":
+                snap = await client.get_runtime()
+                if as_json:
+                    sys.stdout.write(snap.model_dump_json() + "\n")
+                else:
+                    ver = snap.disk_version or "unknown"
+                    sys.stdout.write(
+                        f"agy={ver}\tstatus={snap.update_status.value}\t"
+                        f"processes={snap.total_processes}\toutdated={snap.outdated_count} "
+                        f"(idle={snap.outdated_idle_count}, running={snap.outdated_running_count})"
+                        "\n"
+                    )
+                    for proc in snap.processes:
+                        flag = "outdated" if proc.is_outdated else "current"
+                        pver = proc.acp_version or "unknown"
+                        sys.stdout.write(
+                            f"  {proc.agent_id}\t{proc.status.value}\t{flag}\t"
+                            f"v={pver}\tpid={proc.pid}\t{proc.agent_name}\n"
+                        )
+                return EXIT_COMPLETED
+            if action == "update":
+                upd = await client.update_runtime()
+                if as_json:
+                    sys.stdout.write(upd.model_dump_json() + "\n")
+                else:
+                    prev_v = upd.previous_version or "unknown"
+                    cur_v = upd.current_version or "unknown"
+                    state = "updated" if upd.changed else "up_to_date"
+                    sys.stdout.write(
+                        f"{state}\t{prev_v} -> {cur_v}\trecycled={upd.recycled_count}\n"
+                    )
+                return EXIT_COMPLETED
+            if action == "recycle":
+                if interrupt_running:
+                    act = await client.interrupt_resume_runtime_processes(
+                        agent_ids=agent_ids, source=Origin.CLI.value
+                    )
+                else:
+                    act = await client.recycle_runtime_processes(agent_ids=agent_ids)
+                if as_json:
+                    sys.stdout.write(act.model_dump_json() + "\n")
+                else:
+                    sys.stdout.write(
+                        f"recycled={act.recycled_count}\tresumed={act.resumed_count}\t"
+                        f"skipped={act.skipped_count}\tfailed={act.failed_count}\n"
+                    )
+                    for item in act.results:
+                        sys.stdout.write(
+                            f"  {item.agent_id}\t{item.outcome.value}\t{item.reason}\n"
+                        )
+                return EXIT_COMPLETED
+    except HubError as exc:
+        return _print_error(exc, as_json=as_json)
+    return EXIT_ERROR
+
+
 def _add_leaf_hub_flags(p: argparse.ArgumentParser, *, inherit_json: bool = False) -> None:
     p.add_argument("--hub-url", default=argparse.SUPPRESS)
     if inherit_json:
@@ -327,6 +393,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_daemon.add_argument("--data-dir", type=Path, default=None, help="Persistent data directory")
     p_daemon.add_argument("--gemini-dir", type=Path, default=None, help="Global ~/.gemini path")
     p_daemon.add_argument("--agy-bin", default=None, help="Path to agy executable")
+    p_daemon.add_argument(
+        "--no-auto-update",
+        action="store_true",
+        help="Skip background agy update check on daemon startup",
+    )
 
     p_hub = sub.add_parser("hub", help="Inspect local Hub daemon")
     hub_sub = p_hub.add_subparsers(dest="hub_cmd", required=True)
@@ -404,6 +475,44 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ses_del.add_argument("session_id")
     _add_leaf_hub_flags(p_ses_del, inherit_json=True)
 
+    p_runtime = sub.add_parser(
+        "runtime", help="Inspect agy CLI version, run updates, and switch outdated ACP processes"
+    )
+    p_runtime.add_argument("--hub-url", default=argparse.SUPPRESS)
+    p_runtime.add_argument("--json", action="store_true", dest="as_json", default=False)
+    rt_sub = p_runtime.add_subparsers(dest="runtime_cmd", required=True)
+
+    p_rt_status = rt_sub.add_parser("status", help="Show disk agy version & live ACP processes")
+    _add_leaf_hub_flags(p_rt_status, inherit_json=True)
+
+    p_rt_update = rt_sub.add_parser(
+        "update", help="Run agy update and auto-recycle idle outdated ACP processes"
+    )
+    _add_leaf_hub_flags(p_rt_update, inherit_json=True)
+
+    p_rt_recycle = rt_sub.add_parser(
+        "recycle", help="Recycle idle outdated ACP processes or interrupt & resume running ones"
+    )
+    p_rt_recycle.add_argument(
+        "--agent",
+        dest="agent_ids",
+        action="append",
+        default=None,
+        help="Target specific agent_id (repeatable)",
+    )
+    rt_mode = p_rt_recycle.add_mutually_exclusive_group()
+    rt_mode.add_argument(
+        "--all-idle",
+        action="store_true",
+        help="Recycle all idle outdated ACP processes",
+    )
+    rt_mode.add_argument(
+        "--interrupt-running",
+        action="store_true",
+        help="Interrupt running outdated ACP processes and auto-resume on the new version",
+    )
+    _add_leaf_hub_flags(p_rt_recycle, inherit_json=True)
+
     return parser
 
 
@@ -418,6 +527,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
             data_dir=args.data_dir,
             global_gemini_dir=args.gemini_dir,
             agy_bin=args.agy_bin,
+            auto_update_on_startup=False if args.no_auto_update else None,
         )
         app = create_app(cfg)
         uvicorn.run(app, host=cfg.host, port=cfg.port, log_level="info")
@@ -495,6 +605,18 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 q=getattr(args, "q", None),
                 title=getattr(args, "title", None),
                 session_id=getattr(args, "session_id", None),
+                as_json=args.as_json,
+            )
+        )
+    if args.command == "runtime":
+        if args.runtime_cmd == "recycle" and args.all_idle and args.agent_ids:
+            parser.error("--all-idle cannot be combined with --agent")
+        return asyncio.run(
+            _cmd_runtime(
+                cfg.hub_url,
+                action=args.runtime_cmd,
+                agent_ids=getattr(args, "agent_ids", None),
+                interrupt_running=bool(getattr(args, "interrupt_running", False)),
                 as_json=args.as_json,
             )
         )

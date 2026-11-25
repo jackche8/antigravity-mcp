@@ -84,6 +84,8 @@ export const ICONS = Object.freeze({
     '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>',
   spark:
     '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v4"/><path d="M12 17v4"/><path d="M3 12h4"/><path d="M17 12h4"/><path d="m5.6 5.6 2.8 2.8"/><path d="m15.6 15.6 2.8 2.8"/><path d="m18.4 5.6-2.8 2.8"/><path d="m8.4 15.6-2.8 2.8"/></svg>',
+  fastForward:
+    '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 19 22 12 13 5 13 19"/><polygon points="2 19 11 12 2 5 2 19"/></svg>',
 });
 
 export const STATUS_META = Object.freeze({
@@ -112,6 +114,25 @@ export const TOOL_STATUS_META = Object.freeze({
   error: '失败',
   cancelled: '已取消',
 });
+
+export const RUNTIME_TRIGGER_META = Object.freeze({
+  startup: '启动自动检查',
+  manual: '手动检查',
+});
+
+export function formatRuntimeTrigger(trigger) {
+  if (trigger == null || String(trigger).trim() === '') return '';
+  if (Object.prototype.hasOwnProperty.call(RUNTIME_TRIGGER_META, trigger)) {
+    return RUNTIME_TRIGGER_META[trigger];
+  }
+  return String(trigger);
+}
+
+export function formatVersionTag(version) {
+  const cleaned = String(version ?? '').trim();
+  if (!cleaned) return '';
+  return cleaned.startsWith('v') || cleaned.startsWith('V') ? `v${cleaned.slice(1)}` : `v${cleaned}`;
+}
 
 export function renderStatusBadge(status) {
   if (!Object.prototype.hasOwnProperty.call(STATUS_META, status)) {

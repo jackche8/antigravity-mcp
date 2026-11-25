@@ -1,7 +1,7 @@
 /**
  * Pure UI component: Right slide-over drawer.
  * Handles Inspector, Create/Edit Agent, Presets CRUD, and delegates
- * History (`drawer_history.js`), Quota & Models (`drawer_quota.js`),
+ * History (`drawer_history.js`), Runtime, Quota & Models (`drawer_quota.js`),
  * and Local FS Browser (`drawer_fs.js`) to dedicated lean sub-drawers.
  * Zero network calls, zero localStorage access, zero hardcoded models/tools.
  */
@@ -1399,8 +1399,8 @@ export function renderDrawer(backdropEl, state, callbacks = {}) {
     bodyEl.innerHTML = renderHistoryDrawerBody(state);
     footerEl.innerHTML = renderHistoryDrawerFooter(state);
   } else if (drawer.type === 'quota') {
-    titleEl.textContent = '账号额度与可用模型';
-    subtitle = '实时查询本机 agy 账号额度桶与可用模型目录';
+    titleEl.textContent = '运行环境与额度';
+    subtitle = '本机 agy CLI 版本与更新、活跃 ACP 进程、账号额度与模型目录';
     bodyEl.innerHTML = renderQuotaDrawerBody(state);
     footerEl.innerHTML = renderQuotaDrawerFooter(state);
   } else if (drawer.type === 'fs-browser') {

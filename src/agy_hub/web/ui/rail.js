@@ -9,6 +9,7 @@ import {
   ORIGIN_META,
   formatCompactElapsed,
   formatCompactRelativeTime,
+  formatVersionTag,
   renderCompactOriginTag,
   shortProjectName,
 } from './icons.js';
@@ -580,11 +581,99 @@ function renderProjectTreeHtml(state) {
   return nodesHtml;
 }
 
+function resolveRailRuntimeDisplay(state) {
+  const runtimeState = state.runtime || null;
+  const rt = runtimeState?.data || null;
+  const diskVersion = rt?.disk_version || state.meta?.agy_version || '';
+  const verTag = formatVersionTag(diskVersion);
+  const verLabel = verTag
+    ? `agy ${verTag}`
+    : runtimeState?.loading
+      ? 'agy 检测中…'
+      : 'agy CLI';
+  const verTitle = verTag ? `磁盘 agy CLI 版本：${verTag}` : '本机 agy CLI 运行环境';
+
+  const updateStatus = runtimeState?.updating ? 'updating' : rt?.update_status || 'idle';
+  const outdatedCount = Number(rt?.outdated_count) || 0;
+  const hasError =
+    updateStatus === 'error' || Boolean(rt?.update_error) || Boolean(runtimeState?.error);
+
+  if (updateStatus === 'updating') {
+    return {
+      verLabel,
+      verTitle,
+      badgeCls: 'is-updating',
+      badgeIcon: '<span class="pulse-dot" aria-hidden="true"></span>',
+      badgeText: '更新中',
+      triggerCls: '',
+    };
+  }
+  if (hasError) {
+    return {
+      verLabel,
+      verTitle,
+      badgeCls: 'is-error',
+      badgeIcon: ICONS.alert,
+      badgeText: '更新失败',
+      triggerCls: 'has-error',
+    };
+  }
+  if (outdatedCount > 0) {
+    return {
+      verLabel,
+      verTitle,
+      badgeCls: 'is-stale',
+      badgeIcon: ICONS.alert,
+      badgeText: `${outdatedCount} 旧版`,
+      triggerCls: 'has-alert',
+    };
+  }
+  if (updateStatus === 'up_to_date' || updateStatus === 'updated') {
+    return {
+      verLabel,
+      verTitle,
+      badgeCls: 'is-latest',
+      badgeIcon: ICONS.check,
+      badgeText: '已最新',
+      triggerCls: '',
+    };
+  }
+  if (runtimeState?.loading && !rt) {
+    return {
+      verLabel,
+      verTitle,
+      badgeCls: '',
+      badgeIcon: '',
+      badgeText: '检测中…',
+      triggerCls: '',
+    };
+  }
+  if (updateStatus === 'idle') {
+    return {
+      verLabel,
+      verTitle,
+      badgeCls: '',
+      badgeIcon: ICONS.check,
+      badgeText: '就绪',
+      triggerCls: '',
+    };
+  }
+  return {
+    verLabel,
+    verTitle,
+    badgeCls: '',
+    badgeIcon: '',
+    badgeText: String(updateStatus),
+    triggerCls: '',
+  };
+}
+
 function renderRailFooterHtml(state) {
   const modelsCount =
     state.modelsCatalog?.data?.models?.length ?? state.meta?.models?.length ?? 0;
   const usageData = state.usage?.data || null;
   const buckets = Array.isArray(usageData?.buckets) ? usageData.buckets.slice(0, 2) : [];
+  const runtimeDisplay = resolveRailRuntimeDisplay(state);
 
   let miniBarsHtml = '';
   if (buckets.length > 0) {
@@ -617,23 +706,33 @@ function renderRailFooterHtml(state) {
   } else if (state.usage?.error) {
     miniBarsHtml = `<div class="quota-mini-hint is-err truncate">${esc(state.usage.error.message || '额度查询失败')}</div>`;
   } else {
-    miniBarsHtml = `<div class="quota-mini-hint">点击查看实时额度与可用模型</div>`;
+    miniBarsHtml = `<div class="quota-mini-hint">点击查看运行环境、实时额度与模型</div>`;
   }
 
   return `
     <button
       id="btnOpenQuota"
-      class="quota-trigger"
+      class="quota-trigger ${runtimeDisplay.triggerCls}"
       data-action="open-quota"
       type="button"
-      aria-label="查看账号额度与可用模型"
+      aria-label="打开运行环境与额度抽屉"
     >
       <div class="quota-trigger-top">
-        <span class="quota-trigger-title">
+        <span class="quota-trigger-title truncate">
           ${ICONS.barChart}
-          <span>额度与模型</span>
+          <span class="truncate">运行环境与额度</span>
         </span>
         <span class="quota-trigger-count mono">${modelsCount > 0 ? `${modelsCount} 模型 ›` : '查看 ›'}</span>
+      </div>
+      <div class="rail-cli-row" data-el="rail-cli-row">
+        <span class="rail-cli-ver mono truncate" data-el="rail-cli-ver" title="${esc(runtimeDisplay.verTitle)}">
+          ${ICONS.terminal}
+          <span class="truncate">${esc(runtimeDisplay.verLabel)}</span>
+        </span>
+        <span class="rail-cli-badge ${runtimeDisplay.badgeCls}" data-el="rail-cli-badge">
+          ${runtimeDisplay.badgeIcon}
+          <span>${esc(runtimeDisplay.badgeText)}</span>
+        </span>
       </div>
       ${miniBarsHtml}
     </button>

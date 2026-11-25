@@ -14,9 +14,11 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
+import httpx
 from mcp.client.session import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 
+from agy_hub.logic.hub_client import HubClient
 from agy_hub.mcp_bridge.server import file_uri_to_path
 
 FAKE_ACP_SCRIPT = Path(__file__).resolve().parents[1] / "helpers" / "fake_acp.py"
@@ -28,12 +30,14 @@ import uvicorn
 from agy_hub.api.app import create_app
 from agy_hub.config import HubConfig
 from agy_sdk.catalog import ModelCatalog
+from agy_sdk.runtime import AgyRuntimeClient
 from agy_sdk.usage import UsageClient
 
 port = int(sys.argv[1])
 data_dir = Path(sys.argv[2])
 gemini_dir = Path(sys.argv[3])
 fake_acp = sys.argv[4]
+ver_file = Path(sys.argv[5])
 
 class _ReadyServer(uvicorn.Server):
     async def startup(self, sockets=None):
@@ -43,8 +47,6 @@ class _ReadyServer(uvicorn.Server):
 
 def _runner(cmd, _timeout):
     import subprocess
-    if "--version" in cmd:
-        return subprocess.CompletedProcess(list(cmd), 0, stdout="1.5.14\\n", stderr="")
     return subprocess.CompletedProcess(
         list(cmd),
         0,
@@ -54,6 +56,23 @@ def _runner(cmd, _timeout):
         ),
         stderr="",
     )
+
+def _runtime_runner(cmd, _timeout):
+    import subprocess
+    if "--version" in cmd:
+        ver = ver_file.read_text(encoding="utf-8").strip() if ver_file.is_file() else "1.5.16"
+        return subprocess.CompletedProcess(list(cmd), 0, stdout=f"{ver}\\n", stderr="")
+    if "update" in cmd:
+        cur = ver_file.read_text(encoding="utf-8").strip() if ver_file.is_file() else "1.5.16"
+        if cur == "1.5.16":
+            ver_file.write_text("1.5.17", encoding="utf-8")
+            return subprocess.CompletedProcess(
+                list(cmd), 0, stdout="Updated to 1.5.17\\n", stderr=""
+            )
+        return subprocess.CompletedProcess(
+            list(cmd), 0, stdout="Already up to date.\\n", stderr=""
+        )
+    return subprocess.CompletedProcess(list(cmd), 1, stdout="", stderr="unexpected")
 
 def _usage_runner(cmd, _timeout):
     import subprocess
@@ -75,12 +94,19 @@ cfg = HubConfig(
     global_gemini_dir=gemini_dir,
     control_rpc_timeout_sec=5.0,
     cancel_grace_timeout_sec=1.0,
+    auto_update_on_startup=False,
 )
 app = create_app(
     cfg,
-    acp_command_override=[sys.executable, "-u", fake_acp],
+    acp_command_override=[sys.executable, "-u", fake_acp, "--version-file", str(ver_file)],
     model_catalog=ModelCatalog("agy", runner=_runner),
     usage_client=UsageClient("agy", runner=_usage_runner),
+    runtime_client=AgyRuntimeClient(
+        "agy",
+        global_gemini_dir=gemini_dir,
+        runner=_runtime_runner,
+        which=lambda _bin: "/usr/local/bin/agy",
+    ),
 )
 server = _ReadyServer(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
 asyncio.run(server.serve())
@@ -95,8 +121,12 @@ def _free_port() -> int:
 
 @asynccontextmanager
 async def _spawn_daemon(
-    *, port: int, data_dir: Path, gemini_dir: Path
+    *, port: int, data_dir: Path, gemini_dir: Path, ver_file: Path | None = None
 ) -> AsyncIterator[asyncio.subprocess.Process]:
+    resolved_ver_file = ver_file if ver_file is not None else (data_dir / "agy_version.txt")
+    resolved_ver_file.parent.mkdir(parents=True, exist_ok=True)
+    if not resolved_ver_file.is_file():
+        resolved_ver_file.write_text("1.5.16", encoding="utf-8")
     proc = await asyncio.create_subprocess_exec(
         sys.executable,
         "-u",
@@ -106,6 +136,7 @@ async def _spawn_daemon(
         str(data_dir),
         str(gemini_dir),
         str(FAKE_ACP_SCRIPT),
+        str(resolved_ver_file),
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
@@ -663,3 +694,138 @@ async def test_mcp_bridge_all_18_tools_cjk_cwd_and_cli_real_chain(tmp_path: Path
         except OSError:
             continue
     assert leftovers == [], f"Orphan fake_acp processes left after shutdown: {leftovers}"
+
+
+async def test_cli_runtime_commands_real_chain(tmp_path: Path) -> None:
+    """Real multi-process CLI verification for `agy-agent runtime` and `daemon --no-auto-update`."""
+    gemini_dir = tmp_path / "gemini"
+    (gemini_dir / "config").mkdir(parents=True)
+    (gemini_dir / "config" / "mcp_config.json").write_text(
+        json.dumps({"mcpServers": {}}), encoding="utf-8"
+    )
+    proj = tmp_path / "rt_proj"
+    proj.mkdir()
+    (proj / ".git").mkdir()
+
+    data_dir = tmp_path / "data"
+    ver_file = tmp_path / "agy_version.txt"
+    ver_file.write_text("1.5.16", encoding="utf-8")
+    port = _free_port()
+    hub_url = f"http://127.0.0.1:{port}"
+
+    # 1. daemon --help exposes --no-auto-update; invalid flag combo rejected; unreachable fails loud
+    help_daemon = _run_cli(["daemon", "--help"], hub_url=hub_url)
+    assert help_daemon.returncode == 0
+    assert "--no-auto-update" in help_daemon.stdout
+
+    bad_combo = _run_cli(
+        ["runtime", "recycle", "--all-idle", "--agent", "agt_1"], hub_url=hub_url
+    )
+    assert bad_combo.returncode == 2
+    assert "--all-idle" in bad_combo.stderr
+
+    down_rt = _run_cli(["runtime", "status"], hub_url=hub_url)
+    assert down_rt.returncode == 1
+    assert "HUB_UNREACHABLE" in down_rt.stderr
+
+    async with (
+        _spawn_daemon(port=port, data_dir=data_dir, gemini_dir=gemini_dir, ver_file=ver_file),
+        HubClient(hub_url) as hub,
+        httpx.AsyncClient(base_url=hub_url, timeout=httpx.Timeout(10.0)) as raw,
+    ):
+        ag_idle = await hub.create_agent({"name": "CliIdleA", "cwd": str(proj)})
+        ag_run = await hub.create_agent({"name": "CliRunB", "cwd": str(proj)})
+
+        await hub.send_message(ag_idle.agent_id, {"prompt": "warm idle", "wait": True})
+
+        # Wait deterministically until ag_run [HOLD] turn has spawned live ACP
+        sse_ready = asyncio.Event()
+        hold_live = asyncio.Event()
+
+        async def _watch_hold() -> None:
+            async with raw.stream(
+                "GET", f"/api/events?agent_id={ag_run.agent_id}", timeout=httpx.Timeout(10.0)
+            ) as resp:
+                cur_ev: str | None = None
+                async for line in resp.aiter_lines():
+                    if line.startswith(": connected"):
+                        sse_ready.set()
+                    elif line.startswith("event: "):
+                        cur_ev = line[7:].strip()
+                    elif line.startswith("data: ") and cur_ev == "turn.tool_call":
+                        hold_live.set()
+                        return
+
+        hold_task = asyncio.create_task(_watch_hold())
+        await asyncio.wait_for(sse_ready.wait(), timeout=5.0)
+        await hub.send_message(ag_run.agent_id, {"prompt": "[HOLD] cli switch", "wait": False})
+        await asyncio.wait_for(hold_live.wait(), timeout=5.0)
+        await hold_task
+
+        # 2. `agy-agent runtime status` (JSON & text)
+        st_json = _run_cli(["runtime", "status", "--json"], hub_url=hub_url)
+        assert st_json.returncode == 0, st_json.stderr
+        st_data = json.loads(st_json.stdout)
+        assert st_data["disk_version"] == "1.5.16"
+        assert st_data["total_processes"] == 2
+        assert st_data["outdated_count"] == 0
+
+        st_txt = _run_cli(["runtime", "status"], hub_url=hub_url)
+        assert st_txt.returncode == 0
+        assert "agy=1.5.16" in st_txt.stdout
+
+        # 3. `agy-agent runtime update` upgrades 1.5.16 -> 1.5.17 & auto-recycles idle agent
+        upd_json = _run_cli(["runtime", "update", "--json"], hub_url=hub_url)
+        assert upd_json.returncode == 0, upd_json.stderr
+        upd_data = json.loads(upd_json.stdout)
+        assert upd_data["changed"] is True
+        assert upd_data["previous_version"] == "1.5.16"
+        assert upd_data["current_version"] == "1.5.17"
+        assert upd_data["recycled_count"] == 1
+        assert upd_data["runtime"]["outdated_running_count"] == 1
+
+        upd_txt = _run_cli(["runtime", "update"], hub_url=hub_url)
+        assert upd_txt.returncode == 0
+        assert "up_to_date" in upd_txt.stdout
+
+        # 4. `agy-agent runtime recycle --all-idle` & `--agent <id>`
+        ver_file.write_text("1.5.16", encoding="utf-8")
+        ag_c = await hub.create_agent({"name": "CliIdleC", "cwd": str(proj)})
+        ag_d = await hub.create_agent({"name": "CliIdleD", "cwd": str(proj)})
+        await hub.send_message(ag_c.agent_id, {"prompt": "old c", "wait": True})
+        await hub.send_message(ag_d.agent_id, {"prompt": "old d", "wait": True})
+        ver_file.write_text("1.5.17", encoding="utf-8")
+
+        rec_one = _run_cli(
+            ["runtime", "recycle", "--agent", ag_c.agent_id, "--json"], hub_url=hub_url
+        )
+        assert rec_one.returncode == 0, rec_one.stderr
+        assert json.loads(rec_one.stdout)["recycled_count"] == 1
+
+        rec_all = _run_cli(["runtime", "recycle", "--all-idle", "--json"], hub_url=hub_url)
+        assert rec_all.returncode == 0, rec_all.stderr
+        rec_all_data = json.loads(rec_all.stdout)
+        assert rec_all_data["recycled_count"] == 1
+        assert rec_all_data["results"][0]["agent_id"] == ag_d.agent_id
+
+        # 5. `agy-agent runtime recycle --interrupt-running` switches running ag_run to 1.5.17
+        int_res = _run_cli(["runtime", "recycle", "--interrupt-running", "--json"], hub_url=hub_url)
+        assert int_res.returncode == 0, int_res.stderr
+        int_data = json.loads(int_res.stdout)
+        assert int_data["resumed_count"] == 1
+        assert int_data["results"][0]["agent_id"] == ag_run.agent_id
+        resumed_tid = int_data["results"][0]["resumed_turn_id"]
+        assert resumed_tid
+
+        w_resumed = _run_cli(
+            ["wait", ag_run.agent_id, "--turn", resumed_tid, "--timeout", "10"],
+            hub_url=hub_url,
+        )
+        assert w_resumed.returncode == 0
+
+        final_st = json.loads(
+            _run_cli(["runtime", "status", "--json"], hub_url=hub_url).stdout
+        )
+        assert final_st["outdated_count"] == 0
+        proc_run = next(p for p in final_st["processes"] if p["agent_id"] == ag_run.agent_id)
+        assert proc_run["acp_version"] == "1.5.17"

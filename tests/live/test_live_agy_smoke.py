@@ -204,6 +204,7 @@ async def test_live_agy_usage_sdk_and_daemon_api(tmp_path: Path) -> None:
         data_dir=tmp_path / "usage_hub_data",
         global_gemini_dir=Path.home() / ".gemini",
         agy_bin=agy_bin,
+        auto_update_on_startup=False,
     )
     app = create_app(cfg)
     async with app.router.lifespan_context(app):

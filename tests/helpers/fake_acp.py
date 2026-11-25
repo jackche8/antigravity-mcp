@@ -19,16 +19,36 @@ from typing import Any
 
 
 class FakeAcpServer:
-    def __init__(self, gemini_dir: Path, agent_id: str, hang_method: str | None) -> None:
+    def __init__(
+        self,
+        gemini_dir: Path,
+        agent_id: str,
+        hang_method: str | None,
+        version_file: Path | None = None,
+    ) -> None:
         self._gemini_dir = gemini_dir
         self._agent_id = agent_id
         self._hang_method = hang_method
+        self._server_version = self._read_boot_version(version_file)
         self._state_path = gemini_dir / "fake_acp_sessions.json"
         self._sessions: dict[str, dict[str, Any]] = self._load_sessions()
         self._cancel_events: dict[str, asyncio.Event] = {}
         self._permission_futures: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self._next_server_req_id = 10000
         self._tasks: set[asyncio.Task[None]] = set()
+
+    @staticmethod
+    def _read_boot_version(version_file: Path | None) -> str:
+        """Read simulated binary version ONCE at subprocess startup."""
+        if version_file is not None and version_file.is_file():
+            try:
+                for line in version_file.read_text(encoding="utf-8").splitlines():
+                    cleaned = line.strip()
+                    if cleaned:
+                        return cleaned
+            except OSError:
+                pass
+        return "0.0.1-test"
 
     def _load_sessions(self) -> dict[str, dict[str, Any]]:
         if self._state_path.is_file():
@@ -93,7 +113,7 @@ class FakeAcpServer:
                         "loadSession": True,
                         "sessionCapabilities": {"resume": {}, "close": {}, "load": {}},
                     },
-                    "agentInfo": {"name": "Fake ACP Server", "version": "0.0.1-test"},
+                    "agentInfo": {"name": "Fake ACP Server", "version": self._server_version},
                 },
             )
             return
@@ -313,17 +333,44 @@ class FakeAcpServer:
                     "content": {"type": "text", "text": reply_text},
                 },
             )
-            self._notify_update(
-                sid,
-                {
-                    "sessionUpdate": "usage_update",
-                    "used": 100 * turn_no,
-                    "size": 200000,
-                    "inputTokens": 60 * turn_no,
-                    "outputTokens": 30 * turn_no,
-                    "thoughtTokens": 10 * turn_no,
-                },
-            )
+            if "[USAGE_DROP]" in prompt_text:
+                self._notify_update(
+                    sid,
+                    {
+                        "sessionUpdate": "usage_update",
+                        "used": 530000,
+                        "size": 1048576,
+                    },
+                )
+                self._notify_update(
+                    sid,
+                    {
+                        "sessionUpdate": "usage_update",
+                        "used": 53700,
+                        "size": 1048576,
+                    },
+                )
+            elif "[USAGE_ZERO]" in prompt_text:
+                self._notify_update(
+                    sid,
+                    {
+                        "sessionUpdate": "usage_update",
+                        "used": 0,
+                        "size": 1048576,
+                    },
+                )
+            else:
+                self._notify_update(
+                    sid,
+                    {
+                        "sessionUpdate": "usage_update",
+                        "used": 100 * turn_no,
+                        "size": 200000,
+                        "inputTokens": 60 * turn_no,
+                        "outputTokens": 30 * turn_no,
+                        "thoughtTokens": 10 * turn_no,
+                    },
+                )
             self._reply(req_id, {"stopReason": "end_turn"})
         finally:
             if self._cancel_events.get(sid) is cancel_ev:
@@ -335,6 +382,7 @@ async def _serve(args: argparse.Namespace) -> None:
         gemini_dir=Path(args.gemini_dir),
         agent_id=args.agent,
         hang_method=args.hang_method,
+        version_file=Path(args.version_file) if args.version_file else None,
     )
     loop = asyncio.get_running_loop()
     reader = asyncio.StreamReader(limit=4 * 1024 * 1024)
@@ -358,6 +406,7 @@ def main() -> None:
     parser.add_argument("--agent", required=True)
     parser.add_argument("--dangerously-skip-permissions", action="store_true")
     parser.add_argument("--hang-method", default=None)
+    parser.add_argument("--version-file", default=None)
     args = parser.parse_args()
     asyncio.run(_serve(args))
 

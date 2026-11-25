@@ -163,7 +163,7 @@ def parse_agy_models_output(raw: str) -> list[ModelOption]:
 
 
 class ModelCatalog:
-    """Thread-safe TTL-cached reader for `agy models` and `agy --version`."""
+    """Thread-safe TTL-cached reader for `agy models`."""
 
     def __init__(
         self,
@@ -183,8 +183,6 @@ class ModelCatalog:
         self._cached_models: list[ModelOption] | None = None
         self._cached_error: str | None = None
         self._cached_at: float | None = None
-        self._cached_version: str | None = None
-        self._version_loaded = False
 
     def get_models_with_status(
         self, *, force_refresh: bool = False
@@ -209,20 +207,6 @@ class ModelCatalog:
     def get_models(self, *, force_refresh: bool = False) -> tuple[list[ModelOption], str | None]:
         models, error, _cached = self.get_models_with_status(force_refresh=force_refresh)
         return models, error
-
-    def get_agy_version(self) -> str | None:
-        with self._lock:
-            if self._version_loaded:
-                return self._cached_version
-            self._version_loaded = True
-            try:
-                proc = self._runner([self._agy_bin, "--version"], self._command_timeout_sec)
-                if proc.returncode == 0:
-                    cleaned = ANSI_ESCAPE_RE.sub("", proc.stdout).strip()
-                    self._cached_version = cleaned.splitlines()[0].strip() if cleaned else None
-            except (OSError, subprocess.SubprocessError):
-                self._cached_version = None
-            return self._cached_version
 
     def _fetch_models(self) -> tuple[list[ModelOption], str | None]:
         try:

@@ -24,6 +24,7 @@ from agy_hub.config import HubConfig
 from agy_hub.logic.hub_client import HubClient
 from agy_hub.logic.models import HubEvent
 from agy_sdk.catalog import DEFAULT_MODEL, ModelCatalog
+from agy_sdk.runtime import AgyRuntimeClient
 from agy_sdk.usage import UsageClient
 
 FAKE_ACP_SCRIPT = Path(__file__).resolve().parents[1] / "helpers" / "fake_acp.py"
@@ -37,8 +38,6 @@ def _free_port() -> int:
 
 def _fake_catalog() -> ModelCatalog:
     def _runner(cmd: Sequence[str], _timeout: float) -> subprocess.CompletedProcess[str]:
-        if "--version" in cmd:
-            return subprocess.CompletedProcess(list(cmd), 0, stdout="1.5.14\n", stderr="")
         return subprocess.CompletedProcess(
             list(cmd),
             0,
@@ -50,6 +49,22 @@ def _fake_catalog() -> ModelCatalog:
         )
 
     return ModelCatalog("agy", runner=_runner)
+
+
+def _fake_runtime_client(
+    version: str = "1.5.14", *, gemini_dir: Path | None = None
+) -> AgyRuntimeClient:
+    def _runner(cmd: Sequence[str], _timeout: float) -> subprocess.CompletedProcess[str]:
+        if "--version" in cmd:
+            return subprocess.CompletedProcess(list(cmd), 0, stdout=f"{version}\n", stderr="")
+        return subprocess.CompletedProcess(list(cmd), 0, stdout="Already up to date.\n", stderr="")
+
+    return AgyRuntimeClient(
+        "agy",
+        global_gemini_dir=gemini_dir,
+        runner=_runner,
+        which=lambda _bin: "/usr/local/bin/agy",
+    )
 
 
 def _fake_usage_client() -> UsageClient:
@@ -117,6 +132,9 @@ async def _live_server(
     heartbeat_sec: float = 0.2,
     model_catalog: ModelCatalog | None = None,
     usage_client: UsageClient | None = None,
+    runtime_client: AgyRuntimeClient | None = None,
+    auto_update_on_startup: bool = False,
+    acp_command_override: Sequence[str] | None = None,
     app_out: list[FastAPI] | None = None,
     asgi_wrapper: Callable[[FastAPI], Any] | None = None,
 ) -> AsyncIterator[tuple[str, Path, Path]]:
@@ -130,12 +148,18 @@ async def _live_server(
         agy_bin="agy",
         control_rpc_timeout_sec=5.0,
         cancel_grace_timeout_sec=1.0,
+        auto_update_on_startup=auto_update_on_startup,
     )
     app = create_app(
         cfg,
-        acp_command_override=[sys.executable, "-u", str(FAKE_ACP_SCRIPT)],
+        acp_command_override=(
+            acp_command_override
+            if acp_command_override is not None
+            else [sys.executable, "-u", str(FAKE_ACP_SCRIPT)]
+        ),
         model_catalog=model_catalog or _fake_catalog(),
         usage_client=usage_client or _fake_usage_client(),
+        runtime_client=runtime_client or _fake_runtime_client(gemini_dir=gemini),
         web_dir=web_dir if web_dir is not None else tmp_path / "missing_web",
         heartbeat_sec=heartbeat_sec,
     )
@@ -193,6 +217,10 @@ def test_route_mount_table_and_endpoint_signatures(tmp_path: Path) -> None:
         ("GET", "/api/models"),
         ("GET", "/api/help"),
         ("GET", "/api/events"),
+        ("GET", "/api/runtime"),
+        ("POST", "/api/runtime/update"),
+        ("POST", "/api/runtime/processes/recycle"),
+        ("POST", "/api/runtime/processes/interrupt-resume"),
         ("GET", "/api/projects"),
         ("POST", "/api/projects"),
         ("PATCH", "/api/projects/{project_id}"),
@@ -458,8 +486,6 @@ async def test_sse_eager_subscription_clean_disconnect_and_nonblocking_meta(
     runner_released_by_test: list[bool] = []
 
     def _blocking_runner(cmd: Sequence[str], _timeout: float) -> subprocess.CompletedProcess[str]:
-        if "--version" in cmd:
-            return subprocess.CompletedProcess(list(cmd), 0, stdout="1.5.14\n", stderr="")
         models_entered.set()
         runner_released_by_test.append(release_models.wait(timeout=1.5))
         return subprocess.CompletedProcess(
@@ -1023,3 +1049,257 @@ async def test_v3_lightweight_pagination_fast_model_switch_and_compact_real_chai
         assert act_body["remaining_turns"] == 3
         assert len(act_body["compacts"]) == 1
         assert act_body["turns"][-2]["tool_calls"][0]["detail_loaded"] is False
+
+
+async def test_runtime_api_and_sse_real_chain(tmp_path: Path) -> None:
+    """Real HTTP + SSE verification for startup update, live disk version, usage drop & switch."""
+    ver_file = tmp_path / "agy_version.txt"
+    ver_file.write_text("1.5.16", encoding="utf-8")
+
+    startup_entered = threading.Event()
+    release_startup = threading.Event()
+    mode = {"action": "startup_hold"}
+
+    def _rt_runner(cmd: Sequence[str], timeout: float) -> subprocess.CompletedProcess[str]:
+        if "--version" in cmd:
+            return subprocess.CompletedProcess(
+                list(cmd), 0, stdout=f"{ver_file.read_text(encoding='utf-8').strip()}\n", stderr=""
+            )
+        if "update" in cmd:
+            action = mode["action"]
+            if action == "startup_hold":
+                startup_entered.set()
+                assert release_startup.wait(timeout=5.0)
+                return subprocess.CompletedProcess(
+                    list(cmd), 0, stdout="Already up to date.\n", stderr=""
+                )
+            if action == "fail":
+                return subprocess.CompletedProcess(list(cmd), 1, stdout="", stderr="update denied")
+            if action == "timeout":
+                raise subprocess.TimeoutExpired(cmd=list(cmd), timeout=timeout)
+            if action == "upgrade":
+                ver_file.write_text("1.5.17", encoding="utf-8")
+                return subprocess.CompletedProcess(
+                    list(cmd), 0, stdout="Updated to 1.5.17\n", stderr=""
+                )
+        raise AssertionError(f"Unexpected runtime command: {cmd}")
+
+    rt_client = AgyRuntimeClient(
+        "agy",
+        runner=_rt_runner,
+        which=lambda _bin: "/usr/local/bin/agy",
+    )
+
+    async with (
+        _live_server(
+            tmp_path / "rt_live",
+            runtime_client=rt_client,
+            auto_update_on_startup=True,
+            acp_command_override=[
+                sys.executable,
+                "-u",
+                str(FAKE_ACP_SCRIPT),
+                "--version-file",
+                str(ver_file),
+            ],
+        ) as (base_url, _gemini, proj),
+        httpx.AsyncClient(base_url=base_url, timeout=httpx.Timeout(10.0)) as client,
+    ):
+        # 1. Startup background update MUST NOT block /api/health, and concurrent manual -> 409
+        assert await asyncio.to_thread(startup_entered.wait, 5.0)
+        r_health = await client.get("/api/health")
+        assert r_health.status_code == 200
+
+        r_rt_busy = await client.get("/api/runtime")
+        assert r_rt_busy.status_code == 200
+        assert r_rt_busy.json()["update_status"] == "updating"
+        assert r_rt_busy.json()["last_check_trigger"] == "startup"
+
+        r_dup = await client.post("/api/runtime/update")
+        assert r_dup.status_code == 409
+        assert "detail" not in r_dup.json()
+        assert r_dup.json()["error"]["code"] == "UPDATE_IN_PROGRESS"
+
+        # Wait deterministically via SSE for startup check to reach up_to_date
+        startup_sse_ready = asyncio.Event()
+        startup_done_ev = asyncio.Event()
+
+        async def _watch_startup_done() -> None:
+            async with client.stream("GET", "/api/events", timeout=httpx.Timeout(10.0)) as resp:
+                cur_ev: str | None = None
+                async for line in resp.aiter_lines():
+                    if line.startswith(": connected"):
+                        startup_sse_ready.set()
+                    elif line.startswith("event: "):
+                        cur_ev = line[7:].strip()
+                    elif line.startswith("data: ") and cur_ev == "runtime.updated":
+                        payload = json.loads(line[6:])["payload"]["runtime"]
+                        if payload["update_status"] == "up_to_date":
+                            startup_done_ev.set()
+                            return
+                        cur_ev = None
+
+        startup_watcher = asyncio.create_task(_watch_startup_done())
+        try:
+            await asyncio.wait_for(startup_sse_ready.wait(), timeout=5.0)
+            release_startup.set()
+            await asyncio.wait_for(startup_done_ev.wait(), timeout=5.0)
+        finally:
+            if not startup_watcher.done():
+                startup_watcher.cancel()
+                with suppress(asyncio.CancelledError, httpx.HTTPError):
+                    await startup_watcher
+
+        # 2. Spawn 1 idle agent (testing real-chain [USAGE_DROP] & [USAGE_ZERO]) + 1 running agent
+        r_ag_a = await client.post("/api/agents", json={"name": "IdleDrop", "cwd": str(proj)})
+        r_ag_b = await client.post("/api/agents", json={"name": "RunningHold", "cwd": str(proj)})
+        assert r_ag_a.status_code == 201 and r_ag_b.status_code == 201
+        aid_a = r_ag_a.json()["agent_id"]
+        aid_b = r_ag_b.json()["agent_id"]
+
+        r_drop = await client.post(
+            f"/api/agents/{aid_a}/send",
+            json={"prompt": "[USAGE_DROP] api check", "wait": True},
+        )
+        assert r_drop.status_code == 200
+        det_drop = (await client.get(f"/api/agents/{aid_a}")).json()
+        assert det_drop["token_usage"]["input"] == 53700
+        assert det_drop["token_usage"]["limit"] == 1048576
+
+        r_zero = await client.post(
+            f"/api/agents/{aid_a}/send",
+            json={"prompt": "[USAGE_ZERO] keep usage", "wait": True},
+        )
+        assert r_zero.status_code == 200
+        det_zero = (await client.get(f"/api/agents/{aid_a}")).json()
+        assert det_zero["token_usage"]["input"] == 53700
+
+        # Start [HOLD] turn on Agent B and wait deterministically on turn.tool_call SSE
+        hold_sse_ready = asyncio.Event()
+        hold_active = asyncio.Event()
+
+        async def _watch_hold_b() -> None:
+            async with client.stream(
+                "GET", f"/api/events?agent_id={aid_b}", timeout=httpx.Timeout(10.0)
+            ) as resp:
+                cur_ev: str | None = None
+                async for line in resp.aiter_lines():
+                    if line.startswith(": connected"):
+                        hold_sse_ready.set()
+                    elif line.startswith("event: "):
+                        cur_ev = line[7:].strip()
+                    elif line.startswith("data: ") and cur_ev == "turn.tool_call":
+                        hold_active.set()
+                        return
+
+        hold_watcher = asyncio.create_task(_watch_hold_b())
+        try:
+            await asyncio.wait_for(hold_sse_ready.wait(), timeout=5.0)
+            r_hold = await client.post(
+                f"/api/agents/{aid_b}/send",
+                json={"prompt": "[HOLD] keep old acp running", "wait": False},
+            )
+            assert r_hold.status_code == 202
+            await asyncio.wait_for(hold_active.wait(), timeout=5.0)
+        finally:
+            if not hold_watcher.done():
+                hold_watcher.cancel()
+                with suppress(asyncio.CancelledError, httpx.HTTPError):
+                    await hold_watcher
+
+        r_meta_before = await client.get("/api/meta")
+        assert r_meta_before.status_code == 200
+        assert r_meta_before.json()["agy_version"] == "1.5.16"
+        rt_before = (await client.get("/api/runtime")).json()
+        old_pid_b = next(p["pid"] for p in rt_before["processes"] if p["agent_id"] == aid_b)
+
+        # 3. Fail-loud manual update errors: 502 AGY_UPDATE_FAILED & 504 AGY_UPDATE_TIMEOUT
+        mode["action"] = "fail"
+        r_fail = await client.post("/api/runtime/update")
+        assert r_fail.status_code == 502
+        assert "detail" not in r_fail.json()
+        assert r_fail.json()["error"]["code"] == "AGY_UPDATE_FAILED"
+
+        mode["action"] = "timeout"
+        r_to = await client.post("/api/runtime/update")
+        assert r_to.status_code == 504
+        assert r_to.json()["error"]["code"] == "AGY_UPDATE_TIMEOUT"
+        rt_err = (await client.get("/api/runtime")).json()
+        assert rt_err["update_status"] == "error"
+        assert rt_err["update_error"]["code"] == "AGY_UPDATE_TIMEOUT"
+
+        # 4. Successful manual update 1.5.16 -> 1.5.17 auto-recycles idle, keeps running, emits SSE
+        mode["action"] = "upgrade"
+        upd_sse_ready = asyncio.Event()
+        seen_updated_sse: list[dict[str, Any]] = []
+
+        async def _watch_upd_sse() -> None:
+            async with client.stream("GET", "/api/events", timeout=httpx.Timeout(10.0)) as resp:
+                cur_ev: str | None = None
+                async for line in resp.aiter_lines():
+                    if line.startswith(": connected"):
+                        upd_sse_ready.set()
+                    elif line.startswith("event: "):
+                        cur_ev = line[7:].strip()
+                    elif line.startswith("data: ") and cur_ev == "runtime.updated":
+                        rt_obj = json.loads(line[6:])["payload"]["runtime"]
+                        seen_updated_sse.append(rt_obj)
+                        if rt_obj["update_status"] == "updated":
+                            return
+                        cur_ev = None
+
+        upd_watcher = asyncio.create_task(_watch_upd_sse())
+        try:
+            await asyncio.wait_for(upd_sse_ready.wait(), timeout=5.0)
+            r_upd = await client.post("/api/runtime/update")
+            assert r_upd.status_code == 200, r_upd.text
+            upd_body = r_upd.json()
+            assert upd_body["changed"] is True
+            assert upd_body["previous_version"] == "1.5.16"
+            assert upd_body["current_version"] == "1.5.17"
+            assert upd_body["recycled_count"] == 1
+            assert upd_body["runtime"]["outdated_running_count"] == 1
+            assert upd_body["runtime"]["outdated_idle_count"] == 0
+            await asyncio.wait_for(upd_watcher, timeout=5.0)
+        finally:
+            if not upd_watcher.done():
+                upd_watcher.cancel()
+                with suppress(asyncio.CancelledError, httpx.HTTPError):
+                    await upd_watcher
+
+        assert any(s["disk_version"] == "1.5.17" for s in seen_updated_sse)
+        # /api/meta reflects 1.5.17 live without permanent stale version caching
+        assert (await client.get("/api/meta")).json()["agy_version"] == "1.5.17"
+
+        # 5. Request validation (422) & single running recycle (409 AGENT_BUSY)
+        r_bad_empty = await client.post("/api/runtime/processes/recycle", json={"agent_ids": []})
+        assert r_bad_empty.status_code == 422
+        assert r_bad_empty.json()["error"]["code"] == "VALIDATION_ERROR"
+
+        r_busy_rec = await client.post(
+            "/api/runtime/processes/recycle", json={"agent_ids": [aid_b]}
+        )
+        assert r_busy_rec.status_code == 409
+        assert r_busy_rec.json()["error"]["code"] == "AGENT_BUSY"
+
+        # 6. Interrupt-resume switches running outdated Agent B to 1.5.17 & completes resume turn
+        r_int = await client.post("/api/runtime/processes/interrupt-resume", json={})
+        assert r_int.status_code == 200, r_int.text
+        int_body = r_int.json()
+        assert int_body["resumed_count"] == 1
+        assert int_body["results"][0]["agent_id"] == aid_b
+        resumed_tid = int_body["results"][0]["resumed_turn_id"]
+        assert resumed_tid
+
+        r_wait = await client.get(
+            f"/api/agents/{aid_b}/wait", params={"turn_id": resumed_tid, "timeout_sec": 5.0}
+        )
+        assert r_wait.status_code == 200
+        assert r_wait.json()["status"] == "completed"
+
+        rt_final = (await client.get("/api/runtime")).json()
+        assert rt_final["outdated_count"] == 0
+        proc_b = next(p for p in rt_final["processes"] if p["agent_id"] == aid_b)
+        assert proc_b["acp_version"] == "1.5.17"
+        assert proc_b["pid"] != old_pid_b
+        assert proc_b["is_outdated"] is False

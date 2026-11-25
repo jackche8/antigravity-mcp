@@ -124,6 +124,28 @@ class UsageReport:
 
 
 @dataclass(frozen=True)
+class AgyUpdaterState:
+    """Read-only snapshot parsed from `antigravity-cli/updater/update_status.json`."""
+
+    success: bool | None = None
+    message: str = ""
+    updated_at: str | None = None
+
+
+@dataclass(frozen=True)
+class AgyUpdateResult:
+    """Structured result of executing `agy update`."""
+
+    previous_version: str | None
+    current_version: str | None
+    changed: bool
+    executable_path: str | None
+    stdout: str = ""
+    stderr: str = ""
+    checked_at: str = ""
+
+
+@dataclass(frozen=True)
 class TokenUsageSnapshot:
     input: int = 0
     output: int = 0

@@ -12,6 +12,7 @@ from agy_hub.logic.models import (
     McpServerStored,
     McpTransport,
     ModelOption,
+    TokenUsage,
     ToolProfileOption,
 )
 from agy_sdk.errors import AgySdkError
@@ -40,6 +41,9 @@ from agy_sdk.types import (
     ModelOption as SdkModelOption,
 )
 from agy_sdk.types import (
+    TokenUsageSnapshot as SdkTokenUsageSnapshot,
+)
+from agy_sdk.types import (
     ToolProfileOption as SdkToolProfileOption,
 )
 
@@ -60,6 +64,8 @@ SDK_ERROR_STATUS_MAP: dict[str, int] = {
     "USAGE_QUERY_TIMEOUT": 504,
     "USAGE_QUERY_FAILED": 502,
     "USAGE_PARSE_FAILED": 502,
+    "AGY_UPDATE_TIMEOUT": 504,
+    "AGY_UPDATE_FAILED": 502,
     "ACP_START_FAILED": 502,
     "ACP_PROCESS_EXITED": 502,
     "ACP_TIMEOUT": 502,
@@ -134,4 +140,22 @@ def hub_mcp_server_to_sdk(server: McpServerStored) -> SdkMcpServerConfig:
         url=server.url,
         headers=dict(server.headers),
         enabled=server.enabled,
+    )
+
+
+def hub_token_usage_to_sdk(usage: TokenUsage) -> SdkTokenUsageSnapshot:
+    return SdkTokenUsageSnapshot(
+        input=usage.input,
+        output=usage.output,
+        thinking=usage.thinking,
+        limit=usage.limit,
+    )
+
+
+def sdk_token_usage_to_hub(snapshot: SdkTokenUsageSnapshot) -> TokenUsage:
+    return TokenUsage(
+        input=snapshot.input,
+        output=snapshot.output,
+        thinking=snapshot.thinking,
+        limit=snapshot.limit,
     )

@@ -73,6 +73,39 @@ class McpCatalogSource(StrEnum):
     PROJECT_MCP = "project_mcp"
 
 
+class RuntimeUpdateStatus(StrEnum):
+    """Canonical lifecycle status for `agy` CLI version check / update."""
+
+    IDLE = "idle"
+    UPDATING = "updating"
+    UP_TO_DATE = "up_to_date"
+    UPDATED = "updated"
+    ERROR = "error"
+
+
+class RuntimeCheckTrigger(StrEnum):
+    """Authoritative trigger source for the latest `agy` CLI update check."""
+
+    STARTUP = "startup"
+    MANUAL = "manual"
+
+
+class RuntimeProcessStatus(StrEnum):
+    """Runtime execution state of a live pooled `agy acp` subprocess."""
+
+    IDLE = "idle"
+    RUNNING = "running"
+
+
+class ProcessSwitchOutcome(StrEnum):
+    """Per-agent disposition outcome for idle recycle or interrupt-and-resume."""
+
+    RECYCLED = "recycled"
+    RESUMED = "resumed"
+    SKIPPED = "skipped"
+    FAILED = "failed"
+
+
 def utc_now_iso() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
@@ -944,3 +977,114 @@ class UploadAttachmentResponse(BaseModel):
     filename: str
     size_bytes: int
     mime_type: str
+
+
+# ---------------------------------------------------------------------------
+# v4 Schemas: agy CLI Version Management & Live ACP Process Switching
+# ---------------------------------------------------------------------------
+
+
+def _validate_optional_agent_ids(value: list[str] | None) -> list[str] | None:
+    if value is None:
+        return None
+    if len(value) == 0:
+        raise ValueError("agent_ids must not be an empty list; omit the field for batch targeting")
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for raw in value:
+        cleaned = raw.strip()
+        if not cleaned:
+            raise ValueError("agent_ids must not contain blank agent IDs")
+        if cleaned not in seen:
+            seen.add(cleaned)
+            deduped.append(cleaned)
+    return deduped
+
+
+class RuntimeUpdaterState(BaseModel):
+    success: bool | None = None
+    message: str = ""
+    updated_at: str | None = None
+
+
+class RuntimeProcessInfo(BaseModel):
+    agent_id: str
+    agent_name: str
+    project_id: str = ""
+    project_name: str = ""
+    pid: int
+    acp_version: str | None = None
+    is_outdated: bool = False
+    status: RuntimeProcessStatus
+    elapsed_ms: int = 0
+    last_activity_at: str
+
+
+class RuntimeSnapshot(BaseModel):
+    disk_version: str | None = None
+    previous_version: str | None = None
+    executable_path: str | None = None
+    auto_update_on_startup: bool = True
+    update_status: RuntimeUpdateStatus = RuntimeUpdateStatus.IDLE
+    last_check_at: str | None = None
+    last_check_trigger: RuntimeCheckTrigger | None = None
+    update_error: ErrorBody | None = None
+    updater_state: RuntimeUpdaterState | None = None
+    total_processes: int = 0
+    outdated_count: int = 0
+    outdated_idle_count: int = 0
+    outdated_running_count: int = 0
+    processes: list[RuntimeProcessInfo] = Field(default_factory=list)
+
+
+class ProcessSwitchItem(BaseModel):
+    agent_id: str
+    agent_name: str = ""
+    outcome: ProcessSwitchOutcome
+    reason: str = ""
+    previous_version: str | None = None
+    previous_pid: int | None = None
+    cancelled_turn_id: str | None = None
+    resumed_turn_id: str | None = None
+    error: ErrorBody | None = None
+
+
+class RuntimeUpdateResponse(BaseModel):
+    changed: bool = False
+    previous_version: str | None = None
+    current_version: str | None = None
+    recycled_count: int = 0
+    recycled_results: list[ProcessSwitchItem] = Field(default_factory=list)
+    runtime: RuntimeSnapshot
+
+
+class RecycleProcessesRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    agent_ids: list[str] | None = None
+
+    @field_validator("agent_ids")
+    @classmethod
+    def _validate_agent_ids(cls, v: list[str] | None) -> list[str] | None:
+        return _validate_optional_agent_ids(v)
+
+
+class InterruptResumeProcessesRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    agent_ids: list[str] | None = None
+    source: Origin = Origin.HUMAN
+
+    @field_validator("agent_ids")
+    @classmethod
+    def _validate_agent_ids(cls, v: list[str] | None) -> list[str] | None:
+        return _validate_optional_agent_ids(v)
+
+
+class ProcessActionResponse(BaseModel):
+    results: list[ProcessSwitchItem] = Field(default_factory=list)
+    recycled_count: int = 0
+    resumed_count: int = 0
+    skipped_count: int = 0
+    failed_count: int = 0
+    runtime: RuntimeSnapshot

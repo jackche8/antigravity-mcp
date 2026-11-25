@@ -15,7 +15,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any, TypeVar
 
-from agy_sdk.acp_client import AcpClient, parse_acp_update
+from agy_sdk.acp_client import AcpClient, apply_usage_snapshot, parse_acp_update
 from agy_sdk.callbacks import CallbackManager, notify_state_owner
 from agy_sdk.catalog import DEFAULT_MODEL
 from agy_sdk.errors import AcpError, AcpRpcError, AgySdkError, AgyValidationError
@@ -345,12 +345,7 @@ class AgyAgent:
                     return
 
                 if ev.kind == "usage_update":
-                    usage = TokenUsageSnapshot(
-                        input=max(usage.input, ev.input_tokens),
-                        output=max(usage.output, ev.output_tokens),
-                        thinking=max(usage.thinking, ev.thinking_tokens),
-                        limit=ev.token_limit or usage.limit,
-                    )
+                    usage = apply_usage_snapshot(usage, ev)
                     self._last_usage = usage
                     await self._emit(
                         "on_usage",

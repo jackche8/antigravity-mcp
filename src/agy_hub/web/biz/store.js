@@ -221,6 +221,16 @@ export function createStore() {
       error: null,
       data: null,
     },
+    runtime: {
+      loading: false,
+      data: null,
+      updating: false,
+      error: null,
+      pendingBatch: null,
+      pendingAgents: {},
+      actionNotice: '',
+      actionError: null,
+    },
     recentModels: loadRecentModels(),
     popover: {
       type: null,
@@ -324,6 +334,7 @@ export function createStore() {
         filters: state.filters,
         usage: state.usage,
         modelsCatalog: state.modelsCatalog,
+        runtime: state.runtime,
         loading: state.loading,
         error: state.error,
         mobileOpen: state.mobileRailOpen,
@@ -389,6 +400,7 @@ export function createStore() {
         mcpCatalog: state.mcpCatalog,
         usage: state.usage,
         modelsCatalog: state.modelsCatalog,
+        runtime: state.runtime,
         history: state.history,
         fsBrowser: state.fsBrowser,
         agent,
@@ -1003,6 +1015,28 @@ export function createStore() {
     setModelsCatalog(patch) {
       state.modelsCatalog = { ...state.modelsCatalog, ...patch };
       emit('models');
+    },
+
+    setRuntime(patch, { reason = 'runtime' } = {}) {
+      const next = { ...state.runtime, ...patch };
+      state.runtime = next;
+      const diskVersion = next.data?.disk_version;
+      if (diskVersion && state.meta && state.meta.agy_version !== diskVersion) {
+        state.meta = { ...state.meta, agy_version: diskVersion };
+      }
+      emit(reason);
+    },
+
+    setRuntimeAgentPending(agentId, mode) {
+      if (!agentId) return;
+      const nextPending = { ...state.runtime.pendingAgents };
+      if (mode) {
+        nextPending[agentId] = mode;
+      } else {
+        delete nextPending[agentId];
+      }
+      state.runtime = { ...state.runtime, pendingAgents: nextPending };
+      emit('runtime-ui');
     },
 
     setHistory(patch) {
@@ -1702,6 +1736,33 @@ export function createStore() {
               state.drawer = { ...state.drawer, confirmDeletePresetId: null };
             }
             emit('sse:preset.deleted');
+          }
+          return { needsResync: false };
+        }
+
+        case 'runtime.updated': {
+          const snap = payload.runtime;
+          if (snap && typeof snap === 'object') {
+            const prevStatus = state.runtime.data?.update_status || null;
+            const prevDisk = state.runtime.data?.disk_version || null;
+            const nextStatus = snap.update_status || null;
+            const nextDisk = snap.disk_version || null;
+            state.runtime = {
+              ...state.runtime,
+              loading: false,
+              data: snap,
+              updating: nextStatus === 'updating',
+              error: null,
+            };
+            if (nextDisk && state.meta && state.meta.agy_version !== nextDisk) {
+              state.meta = { ...state.meta, agy_version: nextDisk };
+            }
+            const runtimeVersionChanged = Boolean(
+              (nextStatus === 'updated' && prevStatus !== 'updated') ||
+                (prevDisk && nextDisk && prevDisk !== nextDisk),
+            );
+            emit('sse:runtime.updated');
+            return { needsResync: false, runtimeVersionChanged };
           }
           return { needsResync: false };
         }

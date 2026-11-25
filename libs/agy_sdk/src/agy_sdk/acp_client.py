@@ -19,7 +19,8 @@ from agy_sdk.errors import (
     AcpRpcError,
     AcpTimeoutError,
 )
-from agy_sdk.types import AcpPromptResult, AcpUpdateEvent
+from agy_sdk.runtime import normalize_version_string
+from agy_sdk.types import AcpPromptResult, AcpUpdateEvent, TokenUsageSnapshot
 
 UpdateCallback = Callable[[dict[str, Any]], Awaitable[None] | None]
 
@@ -112,13 +113,13 @@ def parse_acp_update(params: dict[str, Any]) -> AcpUpdateEvent | None:
         )
 
     if kind == "usage_update":
-        in_tok = int(update.get("inputTokens") or 0)
-        out_tok = int(update.get("outputTokens") or 0)
-        th_tok = int(update.get("thoughtTokens") or update.get("thinkingTokens") or 0)
-        used_total = int(update.get("used") or 0)
+        in_tok = max(0, int(update.get("inputTokens") or 0))
+        out_tok = max(0, int(update.get("outputTokens") or 0))
+        th_tok = max(0, int(update.get("thoughtTokens") or update.get("thinkingTokens") or 0))
+        used_total = max(0, int(update.get("used") or 0))
         if in_tok == 0 and out_tok == 0 and th_tok == 0 and used_total > 0:
             in_tok = used_total
-        limit = int(update.get("size") or 0)
+        limit = max(0, int(update.get("size") or 0))
         return AcpUpdateEvent(
             kind="usage_update",
             input_tokens=in_tok,
@@ -130,6 +131,27 @@ def parse_acp_update(params: dict[str, Any]) -> AcpUpdateEvent | None:
         )
 
     return None
+
+
+def apply_usage_snapshot(prev: TokenUsageSnapshot, ev: AcpUpdateEvent) -> TokenUsageSnapshot:
+    """Single authoritative context-usage transition rule shared by AgyAgent and AgentService.
+
+    - Any positive usage reading (input + output + thinking > 0) directly replaces `prev` so
+      automatic compaction drops and normal context reductions take effect immediately.
+    - An all-zero placeholder frame preserves prior token counts while still updating `limit`.
+    """
+    in_tok = max(0, int(ev.input_tokens))
+    out_tok = max(0, int(ev.output_tokens))
+    th_tok = max(0, int(ev.thinking_tokens))
+    limit = ev.token_limit if ev.token_limit > 0 else prev.limit
+    if (in_tok + out_tok + th_tok) > 0:
+        return TokenUsageSnapshot(input=in_tok, output=out_tok, thinking=th_tok, limit=limit)
+    return TokenUsageSnapshot(
+        input=prev.input,
+        output=prev.output,
+        thinking=prev.thinking,
+        limit=limit,
+    )
 
 
 class AcpClient:
@@ -161,6 +183,7 @@ class AcpClient:
         self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self._stderr_lines: deque[str] = deque(maxlen=50)
         self._on_update: UpdateCallback | None = None
+        self._server_version: str | None = None
         self._closed = False
 
     @property
@@ -170,6 +193,10 @@ class AcpClient:
     @property
     def is_alive(self) -> bool:
         return self._proc is not None and self._proc.returncode is None and not self._closed
+
+    @property
+    def server_version(self) -> str | None:
+        return self._server_version
 
     @property
     def stderr_tail(self) -> str:
@@ -195,6 +222,7 @@ class AcpClient:
         if self.is_alive:
             return
         self._closed = False
+        self._server_version = None
         argv = self.build_argv()
         try:
             self._proc = await asyncio.create_subprocess_exec(
@@ -222,7 +250,7 @@ class AcpClient:
         )
 
     async def initialize(self) -> dict[str, Any]:
-        return await self._request(
+        result = await self._request(
             "initialize",
             {
                 "protocolVersion": 1,
@@ -230,6 +258,12 @@ class AcpClient:
             },
             timeout_sec=self._control_rpc_timeout_sec,
         )
+        agent_info = result.get("agentInfo")
+        if isinstance(agent_info, dict):
+            raw_ver = agent_info.get("version")
+            if isinstance(raw_ver, str):
+                self._server_version = normalize_version_string(raw_ver)
+        return result
 
     async def session_new(
         self,
@@ -347,6 +381,7 @@ class AcpClient:
         self._pgid = None
         self._stdout_task = None
         self._stderr_task = None
+        self._server_version = None
 
     def _signal_process_group(self, sig: signal.Signals) -> None:
         proc = self._proc

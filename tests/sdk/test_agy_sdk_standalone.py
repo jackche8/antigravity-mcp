@@ -18,8 +18,11 @@ from agy_sdk import (
     BUILTIN_TOOLS,
     CALLBACK_EVENTS,
     DEFAULT_MODEL,
+    AcpClient,
+    AcpUpdateEvent,
     AgyAgent,
     AgyAgentConfig,
+    AgyRuntimeClient,
     AgySdkError,
     AgyValidationError,
     CallbackManager,
@@ -30,14 +33,20 @@ from agy_sdk import (
     ModelCatalog,
     ProfileStore,
     StateOwner,
+    TokenUsageSnapshot,
     TurnResult,
     UsageClient,
+    apply_usage_snapshot,
     discover_mcp_catalog,
     is_self_hub_mcp_server,
     normalize_mcp_servers_payload,
+    normalize_version_string,
     parse_acp_update,
     parse_agy_usage_output,
+    parse_agy_version_output,
     parse_mcp_servers_json,
+    read_updater_state,
+    resolve_agy_executable,
     resolve_mcp_server_names,
 )
 
@@ -752,3 +761,323 @@ def test_sdk_anti_recursion_gemini_settings_and_mcp_json_normalization(tmp_path:
         with pytest.raises(AgyValidationError) as bad_exc:
             normalize_mcp_servers_payload(bad_input)
         assert bad_exc.value.code == "INVALID_MCP_CONFIG"
+
+
+async def test_apply_usage_snapshot_and_agy_agent_compaction_drop(tmp_path: Path) -> None:
+    """Single-source apply_usage_snapshot handles compaction drops & zero placeholders."""
+    # 1. Pure rule unit matrix: positive drop overwrites, zero placeholder preserves counts
+    prev_high = TokenUsageSnapshot(input=530_000, output=1_200, thinking=400, limit=1_048_576)
+    ev_drop = parse_acp_update(
+        {"update": {"sessionUpdate": "usage_update", "used": 53_700, "size": 1_048_576}}
+    )
+    assert ev_drop is not None
+    after_drop = apply_usage_snapshot(prev_high, ev_drop)
+    assert after_drop == TokenUsageSnapshot(input=53_700, output=0, thinking=0, limit=1_048_576)
+
+    # All-zero placeholder preserves prior token counts while still updating limit
+    ev_zero = parse_acp_update(
+        {"update": {"sessionUpdate": "usage_update", "used": 0, "size": 2_097_152}}
+    )
+    assert ev_zero is not None
+    after_zero = apply_usage_snapshot(after_drop, ev_zero)
+    assert after_zero == TokenUsageSnapshot(input=53_700, output=0, thinking=0, limit=2_097_152)
+
+    # Negative inputs are clamped >= 0 and positive breakdown overwrites cleanly
+    ev_neg = parse_acp_update(
+        {
+            "update": {
+                "sessionUpdate": "usage_update",
+                "inputTokens": -10,
+                "outputTokens": -5,
+                "thoughtTokens": -1,
+                "size": -99,
+            }
+        }
+    )
+    assert ev_neg is not None
+    neg_tuple = (
+        ev_neg.input_tokens,
+        ev_neg.output_tokens,
+        ev_neg.thinking_tokens,
+        ev_neg.token_limit,
+    )
+    assert neg_tuple == (0, 0, 0, 0)
+    assert apply_usage_snapshot(after_zero, ev_neg) == after_zero
+
+    ev_breakdown = AcpUpdateEvent(
+        kind="usage_update",
+        input_tokens=60,
+        output_tokens=30,
+        thinking_tokens=10,
+        token_limit=0,
+    )
+    assert apply_usage_snapshot(after_zero, ev_breakdown) == TokenUsageSnapshot(
+        input=60, output=30, thinking=10, limit=2_097_152
+    )
+
+    # 2. Real AgyAgent subprocess: [USAGE_DROP] 530000 -> 53700 then [USAGE_ZERO] preserves 53700
+    proj = tmp_path / "proj_usage"
+    (proj / ".git").mkdir(parents=True)
+    gemini = tmp_path / "gemini_usage"
+    (gemini / "config").mkdir(parents=True)
+
+    usage_events: list[TokenUsageSnapshot] = []
+
+    def _on_event(name: str, payload: dict[str, Any]) -> None:
+        if name == "on_usage":
+            usage_events.append(payload["usage"])
+
+    cfg = AgyAgentConfig(
+        cwd=proj,
+        agent_id="sdk_usage_drop",
+        model=DEFAULT_MODEL,
+        tools=(),
+        profiles_dir=tmp_path / "profiles",
+        global_gemini_dir=gemini,
+        command_override=_fake_acp_cmd(),
+    )
+    async with AgyAgent(cfg) as agent:
+        r1 = await agent.send("[USAGE_DROP] trigger auto-compact", on_event=_on_event)
+        assert r1.status == "completed"
+        assert [u.input for u in usage_events] == [530_000, 53_700]
+        assert r1.usage == TokenUsageSnapshot(input=53_700, output=0, thinking=0, limit=1_048_576)
+
+        r2 = await agent.send("[USAGE_ZERO] placeholder only", on_event=_on_event)
+        assert r2.status == "completed"
+        assert r2.usage == TokenUsageSnapshot(input=53_700, output=0, thinking=0, limit=1_048_576)
+
+
+async def test_acp_client_server_version_and_runtime_client(tmp_path: Path) -> None:
+    """AcpClient captures server_version; AgyRuntimeClient probes live & runs updates."""
+    # Single-source guard: ModelCatalog no longer owns permanent cached version
+    assert not hasattr(ModelCatalog, "get_agy_version")
+
+    # 1. AcpClient.initialize() captures agentInfo.version (boot-time version survives disk change)
+    ver_file = tmp_path / "disk_version.txt"
+    ver_file.write_text("v1.5.16\n", encoding="utf-8")
+    prof_dir = tmp_path / "prof"
+    prof_dir.mkdir()
+    cmd_override = (
+        sys.executable,
+        "-u",
+        str(FAKE_ACP_SCRIPT),
+        "--version-file",
+        str(ver_file),
+    )
+
+    client1 = AcpClient(
+        agy_bin="agy",
+        profile_dir=prof_dir,
+        agent_id="ver_probe_1",
+        control_rpc_timeout_sec=5.0,
+        command_override=cmd_override,
+    )
+    try:
+        assert client1.server_version is None
+        await client1.start()
+        await client1.initialize()
+        assert client1.server_version == "1.5.16"
+        ver_file.write_text("1.5.17\n", encoding="utf-8")
+        assert client1.server_version == "1.5.16"
+    finally:
+        await client1.close()
+    assert client1.server_version is None
+
+    client2 = AcpClient(
+        agy_bin="agy",
+        profile_dir=prof_dir,
+        agent_id="ver_probe_2",
+        control_rpc_timeout_sec=5.0,
+        command_override=cmd_override,
+    )
+    try:
+        await client2.start()
+        await client2.initialize()
+        assert client2.server_version == "1.5.17"
+    finally:
+        await client2.close()
+
+    # 2. Pure helpers + live non-cached get_disk_version + updater_state st_mtime fallback
+    assert parse_agy_version_output("\x1b[32mv1.5.17\x1b[0m\nextra line") == "1.5.17"
+    assert normalize_version_string("   \n  ") is None
+    assert resolve_agy_executable("") is None
+
+    gemini_dir = tmp_path / "gemini_rt"
+    assert read_updater_state(None) is None
+    assert read_updater_state(gemini_dir) is None
+    updater_dir = gemini_dir / "antigravity-cli" / "updater"
+    updater_dir.mkdir(parents=True)
+    status_file = updater_dir / "update_status.json"
+    status_file.write_text("{corrupt", encoding="utf-8")
+    assert read_updater_state(gemini_dir) is None
+    status_file.write_text("[]", encoding="utf-8")
+    assert read_updater_state(gemini_dir) is None
+
+    status_file.write_text(
+        json.dumps({"success": True, "message": "Already on the latest version."}),
+        encoding="utf-8",
+    )
+    st_mtime_fallback = read_updater_state(gemini_dir)
+    assert st_mtime_fallback is not None
+    assert st_mtime_fallback.success is True
+    assert st_mtime_fallback.message == "Already on the latest version."
+    assert st_mtime_fallback.updated_at is not None and st_mtime_fallback.updated_at.endswith("Z")
+
+    status_file.write_text(
+        json.dumps(
+            {
+                "success": False,
+                "message": "rate limited",
+                "updated_at": "2026-11-25T10:00:00Z",
+            }
+        ),
+        encoding="utf-8",
+    )
+    st_explicit = read_updater_state(gemini_dir)
+    assert st_explicit is not None
+    assert st_explicit.success is False
+    assert st_explicit.updated_at == "2026-11-25T10:00:00Z"
+
+    # Live version changes without permanent cache + sync run_update success/up-to-date/fail/timeout
+    cur_ver = ["1.5.16"]
+    update_mode = ["upgrade"]
+
+    def _sync_runner(cmd: Sequence[str], timeout: float) -> subprocess.CompletedProcess[str]:
+        if "--version" in cmd:
+            return subprocess.CompletedProcess(list(cmd), 0, stdout=f"{cur_ver[0]}\n", stderr="")
+        if "update" in cmd:
+            if update_mode[0] == "upgrade":
+                cur_ver[0] = "1.5.17"
+                return subprocess.CompletedProcess(
+                    list(cmd), 0, stdout="Updated to 1.5.17\n", stderr=""
+                )
+            if update_mode[0] == "same":
+                return subprocess.CompletedProcess(
+                    list(cmd), 0, stdout="Already latest\n", stderr=""
+                )
+            if update_mode[0] == "fail":
+                return subprocess.CompletedProcess(list(cmd), 1, stdout="", stderr="network error")
+            raise subprocess.TimeoutExpired(list(cmd), timeout)
+        return subprocess.CompletedProcess(list(cmd), 1, stdout="", stderr="unexpected")
+
+    rt_sync = AgyRuntimeClient(
+        "agy",
+        global_gemini_dir=gemini_dir,
+        runner=_sync_runner,
+        which=lambda _b: "/fake/bin/agy",
+    )
+    assert rt_sync.get_executable_path() == "/fake/bin/agy"
+    assert rt_sync.get_disk_version() == "1.5.16"
+    assert rt_sync.get_updater_state() == st_explicit
+
+    res_up = rt_sync.run_update()
+    assert res_up.previous_version == "1.5.16"
+    assert res_up.current_version == "1.5.17"
+    assert res_up.changed is True
+    assert res_up.executable_path == "/fake/bin/agy"
+    assert rt_sync.get_disk_version() == "1.5.17"
+
+    update_mode[0] = "same"
+    res_same = await rt_sync.run_update_async()
+    assert res_same.changed is False and res_same.current_version == "1.5.17"
+
+    update_mode[0] = "fail"
+    with pytest.raises(AgySdkError) as err_fail:
+        rt_sync.run_update()
+    assert err_fail.value.code == "AGY_UPDATE_FAILED"
+
+    update_mode[0] = "timeout"
+    with pytest.raises(AgySdkError) as err_to:
+        rt_sync.run_update(timeout_sec=3.0)
+    assert err_to.value.code == "AGY_UPDATE_TIMEOUT"
+
+    # 3. Real cancellable async subprocess path (run_update_async with default_command_runner)
+    real_ver_file = tmp_path / "real_bin_ver.txt"
+    real_ver_file.write_text("1.5.16\n", encoding="utf-8")
+    mode_file = tmp_path / "real_bin_mode.txt"
+    mode_file.write_text("upgrade\n", encoding="utf-8")
+    port_file = tmp_path / "ready_port.txt"
+
+    fake_agy_bin = tmp_path / "fake_agy.py"
+    fake_agy_bin.write_text(
+        f"#!{sys.executable}\n"
+        "import os, socket, sys\n"
+        "from pathlib import Path\n"
+        f"ver_file = Path({str(real_ver_file)!r})\n"
+        f"mode_file = Path({str(mode_file)!r})\n"
+        f"port_file = Path({str(port_file)!r})\n"
+        "arg = sys.argv[1] if len(sys.argv) > 1 else ''\n"
+        "if arg == '--version':\n"
+        "    print(ver_file.read_text(encoding='utf-8').strip())\n"
+        "    sys.exit(0)\n"
+        "if arg == 'update':\n"
+        "    mode = mode_file.read_text(encoding='utf-8').strip()\n"
+        "    if mode == 'upgrade':\n"
+        "        ver_file.write_text('1.5.17\\n', encoding='utf-8')\n"
+        "        print('upgraded')\n"
+        "        sys.exit(0)\n"
+        "    if mode == 'hold':\n"
+        "        port = int(port_file.read_text(encoding='utf-8').strip())\n"
+        "        with socket.create_connection(('127.0.0.1', port), timeout=5.0) as s:\n"
+        "            s.sendall(f'{os.getpid()}\\n'.encode('utf-8'))\n"
+        "            s.recv(1)\n"
+        "        sys.exit(0)\n"
+        "    sys.stderr.write('simulated failure\\n')\n"
+        "    sys.exit(2)\n"
+        "sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    fake_agy_bin.chmod(0o755)
+    assert resolve_agy_executable(str(fake_agy_bin)) == str(fake_agy_bin.resolve())
+
+    rt_real = AgyRuntimeClient(
+        str(fake_agy_bin),
+        global_gemini_dir=gemini_dir,
+        terminate_grace_sec=0.5,
+    )
+    async_res = await rt_real.run_update_async(timeout_sec=10.0)
+    assert async_res.previous_version == "1.5.16"
+    assert async_res.current_version == "1.5.17"
+    assert async_res.changed is True
+
+    # Event-driven cancellation proof (zero sleeps): child PID MUST be reaped on CancelledError
+    mode_file.write_text("hold\n", encoding="utf-8")
+    child_pids: list[int] = []
+    started_ev = asyncio.Event()
+
+    async def _on_conn(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        line = await reader.readline()
+        if line:
+            child_pids.append(int(line.decode("utf-8").strip()))
+            started_ev.set()
+        try:
+            await reader.read(1)
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(_on_conn, "127.0.0.1", 0)
+    try:
+        sock = server.sockets[0]
+        port_file.write_text(str(sock.getsockname()[1]), encoding="utf-8")
+
+        task = asyncio.create_task(rt_real.run_update_async(timeout_sec=30.0))
+        await asyncio.wait_for(started_ev.wait(), timeout=5.0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert len(child_pids) == 1
+        with pytest.raises(ProcessLookupError):
+            os.kill(child_pids[0], 0)
+
+        # Timeout path also reaps child subprocess cleanly & raises AGY_UPDATE_TIMEOUT
+        child_pids.clear()
+        started_ev.clear()
+        with pytest.raises(AgySdkError) as async_to:
+            await rt_real.run_update_async(timeout_sec=0.15)
+        assert async_to.value.code == "AGY_UPDATE_TIMEOUT"
+        if child_pids:
+            with pytest.raises(ProcessLookupError):
+                os.kill(child_pids[0], 0)
+    finally:
+        server.close()
+        await server.wait_closed()

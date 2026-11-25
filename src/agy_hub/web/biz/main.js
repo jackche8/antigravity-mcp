@@ -32,6 +32,7 @@ let historyReqSeq = 0;
 let fsReqSeq = 0;
 let usageReqSeq = 0;
 let modelsReqSeq = 0;
+let runtimeReqSeq = 0;
 let historySearchTimer = null;
 let fsPathInputDirty = false;
 let resyncInFlight = null;
@@ -315,6 +316,203 @@ async function loadModels({ refresh = false } = {}) {
   }
 }
 
+async function loadRuntime({ silent = false } = {}) {
+  const reqId = ++runtimeReqSeq;
+  if (!silent) {
+    store.setRuntime({ loading: true, error: null });
+  }
+  try {
+    const data = await api.getRuntime();
+    if (reqId !== runtimeReqSeq) return;
+    store.setRuntime({
+      loading: false,
+      updating: data?.update_status === 'updating',
+      error: null,
+      data,
+    });
+  } catch (err) {
+    if (reqId !== runtimeReqSeq) return;
+    store.setRuntime({
+      loading: false,
+      error: { code: err.code, message: err.message },
+    });
+  }
+}
+
+function summarizeProcessActionResult(kind, res) {
+  const results = Array.isArray(res?.results) ? res.results : [];
+  const recycled = Number(res?.recycled_count) || 0;
+  const resumed = Number(res?.resumed_count) || 0;
+  const failed = Number(res?.failed_count) || 0;
+  const firstFailed = results.find((item) => item?.outcome === 'failed') || null;
+  const actionError =
+    failed > 0
+      ? {
+          code: firstFailed?.error?.code || 'PROCESS_SWITCH_FAILED',
+          message:
+            firstFailed?.error?.message ||
+            firstFailed?.reason ||
+            `有 ${failed} 个进程切换失败`,
+        }
+      : null;
+
+  let actionNotice = '';
+  if (kind === 'recycle') {
+    if (recycled > 0) {
+      actionNotice = `已回收 ${recycled} 个空闲旧进程，下次交互将自动拉起新版。`;
+    } else if (failed === 0) {
+      actionNotice = '当前没有需要回收的空闲旧进程。';
+    }
+  } else if (resumed > 0 && recycled > 0) {
+    actionNotice = `已打断并切新版续跑 ${resumed} 个运行中进程，另回收 ${recycled} 个已转为空闲的旧进程。`;
+  } else if (resumed > 0) {
+    actionNotice = `已打断并切换 ${resumed} 个运行中进程至新版自动续跑。`;
+  } else if (recycled > 0) {
+    actionNotice = `已回收 ${recycled} 个旧进程（原任务已结束或处于压缩态，未派发多余对话）。`;
+  } else if (failed === 0) {
+    actionNotice = '当前没有需要打断续跑的旧版运行中进程。';
+  }
+
+  return { actionNotice, actionError };
+}
+
+async function handleUpdateRuntime() {
+  const rtState = store.getState().runtime;
+  if (rtState.updating) return;
+  store.setRuntime(
+    { updating: true, error: null, actionError: null, actionNotice: '' },
+    { reason: 'runtime-ui' },
+  );
+  try {
+    const res = await api.updateRuntime();
+    runtimeReqSeq += 1;
+    const recycled = Number(res?.recycled_count) || 0;
+    const notice =
+      recycled > 0 ? `更新完成，已自动回收 ${recycled} 个空闲旧进程。` : '';
+    store.setRuntime({
+      loading: false,
+      updating: res?.runtime?.update_status === 'updating',
+      error: null,
+      data: res?.runtime || store.getState().runtime.data,
+      actionNotice: notice,
+    });
+    if (res?.changed) {
+      void loadModels({ refresh: false });
+    }
+  } catch (err) {
+    if (err?.code === 'UPDATE_IN_PROGRESS') {
+      store.setRuntime(
+        { actionError: { code: err.code, message: err.message } },
+        { reason: 'runtime-ui' },
+      );
+      void loadRuntime({ silent: true });
+      return;
+    }
+    store.setRuntime({
+      updating: false,
+      error: { code: err.code, message: err.message },
+    });
+  }
+}
+
+async function handleRecycleOutdatedIdle() {
+  const rtState = store.getState().runtime;
+  if (rtState.updating || rtState.pendingBatch) return;
+  store.setRuntime(
+    { pendingBatch: 'recycle-idle', actionError: null, actionNotice: '' },
+    { reason: 'runtime-ui' },
+  );
+  try {
+    const res = await api.recycleRuntimeProcesses();
+    runtimeReqSeq += 1;
+    const { actionNotice, actionError } = summarizeProcessActionResult('recycle', res);
+    store.setRuntime({
+      pendingBatch: null,
+      data: res?.runtime || store.getState().runtime.data,
+      actionNotice,
+      actionError,
+    });
+  } catch (err) {
+    store.setRuntime(
+      { pendingBatch: null, actionError: { code: err.code, message: err.message } },
+      { reason: 'runtime-ui' },
+    );
+  }
+}
+
+async function handleInterruptResumeOutdatedRunning() {
+  const rtState = store.getState().runtime;
+  if (rtState.updating || rtState.pendingBatch) return;
+  store.setRuntime(
+    { pendingBatch: 'resume-running', actionError: null, actionNotice: '' },
+    { reason: 'runtime-ui' },
+  );
+  try {
+    const res = await api.interruptResumeRuntimeProcesses(null, 'human');
+    runtimeReqSeq += 1;
+    const { actionNotice, actionError } = summarizeProcessActionResult('resume', res);
+    store.setRuntime({
+      pendingBatch: null,
+      data: res?.runtime || store.getState().runtime.data,
+      actionNotice,
+      actionError,
+    });
+  } catch (err) {
+    store.setRuntime(
+      { pendingBatch: null, actionError: { code: err.code, message: err.message } },
+      { reason: 'runtime-ui' },
+    );
+  }
+}
+
+async function handleRecycleRuntimeAgent(agentId) {
+  const rtState = store.getState().runtime;
+  if (!agentId || rtState.updating || rtState.pendingAgents?.[agentId]) return;
+  store.setRuntimeAgentPending(agentId, 'recycle');
+  store.setRuntime({ actionError: null, actionNotice: '' }, { reason: 'runtime-ui' });
+  try {
+    const res = await api.recycleRuntimeProcesses([agentId]);
+    runtimeReqSeq += 1;
+    const { actionNotice, actionError } = summarizeProcessActionResult('recycle', res);
+    store.setRuntimeAgentPending(agentId, null);
+    store.setRuntime({
+      data: res?.runtime || store.getState().runtime.data,
+      actionNotice,
+      actionError,
+    });
+  } catch (err) {
+    store.setRuntimeAgentPending(agentId, null);
+    store.setRuntime(
+      { actionError: { code: err.code, message: err.message } },
+      { reason: 'runtime-ui' },
+    );
+  }
+}
+
+async function handleInterruptResumeRuntimeAgent(agentId) {
+  const rtState = store.getState().runtime;
+  if (!agentId || rtState.updating || rtState.pendingAgents?.[agentId]) return;
+  store.setRuntimeAgentPending(agentId, 'resume');
+  store.setRuntime({ actionError: null, actionNotice: '' }, { reason: 'runtime-ui' });
+  try {
+    const res = await api.interruptResumeRuntimeProcesses([agentId], 'human');
+    runtimeReqSeq += 1;
+    const { actionNotice, actionError } = summarizeProcessActionResult('resume', res);
+    store.setRuntimeAgentPending(agentId, null);
+    store.setRuntime({
+      data: res?.runtime || store.getState().runtime.data,
+      actionNotice,
+      actionError,
+    });
+  } catch (err) {
+    store.setRuntimeAgentPending(agentId, null);
+    store.setRuntime(
+      { actionError: { code: err.code, message: err.message } },
+      { reason: 'runtime-ui' },
+    );
+  }
+}
+
 async function loadSessions(agentId, q = '') {
   if (!agentId) return;
   const reqId = ++historyReqSeq;
@@ -512,6 +710,9 @@ function openQuotaDrawer() {
     modelQuery: '',
   });
   const st = store.getState();
+  if (!st.runtime.loading) {
+    void loadRuntime({ silent: Boolean(st.runtime.data) });
+  }
   if (!st.usage.loading && (!st.usage.data || st.usage.error)) {
     void loadUsage({ refresh: false });
   }
@@ -550,6 +751,7 @@ async function resyncSnapshot({ includeMeta = false } = {}) {
       if (selectedId) {
         await loadAgentDetail(selectedId, { silentLoading: true });
       }
+      void loadRuntime({ silent: true });
     } catch (err) {
       if (store.getState().agents.length === 0 && store.getState().projects.length === 0) {
         store.setBootstrapError(err);
@@ -588,6 +790,9 @@ const sseClient = createSseClient({
     if (outcome.reloadDetailForAgentId) {
       loadAgentDetail(outcome.reloadDetailForAgentId, { silentLoading: true });
     }
+    if (outcome.runtimeVersionChanged) {
+      void loadModels({ refresh: false });
+    }
   },
 });
 
@@ -620,7 +825,8 @@ async function bootstrap({ reconnectStream = false } = {}) {
       sseClient.connect();
     }
 
-    // Background non-blocking Quota warm-up
+    // Background non-blocking Runtime & Quota warm-up
+    void loadRuntime();
     void loadUsage({ refresh: false });
   } catch (err) {
     store.setBootstrapError(err);
@@ -1371,7 +1577,31 @@ const drawerCallbacks = {
     handleConfirmDeleteSession(agentId, sessionId);
   },
 
-  // Quota & Models sub-drawer callbacks
+  // Runtime, Quota & Models sub-drawer callbacks
+  onRefreshRuntime({ force = true } = {}) {
+    loadRuntime({ silent: !force && Boolean(store.getState().runtime.data) });
+  },
+  onUpdateRuntime() {
+    handleUpdateRuntime();
+  },
+  onRecycleOutdatedIdle() {
+    handleRecycleOutdatedIdle();
+  },
+  onInterruptResumeOutdatedRunning() {
+    handleInterruptResumeOutdatedRunning();
+  },
+  onRecycleRuntimeAgent(agentId) {
+    handleRecycleRuntimeAgent(agentId);
+  },
+  onInterruptResumeRuntimeAgent(agentId) {
+    handleInterruptResumeRuntimeAgent(agentId);
+  },
+  onDismissRuntimeNotice() {
+    store.setRuntime({ actionNotice: '' }, { reason: 'runtime-ui' });
+  },
+  onDismissRuntimeError() {
+    store.setRuntime({ actionError: null }, { reason: 'runtime-ui' });
+  },
   onRefreshQuota({ force = true } = {}) {
     loadUsage({ refresh: Boolean(force) });
   },
@@ -1430,6 +1660,14 @@ function render(reason, meta = {}) {
   }
 
   if (reason === 'usage') {
+    renderRail(railEl, store.getRailState(), railCallbacks);
+    if (st.drawer?.type === 'quota') {
+      renderDrawer(drawerBackdropEl, store.getDrawerState(), drawerCallbacks);
+    }
+    return;
+  }
+
+  if (reason === 'runtime' || reason === 'runtime-ui' || reason === 'sse:runtime.updated') {
     renderRail(railEl, store.getRailState(), railCallbacks);
     if (st.drawer?.type === 'quota') {
       renderDrawer(drawerBackdropEl, store.getDrawerState(), drawerCallbacks);

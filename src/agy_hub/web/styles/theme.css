@@ -64,6 +64,7 @@
   --status-warning: #B56A00;
   --status-warning-bg: #FBF0DF;
   --status-warning-border: #EBC98F;
+  --status-warning-hover: #F5E2C3;
   --status-warning-text: #8A5100;
 
   --status-danger: #C8372D;
@@ -840,6 +841,14 @@ summary:focus-visible,
   background: var(--bg-base);
 }
 
+.quota-trigger.has-alert {
+  border-color: var(--status-warning-border);
+}
+
+.quota-trigger.has-error {
+  border-color: var(--status-danger-border);
+}
+
 .quota-trigger-top {
   display: flex;
   align-items: center;
@@ -854,12 +863,82 @@ summary:focus-visible,
   display: inline-flex;
   align-items: center;
   gap: var(--sp-6);
+  min-width: 0;
 }
 
 .quota-trigger-count {
   font-size: var(--fs-11);
   color: var(--accent-primary-text);
   font-weight: 500;
+  flex-shrink: 0;
+}
+
+/* v4 Fixed-height CLI status row inside rail footer (zero vertical jitter across states) */
+.rail-cli-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-6);
+  min-height: 22px;
+  padding: 2px 0;
+  border-bottom: 1px solid var(--border-subtle);
+  min-width: 0;
+}
+
+.rail-cli-ver {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: var(--fs-11);
+  color: var(--text-secondary);
+  font-weight: 500;
+  min-width: 0;
+}
+
+.rail-cli-ver svg {
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.rail-cli-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-4);
+  height: 19px;
+  padding: 0 var(--sp-6);
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: var(--fs-10);
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.rail-cli-badge.is-stale {
+  background: var(--status-warning-bg);
+  border-color: var(--status-warning-border);
+  color: var(--status-warning-text);
+}
+
+.rail-cli-badge.is-latest {
+  background: var(--status-success-bg);
+  border-color: var(--status-success-border);
+  color: var(--status-success-text);
+}
+
+.rail-cli-badge.is-updating {
+  background: var(--status-running-bg);
+  border-color: var(--status-running-border);
+  color: var(--status-running-text);
+}
+
+.rail-cli-badge.is-error {
+  background: var(--status-danger-bg);
+  border-color: var(--status-danger-border);
+  color: var(--status-danger-text);
 }
 
 .quota-mini-bars {
@@ -1074,6 +1153,18 @@ summary:focus-visible,
   color: var(--text-primary);
 }
 
+.btn-warning-outline {
+  background: var(--status-warning-bg);
+  color: var(--status-warning-text);
+  border-color: var(--status-warning-border);
+  font-weight: 600;
+}
+
+.btn-warning-outline:hover:not(:disabled) {
+  background: var(--status-warning-hover);
+  border-color: var(--status-warning);
+}
+
 .btn-danger-outline {
   background: var(--status-danger-bg);
   color: var(--status-danger-text);
@@ -1089,6 +1180,15 @@ summary:focus-visible,
 .btn:disabled {
   opacity: 0.48;
   cursor: not-allowed;
+}
+
+.spin svg {
+  animation: spinIcon 0.9s linear infinite;
+}
+
+@keyframes spinIcon {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
 }
 
 .icon-btn {
@@ -3129,10 +3229,10 @@ summary:focus-visible,
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
-  padding: var(--sp-16) 18px;
+  padding: var(--sp-16) 18px var(--sp-20);
   display: flex;
   flex-direction: column;
-  gap: var(--sp-16);
+  gap: var(--sp-20);
 }
 
 .drawer-footer {
@@ -3163,6 +3263,7 @@ summary:focus-visible,
   align-items: center;
   justify-content: space-between;
   gap: var(--sp-8);
+  flex-wrap: wrap;
 }
 
 .drawer-section-title-col {
@@ -3170,6 +3271,7 @@ summary:focus-visible,
   flex-direction: column;
   gap: 2px;
   min-width: 0;
+  flex: 1 1 auto;
 }
 
 .drawer-section-title {
@@ -3223,6 +3325,7 @@ summary:focus-visible,
   align-items: center;
   gap: var(--sp-6);
   min-width: 0;
+  flex-wrap: wrap;
 }
 
 .list-row-title {
@@ -3303,6 +3406,193 @@ summary:focus-visible,
 
 .session-compact-tag {
   color: var(--accent-primary-text);
+}
+
+/* v4 Runtime & Active ACP Processes (Template A: flat card + batch bar + process list) */
+.runtime-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: var(--sp-12);
+  background: var(--bg-secondary);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.runtime-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-8);
+  flex-wrap: wrap;
+}
+
+.runtime-ver-group {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-8);
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.runtime-ver-value {
+  font-size: var(--fs-16);
+  font-weight: 600;
+  line-height: var(--lh-tight);
+  color: var(--text-primary);
+}
+
+.runtime-meta-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-4);
+  padding-top: var(--sp-6);
+  border-top: 1px solid var(--border-subtle);
+}
+
+.runtime-meta-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--sp-12);
+  font-size: var(--fs-12);
+  min-width: 0;
+}
+
+.runtime-meta-key {
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.runtime-meta-val {
+  color: var(--text-secondary);
+  text-align: right;
+  min-width: 0;
+}
+
+.runtime-progress-strip {
+  padding: var(--sp-8) 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--status-running-border);
+  background: var(--status-running-bg);
+  color: var(--status-running-text);
+  font-size: var(--fs-12);
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-6);
+}
+
+.runtime-progress-head {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-6);
+  font-weight: 500;
+}
+
+.runtime-progress-track {
+  height: 4px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-elevated);
+  overflow: hidden;
+}
+
+.runtime-progress-bar {
+  width: 42%;
+  height: 100%;
+  border-radius: var(--radius-pill);
+  background: var(--status-running);
+  animation: indeterminateBar 1.3s ease-in-out infinite;
+}
+
+@keyframes indeterminateBar {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(260%); }
+}
+
+.proc-batch-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-8);
+  flex-wrap: wrap;
+  padding: var(--sp-8) 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--status-warning-border);
+  background: var(--status-warning-bg);
+  color: var(--status-warning-text);
+  font-size: var(--fs-12);
+}
+
+.proc-batch-bar.is-ok {
+  border-color: var(--status-success-border);
+  background: var(--status-success-bg);
+  color: var(--status-success-text);
+}
+
+.proc-batch-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-6);
+  font-weight: 500;
+  min-width: 0;
+}
+
+.proc-batch-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-6);
+  flex-wrap: wrap;
+}
+
+.list-row.is-stale-row {
+  background: var(--bg-elevated);
+}
+
+.ver-diff-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-4);
+  padding: 1px var(--sp-6);
+  border-radius: var(--radius-xs);
+  font-size: var(--fs-10);
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.ver-diff-tag.is-stale {
+  background: var(--status-warning-bg);
+  border: 1px solid var(--status-warning-border);
+  color: var(--status-warning-text);
+}
+
+.ver-diff-tag.is-current {
+  background: var(--status-success-bg);
+  border: 1px solid var(--status-success-border);
+  color: var(--status-success-text);
+}
+
+.proc-ok-label {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-4);
+  font-size: var(--fs-11);
+  color: var(--status-success-text);
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.proc-notice-line {
+  font-size: var(--fs-11);
+  color: var(--accent-primary-text);
+  padding: var(--sp-6) 10px;
+  border-radius: var(--radius-sm);
+  background: var(--accent-primary-bg);
+  border: 1px solid var(--accent-primary-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-8);
 }
 
 /* Quota Sub-Drawer Cards */
@@ -3907,5 +4197,30 @@ summary:focus-visible,
 
   .ws-topbar-right .origin-badge {
     display: none;
+  }
+
+  .drawer-header,
+  .drawer-body,
+  .drawer-footer {
+    padding-left: var(--sp-12);
+    padding-right: var(--sp-12);
+  }
+
+  .list-row {
+    flex-wrap: wrap;
+    align-items: flex-start;
+  }
+
+  .runtime-meta-list {
+    gap: var(--sp-8);
+  }
+
+  .runtime-meta-row {
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .runtime-meta-val {
+    text-align: left;
   }
 }

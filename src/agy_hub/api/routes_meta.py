@@ -90,7 +90,7 @@ async def get_health(request: Request) -> HealthResponse:
 async def get_meta(request: Request) -> MetaResponse:
     st = _state(request)
     models, models_error = await asyncio.to_thread(st.model_catalog.get_models)
-    agy_version = await asyncio.to_thread(st.model_catalog.get_agy_version)
+    agy_version = await st.runtime_service.get_disk_version()
     return MetaResponse(
         hub_endpoint=st.config.hub_url,
         hub_status="ok",

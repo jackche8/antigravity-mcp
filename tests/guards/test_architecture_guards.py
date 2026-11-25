@@ -160,8 +160,14 @@ def test_agy_sdk_zero_external_deps() -> None:
 
 
 def test_no_duplicate_sdk_modules_in_hub() -> None:
-    """Single-source rule: the 4 migrated SDK modules must NEVER be recreated in agy_hub/logic."""
-    deleted_duplicates = ("acp_client.py", "profile_store.py", "mcp_catalog.py", "catalog.py")
+    """Single-source rule: the 5 migrated SDK modules must NEVER be recreated in agy_hub/logic."""
+    deleted_duplicates = (
+        "acp_client.py",
+        "profile_store.py",
+        "mcp_catalog.py",
+        "catalog.py",
+        "runtime.py",
+    )
     for filename in deleted_duplicates:
         dup_path = SRC_ROOT / "logic" / filename
         assert not dup_path.exists(), (
@@ -171,14 +177,23 @@ def test_no_duplicate_sdk_modules_in_hub() -> None:
 
 def test_all_router_modules_mounted_with_concrete_signatures() -> None:
     router_files = sorted((SRC_ROOT / "api").glob("routes_*.py"))
-    assert len(router_files) >= 5
+    assert len(router_files) >= 6
 
     app = create_app()
     mounted = _iter_mounted_api_routes(app.routes)
-    assert len(mounted) >= 39
+    assert len(mounted) >= 43
     mounted_paths = {full_path for full_path, _ in mounted}
-    assert {"/api/help", "/help", "/api/agents/{agent_id}/compact"} <= mounted_paths, (
-        f"Missing required /help, /api/help, or /compact routes; mounted={sorted(mounted_paths)}"
+    assert {
+        "/api/help",
+        "/help",
+        "/api/agents/{agent_id}/compact",
+        "/api/runtime",
+        "/api/runtime/update",
+        "/api/runtime/processes/recycle",
+        "/api/runtime/processes/interrupt-resume",
+    } <= mounted_paths, (
+        f"Missing required /help, /compact, or /api/runtime* routes; "
+        f"mounted={sorted(mounted_paths)}"
     )
 
     mounted_modules = {route.endpoint.__module__ for _, route in mounted}

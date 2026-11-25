@@ -25,8 +25,11 @@ from agy_hub.logic.models import (
     ModelsResponse,
     Preset,
     PresetListResponse,
+    ProcessActionResponse,
     Project,
     ProjectListResponse,
+    RuntimeSnapshot,
+    RuntimeUpdateResponse,
     SendMessageResponse,
     SessionListResponse,
     SessionSummary,
@@ -169,6 +172,42 @@ class HubClient:
     async def get_models(self, *, refresh: bool = False) -> ModelsResponse:
         return ModelsResponse.model_validate(
             await self._request_json("GET", "/api/models", params={"refresh": refresh})
+        )
+
+    # ------------------------------------------------------------------
+    # Runtime Version & Live ACP Process Switching
+    # ------------------------------------------------------------------
+
+    async def get_runtime(self) -> RuntimeSnapshot:
+        return RuntimeSnapshot.model_validate(await self._request_json("GET", "/api/runtime"))
+
+    async def update_runtime(self) -> RuntimeUpdateResponse:
+        # `agy update` binary download & verification can take up to 120s; use 150s read timeout.
+        return RuntimeUpdateResponse.model_validate(
+            await self._request_json("POST", "/api/runtime/update", read_timeout_sec=150.0)
+        )
+
+    async def recycle_runtime_processes(
+        self, *, agent_ids: list[str] | None = None
+    ) -> ProcessActionResponse:
+        body: dict[str, Any] = {"agent_ids": agent_ids} if agent_ids is not None else {}
+        return ProcessActionResponse.model_validate(
+            await self._request_json("POST", "/api/runtime/processes/recycle", json_body=body)
+        )
+
+    async def interrupt_resume_runtime_processes(
+        self, *, agent_ids: list[str] | None = None, source: str = "cli"
+    ) -> ProcessActionResponse:
+        body: dict[str, Any] = {"source": source}
+        if agent_ids is not None:
+            body["agent_ids"] = agent_ids
+        return ProcessActionResponse.model_validate(
+            await self._request_json(
+                "POST",
+                "/api/runtime/processes/interrupt-resume",
+                json_body=body,
+                read_timeout_sec=60.0,
+            )
         )
 
     # ------------------------------------------------------------------
