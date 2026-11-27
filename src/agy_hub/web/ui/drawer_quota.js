@@ -8,6 +8,7 @@
  * Zero network calls, zero localStorage, zero optimistic mutations.
  */
 
+import { handleBatchMcpClick, renderBatchMcpSection } from './drawer_mcps.js';
 import {
   ICONS,
   formatCompactElapsed,
@@ -654,6 +655,7 @@ export function renderQuotaDrawerBody(state) {
   return `
     ${renderRuntimeSection(state.runtime, state.meta)}
     ${renderProcessesSection(state.runtime, state.meta)}
+    ${renderBatchMcpSection(state.mcpsRuntime, state.mcpPending)}
     ${renderUsageSection(state.usage)}
     ${renderModelsSection(state)}
   `;
@@ -674,6 +676,9 @@ export function renderQuotaDrawerFooter(state) {
 }
 
 export function handleQuotaDrawerClick(btn, state, callbacks) {
+  if (handleBatchMcpClick(btn, state, callbacks)) {
+    return true;
+  }
   if (btn.dataset.action === 'refresh-runtime') {
     callbacks.onRefreshRuntime?.({ force: true });
     return true;

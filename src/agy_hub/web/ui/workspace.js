@@ -11,6 +11,7 @@ import {
   isSlashCommandSubmission,
   renderComposerPopover,
 } from './composer_popovers.js';
+import { resolveAgentMcpsEntry, resolveSingleMcpPending } from './drawer_mcps.js';
 import {
   ICONS,
   formatCompactTokens,
@@ -247,6 +248,10 @@ function bindWorkspaceEvents(container) {
     }
     if (btn.dataset.openInspector) {
       callbacks.onOpenInspector?.(btn.dataset.openInspector);
+      return;
+    }
+    if (btn.dataset.openInspectorMcps) {
+      callbacks.onOpenInspector?.(btn.dataset.openInspectorMcps, { focusSection: 'mcps' });
       return;
     }
     if (btn.dataset.openHistory) {
@@ -597,12 +602,58 @@ function renderErrorWorkspace(state) {
   `;
 }
 
+function resolveTopbarMcpDisplay(agent, state) {
+  const entry = resolveAgentMcpsEntry(state, agent.agent_id);
+  const pending = resolveSingleMcpPending(state.mcpPending, agent.agent_id);
+  const data = entry?.data || null;
+
+  let total = 0;
+  let enabledCount = 0;
+  let errCount = 0;
+  let hasError = Boolean(entry?.error) || Boolean(entry?.actionError);
+  let isReconnecting = pending.any;
+
+  if (data) {
+    const mcps = Array.isArray(data.mcps) ? data.mcps : [];
+    total = mcps.length;
+    enabledCount = mcps.filter((m) => m.enabled !== false).length;
+    errCount = mcps.filter((m) => m.connection_state === 'error' || Boolean(m.last_error)).length;
+    if (data.last_error) hasError = true;
+    if (mcps.some((m) => m.connection_state === 'reconnecting')) isReconnecting = true;
+  } else {
+    const catRefs = Array.isArray(agent.catalog_refs) ? agent.catalog_refs : [];
+    const srvList = Array.isArray(agent.mcp_servers) ? agent.mcp_servers : [];
+    total = catRefs.length + srvList.length;
+    enabledCount =
+      catRefs.filter((r) => r?.enabled !== false).length +
+      srvList.filter((s) => s?.enabled !== false).length;
+  }
+
+  if (isReconnecting) {
+    return {
+      cls: 'is-reconnecting',
+      icon: '<span class="pulse-dot" aria-hidden="true"></span>',
+      label: 'MCP 重连中…',
+    };
+  }
+  if (errCount > 0 || hasError) {
+    return {
+      cls: 'is-error',
+      icon: ICONS.alert,
+      label: errCount > 0 ? `MCP ${errCount} 异常` : 'MCP 异常',
+    };
+  }
+  return {
+    cls: '',
+    icon: ICONS.plug,
+    label: total === 0 ? '0 MCP' : `MCP ${enabledCount}/${total}`,
+  };
+}
+
 function renderTopbarHtml(agent, state) {
   const proj = resolveProjectForAgent(agent, state.projects);
   const tools = Array.isArray(agent.tools) ? agent.tools : [];
-  const mcpCount =
-    (Array.isArray(agent.catalog_refs) ? agent.catalog_refs.length : 0) +
-    (Array.isArray(agent.mcp_servers) ? agent.mcp_servers.length : 0);
+  const mcpDisplay = resolveTopbarMcpDisplay(agent, state);
   const isLocked = agent.status === 'running' || agent.status === 'closed';
   const sessionTitle = agent.active_session_title || '当前对话';
   const meter = computeTokenMeter(agent.token_usage);
@@ -692,7 +743,19 @@ function renderTopbarHtml(agent, state) {
         <span class="meta-sep" aria-hidden="true">·</span>
         <span class="meta-chip mono truncate" title="工作目录：${esc(agent.cwd)}">${esc(agent.cwd)}</span>
         <span class="meta-sep" aria-hidden="true">·</span>
-        <span class="meta-chip truncate">${tools.length === 0 ? '纯对话 (0 工具)' : `${tools.length} 内置工具 / ${mcpCount} MCP`}</span>
+        <span class="meta-chip truncate">${tools.length === 0 ? '纯对话 (0 工具)' : `${tools.length} 内置工具`}</span>
+        <span class="meta-sep" aria-hidden="true">·</span>
+        <button
+          id="btnOpenInspectorMcps"
+          class="meta-mcp-link mono ${mcpDisplay.cls}"
+          data-el="topbar-mcp-link"
+          data-open-inspector-mcps="${esc(agent.agent_id)}"
+          type="button"
+          title="直达当前 Agent 的 MCP 启停与重连控制"
+        >
+          ${mcpDisplay.icon}
+          <span>${esc(mcpDisplay.label)}</span>
+        </button>
       </div>
 
       <div class="ws-meta-tools">
@@ -987,7 +1050,12 @@ export function renderWorkspace(container, state, callbacks = {}, options = {}) 
       return;
     }
 
-    if (reason === 'copied-wait') {
+    if (
+      reason === 'copied-wait' ||
+      reason === 'agent-mcps' ||
+      reason === 'mcp-pending' ||
+      reason === 'sse:mcp.updated'
+    ) {
       syncRegionHtml(container.querySelector('[data-region="topbar"]'), renderTopbarHtml(agent, state));
       return;
     }

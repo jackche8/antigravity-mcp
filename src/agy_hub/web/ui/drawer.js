@@ -20,6 +20,11 @@ import {
   renderHistoryDrawerFooter,
 } from './drawer_history.js';
 import {
+  handleInspectorMcpClick,
+  renderInspectorMcpSection,
+  renderInspectorOpSnippetSection,
+} from './drawer_mcps.js';
+import {
   handleQuotaDrawerClick,
   handleQuotaDrawerInput,
   renderQuotaDrawerBody,
@@ -37,6 +42,24 @@ import { mergeImportedMcpServers, parseMcpServersJsonText } from './mcp_json.js'
 
 const mountedCtx = new WeakMap();
 const mcpImportUiByBackdrop = new WeakMap();
+const inspectorUiByBackdrop = new WeakMap();
+
+function getInspectorUi(backdropEl, drawer, agentId) {
+  const contextKey = `${drawer?.type || ''}::${agentId || drawer?.agentId || ''}`;
+  let ui = inspectorUiByBackdrop.get(backdropEl);
+  if (!ui || ui.contextKey !== contextKey) {
+    if (ui?.copyTimer) clearTimeout(ui.copyTimer);
+    ui = {
+      contextKey,
+      opSnippetTab: 'send',
+      copiedOpSnippet: false,
+      copyTimer: null,
+      scrolledFocusKey: '',
+    };
+    inspectorUiByBackdrop.set(backdropEl, ui);
+  }
+  return ui;
+}
 
 function getMcpImportContextKey(drawer) {
   if (!drawer) return '';
@@ -202,7 +225,7 @@ function normalizeCatalogRefs(refs) {
     const key = `${source}::${name}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    out.push({ name, source });
+    out.push({ name, source, enabled: ref?.enabled !== false });
   }
   return out;
 }
@@ -227,22 +250,9 @@ function renderSecretKeyTags(envKeys, headerKeys) {
   return `<div class="mcp-keys-row">${tags.join('')}</div>`;
 }
 
-function renderInspectorBody(agent, drawer) {
+function renderInspectorBody(agent, state, inspectorUi) {
+  const drawer = state.drawer || {};
   const tools = Array.isArray(agent.tools) ? agent.tools : [];
-  const catalogRefs = Array.isArray(agent.catalog_refs) ? agent.catalog_refs : [];
-  const mcpServers = Array.isArray(agent.mcp_servers) ? agent.mcp_servers : [];
-  const mcpSnippet = JSON.stringify(
-    {
-      tool: 'agent_send',
-      arguments: {
-        agent_id: agent.agent_id,
-        prompt: '继续当前任务并回报进展',
-        wait: false,
-      },
-    },
-    null,
-    2,
-  );
 
   return `
     <div class="kv-list">
@@ -278,11 +288,12 @@ function renderInspectorBody(agent, drawer) {
         <span class="kv-val mono" data-inspector-model="true">${esc(agent.model)} · ${esc(agent.preset_name || '自定义')}</span>
         <span class="field-hint mono">session: ${esc(agent.active_session_id || agent.conversation_id || '尚未初始化')}</span>
       </div>
+    </div>
 
-      <div class="kv-row">
-        <span class="kv-key">系统提示词 (${agent.exclude_default_components ? '已排除默认脚手架' : '保留默认脚手架'})</span>
-        <div class="trace-body kv-block"><pre>${esc(agent.system_prompt || '（未设置自定义提示词）')}</pre></div>
-      </div>
+    ${renderInspectorMcpSection(agent, state)}
+
+    <div class="kv-list">
+      ${renderInspectorOpSnippetSection(agent, state, inspectorUi)}
 
       <div class="kv-row">
         <span class="kv-key">内置工具白名单 (${tools.length})</span>
@@ -296,55 +307,8 @@ function renderInspectorBody(agent, drawer) {
       </div>
 
       <div class="kv-row">
-        <span class="kv-key">已加载目录 MCP (${catalogRefs.length}) · inherit_mcp: ${agent.inherit_mcp ? 'true' : 'false'}</span>
-        ${
-          catalogRefs.length === 0
-            ? '<span class="field-hint">未引用目录发现的 MCP Server</span>'
-            : `<div class="tags-wrap kv-block">${catalogRefs
-                .map(
-                  (ref) =>
-                    `<span class="catalog-ref-chip"><span class="mono">${esc(ref.name)}</span>${renderMcpSourceBadge(ref.source)}</span>`,
-                )
-                .join('')}</div>`
-        }
-      </div>
-
-      <div class="kv-row">
-        <span class="kv-key">自定义 MCP Servers (${mcpServers.length})</span>
-        ${
-          mcpServers.length === 0
-            ? '<span class="field-hint">未配置手动自定义 MCP Server</span>'
-            : mcpServers
-                .map(
-                  (srv) => `
-              <div class="trace-body kv-mcp-item">
-                <div class="kv-mcp-head">
-                  <span class="mono">${esc(srv.name)}</span>
-                  <span class="source-tag">${esc(srv.transport)}</span>
-                  ${srv.enabled === false ? '<span class="source-tag">已禁用</span>' : ''}
-                </div>
-                <div class="mono">${esc(formatCatalogSummary(srv))}</div>
-                ${renderSecretKeyTags(srv.env_keys, srv.header_keys)}
-              </div>
-            `,
-                )
-                .join('')
-        }
-      </div>
-
-      <div class="kv-row">
-        <span class="kv-key">MCP 调用片段 (agent_send)</span>
-        <div class="trace-body kv-block"><pre>${esc(mcpSnippet)}</pre></div>
-        <div class="kv-actions-top">
-          <button
-            class="btn btn-outline btn-sm"
-            data-copy-text="${esc(mcpSnippet)}"
-            data-copy-label="MCP 调用参数"
-            type="button"
-          >
-            ${ICONS.copy}<span>复制 MCP 调用参数</span>
-          </button>
-        </div>
+        <span class="kv-key">系统提示词 (${agent.exclude_default_components ? '已排除默认脚手架' : '保留默认脚手架'})</span>
+        <div class="trace-body kv-block trace-body-compact"><pre>${esc(agent.system_prompt || '（未设置自定义提示词）')}</pre></div>
       </div>
     </div>
 
@@ -475,7 +439,7 @@ function renderPresetsBody(presets, drawer) {
 function renderMcpCatalogSection(form, mcpCatalog) {
   const catalog = mcpCatalog || { loading: false, items: [], warnings: [], error: null };
   const selectedRefs = normalizeCatalogRefs(form.catalog_refs);
-  const selectedKeys = new Set(selectedRefs.map((r) => `${r.source}::${r.name}`));
+  const selectedByKey = new Map(selectedRefs.map((r) => [`${r.source}::${r.name}`, r]));
   const items = Array.isArray(catalog.items) ? catalog.items : [];
   const warnings = Array.isArray(catalog.warnings) ? catalog.warnings : [];
 
@@ -506,7 +470,9 @@ function renderMcpCatalogSection(form, mcpCatalog) {
           .map((item) => {
             const key = `${item.source}::${item.name}`;
             const isBlocked = Boolean(String(item.blocked_reason || '').trim());
-            const checked = !isBlocked && selectedKeys.has(key);
+            const selectedRef = !isBlocked ? selectedByKey.get(key) || null : null;
+            const checked = Boolean(selectedRef);
+            const isRefStopped = Boolean(selectedRef && selectedRef.enabled === false);
             const summary = formatCatalogSummary(item);
             const itemTitle = isBlocked
               ? `${item.source_path ? `${item.source_path} · ` : ''}已禁用：${item.blocked_reason}`
@@ -525,7 +491,8 @@ function renderMcpCatalogSection(form, mcpCatalog) {
                     ${renderMcpSourceBadge(item.source)}
                     <span class="source-tag">${esc(item.transport)}</span>
                     ${isBlocked ? '<span class="source-tag catalog-blocked">防套娃已禁用</span>' : ''}
-                    ${!isBlocked && item.enabled === false ? '<span class="source-tag">已禁用</span>' : ''}
+                    ${!isBlocked && isRefStopped ? '<span class="source-tag">已停用</span>' : ''}
+                    ${!isBlocked && !isRefStopped && item.enabled === false ? '<span class="source-tag">已禁用</span>' : ''}
                   </span>
                   ${summary ? `<span class="catalog-item-cmd mono truncate" title="${esc(summary)}">${esc(summary)}</span>` : ''}
                   ${renderSecretKeyTags(item.env_keys, item.header_keys)}
@@ -1058,6 +1025,27 @@ function mountDrawerShell(backdropEl) {
     if (drawerType === 'history' && handleHistoryDrawerClick(btn, state, callbacks)) return;
     if (drawerType === 'quota' && handleQuotaDrawerClick(btn, state, callbacks)) return;
     if (drawerType === 'fs-browser' && handleFsDrawerClick(btn, state, callbacks)) return;
+    if (drawerType === 'inspector') {
+      const inspectorUi = getInspectorUi(backdropEl, state.drawer, state.agent?.agent_id);
+      const res = handleInspectorMcpClick(btn, state, callbacks, inspectorUi);
+      if (res.handled) {
+        if (res.rerenderLocal) {
+          renderDrawer(backdropEl, state, callbacks);
+        }
+        if (res.clearCopiedLater) {
+          if (inspectorUi.copyTimer) clearTimeout(inspectorUi.copyTimer);
+          inspectorUi.copyTimer = setTimeout(() => {
+            inspectorUi.copiedOpSnippet = false;
+            inspectorUi.copyTimer = null;
+            const latest = mountedCtx.get(backdropEl);
+            if (latest && latest.state?.drawer?.type === 'inspector') {
+              renderDrawer(backdropEl, latest.state, latest.callbacks);
+            }
+          }, 1600);
+        }
+        return;
+      }
+    }
 
     if (btn.dataset.copyText !== undefined) {
       callbacks.onCopyText?.(btn.dataset.copyText, btn.dataset.copyLabel || '内容');
@@ -1308,7 +1296,7 @@ function mountDrawerShell(backdropEl) {
         const name = el.dataset.catalogRef.slice(sep + 2);
         const cur = normalizeCatalogRefs(form.catalog_refs);
         const next = el.checked
-          ? normalizeCatalogRefs([...cur, { name, source }])
+          ? normalizeCatalogRefs([...cur, { name, source, enabled: true }])
           : cur.filter((r) => !(r.source === source && r.name === name));
         callbacks.onFormChange?.({ catalog_refs: next }, { rerender: true });
       }
@@ -1379,6 +1367,9 @@ export function renderDrawer(backdropEl, state, callbacks = {}) {
   const drawer = state.drawer;
   if (!drawer) {
     mcpImportUiByBackdrop.delete(backdropEl);
+    const prevUi = inspectorUiByBackdrop.get(backdropEl);
+    if (prevUi?.copyTimer) clearTimeout(prevUi.copyTimer);
+    inspectorUiByBackdrop.delete(backdropEl);
     backdropEl.classList.remove('open');
     return;
   }
@@ -1400,7 +1391,7 @@ export function renderDrawer(backdropEl, state, callbacks = {}) {
     footerEl.innerHTML = renderHistoryDrawerFooter(state);
   } else if (drawer.type === 'quota') {
     titleEl.textContent = '运行环境与额度';
-    subtitle = '本机 agy CLI 版本与更新、活跃 ACP 进程、账号额度与模型目录';
+    subtitle = '本机 agy CLI 版本与更新、活跃 ACP 进程、按 MCP 批量重连、账号额度与模型目录';
     bodyEl.innerHTML = renderQuotaDrawerBody(state);
     footerEl.innerHTML = renderQuotaDrawerFooter(state);
   } else if (drawer.type === 'fs-browser') {
@@ -1414,10 +1405,21 @@ export function renderDrawer(backdropEl, state, callbacks = {}) {
       backdropEl.classList.remove('open');
       return;
     }
+    const inspectorUi = getInspectorUi(backdropEl, drawer, agent.agent_id);
     titleEl.textContent = 'Agent 配置与控制';
     subtitle = `${agent.agent_id} · ${agent.model}`;
-    bodyEl.innerHTML = renderInspectorBody(agent, drawer);
+    bodyEl.innerHTML = renderInspectorBody(agent, state, inspectorUi);
     footerEl.innerHTML = renderInspectorFooter(agent);
+    if (drawer.focusSection === 'mcps') {
+      const focusKey = `${agent.agent_id}::${drawer.openedAt || 'mcps'}`;
+      if (inspectorUi.scrolledFocusKey !== focusKey) {
+        inspectorUi.scrolledFocusKey = focusKey;
+        const mcpSection = bodyEl.querySelector('[data-section="inspector-mcps"]');
+        if (mcpSection && typeof mcpSection.scrollIntoView === 'function') {
+          requestAnimationFrame(() => mcpSection.scrollIntoView({ block: 'nearest' }));
+        }
+      }
+    }
   } else if (drawer.type === 'presets') {
     const presets = state.presets || [];
     titleEl.textContent = '角色预设管理';

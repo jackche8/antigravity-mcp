@@ -487,12 +487,40 @@ def resolve_mcp_server_names(
     return refs
 
 
+@dataclass(frozen=True)
+class ResolvedMcpMount:
+    """Single resolved MCP mount entry across custom / catalog / inherited layers."""
+
+    name: str
+    source_kind: str
+    catalog_source: McpCatalogSource | None
+    source_path: str | None
+    server: McpServerConfig | None
+    enabled: bool
+    blocked_reason: str | None = None
+    missing_reason: str | None = None
+
+
+@dataclass(frozen=True)
+class ResolvedMcpPlan:
+    """Single-source 3-layer MCP resolution plan shared by ProfileStore and McpService."""
+
+    mounts: tuple[ResolvedMcpMount, ...]
+    effective_servers: dict[str, McpServerConfig]
+    explicitly_disabled_names: frozenset[str]
+    warnings: tuple[str, ...] = ()
+
+
 def resolve_catalog_refs_for_profile(
     refs: Sequence[McpCatalogRef],
     global_gemini_dir: Path,
     cwd: Path,
 ) -> list[McpServerConfig]:
-    """Resolve persisted catalog refs directly from disk (with live env/headers) or fail-closed."""
+    """Resolve persisted enabled catalog refs from disk (with live env/headers) or fail-closed.
+
+    Disabled catalog refs (`enabled=False`) still undergo anti-recursion validation by name
+    (and disk entry if present) while remaining exempt from `MCP_CATALOG_MISSING`.
+    """
     if not refs:
         return []
     for ref in refs:
@@ -504,16 +532,25 @@ def resolve_catalog_refs_for_profile(
                 details={"server_name": ref.name, "source": ref.source.value},
             )
     catalog = discover_mcp_catalog_internal(global_gemini_dir, cwd)
-    lookup = {(entry.server.name, entry.source): entry.server for entry in catalog.entries}
+    lookup = {(entry.server.name, entry.source): entry for entry in catalog.entries}
 
     resolved: list[McpServerConfig] = []
     missing: list[dict[str, str]] = []
     for ref in refs:
-        spec = lookup.get((ref.name, ref.source))
-        if spec is None:
+        entry = lookup.get((ref.name, ref.source))
+        if entry is not None and entry.blocked_reason is not None:
+            raise AgyValidationError(
+                "RECURSIVE_MCP_FORBIDDEN",
+                f"Mounting self-referencing MCP server '{entry.server.name}' is forbidden to "
+                "prevent recursive subagent spawning.",
+                details={"server_name": entry.server.name, "source": entry.source.value},
+            )
+        if not ref.enabled:
+            continue
+        if entry is None:
             missing.append({"name": ref.name, "source": ref.source.value})
         else:
-            resolved.append(spec)
+            resolved.append(entry.server)
 
     if missing:
         missing_desc = ", ".join(f"{m['name']}({m['source']})" for m in missing)
@@ -524,6 +561,192 @@ def resolve_catalog_refs_for_profile(
         )
     assert_no_self_hub_mcp_servers(resolved)
     return resolved
+
+
+def resolve_agent_mcp_mounts(
+    global_gemini_dir: Path,
+    cwd: Path,
+    *,
+    inherit_mcp: bool,
+    catalog_refs: Sequence[McpCatalogRef],
+    mcp_servers: Sequence[McpServerConfig],
+    disabled_inherited_mcps: Sequence[str] = (),
+    strict: bool = True,
+) -> ResolvedMcpPlan:
+    """Resolve an Agent's 3-layer MCP mounts (`custom > catalog > inherited`) from one source.
+
+    Precedence & override rules:
+    - `disabled_inherited_mcps` filters ONLY the `inherited` layer; higher-precedence enabled
+      `catalog` or `custom` mounts of the same name remain enabled.
+    - Higher-precedence disabled mounts (`custom(enabled=False)` or `catalog(enabled=False)`)
+      explicitly shadow and remove lower-precedence mounts of the same name.
+    - Disabled `catalog_refs` (`enabled=False`) are exempt from `MCP_CATALOG_MISSING`, while
+      anti-recursion checks remain enforced across all refs and servers.
+    - Same-name multi-source `catalog_refs` converge deterministically by `SOURCE_PRECEDENCE`.
+    - `strict=False` degrades missing `cwd` / missing disk refs into mount metadata instead of
+      raising, supporting read-only runtime views.
+    """
+    disabled_inherited_set = {
+        raw.strip() for raw in disabled_inherited_mcps if raw and raw.strip()
+    }
+    resolved_cwd = cwd.expanduser().resolve()
+    cwd_valid = resolved_cwd.is_dir()
+    warnings: list[str] = []
+    if not cwd_valid:
+        if strict:
+            raise AgyValidationError(
+                "INVALID_CWD",
+                f"Agent cwd does not exist or is not a directory: {cwd}",
+                details={"cwd": str(cwd)},
+            )
+        warnings.append(f"Agent cwd does not exist or is not a directory: {cwd}")
+
+    # Anti-recursion pre-check BEFORE disk catalog reads when strict.
+    if strict:
+        for ref in catalog_refs:
+            if is_self_hub_mcp_server(ref.name):
+                raise AgyValidationError(
+                    "RECURSIVE_MCP_FORBIDDEN",
+                    f"Mounting self-referencing MCP server '{ref.name}' is forbidden to prevent "
+                    "recursive subagent spawning.",
+                    details={"server_name": ref.name, "source": ref.source.value},
+                )
+        assert_no_self_hub_mcp_servers(mcp_servers)
+
+    discovered: InternalCatalogResult | None = None
+    catalog_lookup: dict[tuple[str, McpCatalogSource], InternalCatalogEntry] = {}
+    if inherit_mcp or catalog_refs:
+        discovered = discover_mcp_catalog_internal(
+            global_gemini_dir, resolved_cwd if cwd_valid else None
+        )
+        warnings.extend(discovered.warnings)
+        catalog_lookup = {
+            (entry.server.name, entry.source): entry for entry in discovered.entries
+        }
+
+    # Layer 1 (lowest): inherited (GLOBAL then PROJECT_AGY when inherit_mcp=True).
+    inherited_mounts: dict[str, ResolvedMcpMount] = {}
+    if inherit_mcp and discovered is not None:
+        for src in (McpCatalogSource.GLOBAL, McpCatalogSource.PROJECT_AGY):
+            for entry in discovered.entries:
+                if entry.source != src or not entry.server.enabled:
+                    continue
+                srv_name = entry.server.name
+                if entry.blocked_reason is not None:
+                    inherited_mounts[srv_name] = ResolvedMcpMount(
+                        name=srv_name,
+                        source_kind="inherited",
+                        catalog_source=entry.source,
+                        source_path=entry.source_path,
+                        server=entry.server,
+                        enabled=False,
+                        blocked_reason=entry.blocked_reason,
+                    )
+                else:
+                    inherited_mounts[srv_name] = ResolvedMcpMount(
+                        name=srv_name,
+                        source_kind="inherited",
+                        catalog_source=entry.source,
+                        source_path=entry.source_path,
+                        server=entry.server,
+                        enabled=srv_name not in disabled_inherited_set,
+                    )
+
+    # Layer 2 (middle): catalog_refs (deterministic convergence by SOURCE_PRECEDENCE).
+    missing_refs: list[dict[str, str]] = []
+    for ref in catalog_refs:
+        found_entry = catalog_lookup.get((ref.name, ref.source))
+        if strict and found_entry is not None and found_entry.blocked_reason is not None:
+            raise AgyValidationError(
+                "RECURSIVE_MCP_FORBIDDEN",
+                f"Mounting self-referencing MCP server '{found_entry.server.name}' is forbidden to "
+                "prevent recursive subagent spawning.",
+                details={
+                    "server_name": found_entry.server.name,
+                    "source": found_entry.source.value,
+                },
+            )
+        if strict and ref.enabled and found_entry is None:
+            missing_refs.append({"name": ref.name, "source": ref.source.value})
+
+    if missing_refs:
+        missing_desc = ", ".join(f"{m['name']}({m['source']})" for m in missing_refs)
+        raise AgyValidationError(
+            "MCP_CATALOG_MISSING",
+            f"Referenced catalog MCP server(s) missing on disk for cwd '{cwd}': {missing_desc}",
+            details={"missing_refs": missing_refs, "cwd": str(cwd)},
+        )
+
+    source_rank = {src: idx for idx, src in enumerate(SOURCE_PRECEDENCE)}
+    winning_refs: dict[str, McpCatalogRef] = {}
+    for ref in catalog_refs:
+        prev = winning_refs.get(ref.name)
+        if prev is None or source_rank[ref.source] < source_rank[prev.source]:
+            winning_refs[ref.name] = ref
+
+    catalog_mounts: dict[str, ResolvedMcpMount] = {}
+    for ref_name, ref in winning_refs.items():
+        ref_entry = catalog_lookup.get((ref.name, ref.source))
+        blocked = (
+            "RECURSIVE_MCP_FORBIDDEN"
+            if is_self_hub_mcp_server(ref.name)
+            else (ref_entry.blocked_reason if ref_entry is not None else None)
+        )
+        missing_reason = (
+            f"Referenced catalog MCP server '{ref.name}' ({ref.source.value}) is missing "
+            f"on disk for cwd '{cwd}'."
+            if ref_entry is None
+            else None
+        )
+        catalog_mounts[ref_name] = ResolvedMcpMount(
+            name=ref_name,
+            source_kind="catalog",
+            catalog_source=ref.source,
+            source_path=ref_entry.source_path if ref_entry is not None else None,
+            server=ref_entry.server if ref_entry is not None else None,
+            enabled=ref.enabled and blocked is None,
+            blocked_reason=blocked,
+            missing_reason=missing_reason,
+        )
+
+    # Layer 3 (highest): custom mcp_servers.
+    custom_mounts: dict[str, ResolvedMcpMount] = {}
+    for srv in mcp_servers:
+        blocked = (
+            "RECURSIVE_MCP_FORBIDDEN"
+            if is_self_hub_mcp_server(srv.name, srv.command, srv.args)
+            else None
+        )
+        custom_mounts[srv.name] = ResolvedMcpMount(
+            name=srv.name,
+            source_kind="custom",
+            catalog_source=None,
+            source_path=None,
+            server=srv,
+            enabled=srv.enabled and blocked is None,
+            blocked_reason=blocked,
+        )
+
+    # Merge layers ascending: inherited < catalog < custom.
+    merged: dict[str, ResolvedMcpMount] = {}
+    for layer_map in (inherited_mounts, catalog_mounts, custom_mounts):
+        for mount_name, mount in layer_map.items():
+            merged[mount_name] = mount
+
+    effective_servers: dict[str, McpServerConfig] = {}
+    explicitly_disabled: set[str] = set()
+    for mount_name, mount in merged.items():
+        if mount.enabled and mount.server is not None and mount.blocked_reason is None:
+            effective_servers[mount_name] = mount.server
+        elif not mount.enabled and mount.blocked_reason is None:
+            explicitly_disabled.add(mount_name)
+
+    return ResolvedMcpPlan(
+        mounts=tuple(merged.values()),
+        effective_servers=effective_servers,
+        explicitly_disabled_names=frozenset(explicitly_disabled),
+        warnings=tuple(warnings),
+    )
 
 
 def _normalize_input_entry(name: str, raw: Any) -> dict[str, Any]:

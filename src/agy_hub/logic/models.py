@@ -73,6 +73,40 @@ class McpCatalogSource(StrEnum):
     PROJECT_MCP = "project_mcp"
 
 
+class McpMountSourceKind(StrEnum):
+    """Authoritative source layer of an Agent's mounted MCP server."""
+
+    CATALOG = "catalog"
+    CUSTOM = "custom"
+    INHERITED = "inherited"
+
+
+class McpConnectionState(StrEnum):
+    """Live runtime connection state projected for an Agent's mounted MCP server."""
+
+    ENABLED = "enabled"
+    STOPPED = "stopped"
+    RECONNECTING = "reconnecting"
+    ERROR = "error"
+
+
+class McpActionKind(StrEnum):
+    """Per-Agent MCP lifecycle action returned by start/stop/reconnect endpoints."""
+
+    START = "start"
+    STOP = "stop"
+    RECONNECT = "reconnect"
+
+
+class McpReconnectOutcome(StrEnum):
+    """Per-Agent disposition outcome for batch MCP reconnect by server name."""
+
+    RECONNECTED = "reconnected"
+    RESUMED = "resumed"
+    SKIPPED = "skipped"
+    FAILED = "failed"
+
+
 class RuntimeUpdateStatus(StrEnum):
     """Canonical lifecycle status for `agy` CLI version check / update."""
 
@@ -219,6 +253,7 @@ class McpCatalogRef(BaseModel):
 
     name: str
     source: McpCatalogSource
+    enabled: bool = True
 
     @field_validator("name")
     @classmethod
@@ -462,6 +497,7 @@ class AgentSummary(BaseModel):
     inherit_mcp: bool = False
     catalog_refs: list[McpCatalogRef] = Field(default_factory=list)
     mcp_servers: list[McpServerPublic] = Field(default_factory=list)
+    disabled_inherited_mcps: list[str] = Field(default_factory=list)
     conversation_id: str | None = None
     active_turn_id: str | None = None
     active_step: str = ""
@@ -1088,3 +1124,191 @@ class ProcessActionResponse(BaseModel):
     skipped_count: int = 0
     failed_count: int = 0
     runtime: RuntimeSnapshot
+
+
+# ---------------------------------------------------------------------------
+# v5 Schemas: Per-Agent MCP Lifecycle Controls & Batch Reconnect Runtime
+# ---------------------------------------------------------------------------
+
+
+def _validate_required_non_blank(value: str, field_name: str) -> str:
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError(f"{field_name} must not be empty")
+    return cleaned
+
+
+def _validate_optional_non_blank(value: str | None, field_name: str) -> str | None:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError(f"{field_name} must not be blank when provided")
+    return cleaned
+
+
+class McpToggleRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    interrupt: bool = False
+    source: Origin = Origin.HUMAN
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, v: str) -> str:
+        return _validate_required_non_blank(v, "name")
+
+
+class AgentMcpReconnectRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = None
+    interrupt: bool = False
+    source: Origin = Origin.HUMAN
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, v: str | None) -> str | None:
+        return _validate_optional_non_blank(v, "name")
+
+
+class McpBatchReconnectRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    interrupt: bool = False
+    only_running: bool = False
+    project_id: str | None = None
+    cwd: str | None = None
+    source: Origin = Origin.HUMAN
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, v: str) -> str:
+        return _validate_required_non_blank(v, "name")
+
+    @field_validator("project_id")
+    @classmethod
+    def _validate_project_id(cls, v: str | None) -> str | None:
+        return _validate_optional_non_blank(v, "project_id")
+
+    @field_validator("cwd")
+    @classmethod
+    def _validate_cwd(cls, v: str | None) -> str | None:
+        return _validate_optional_non_blank(v, "cwd")
+
+
+class AgentMcpItem(BaseModel):
+    """Authoritative redacted view of one mounted MCP server on an Agent."""
+
+    name: str
+    source_kind: McpMountSourceKind
+    catalog_source: McpCatalogSource | None = None
+    source_path: str | None = None
+    transport: McpTransport = McpTransport.STDIO
+    command_summary: str = ""
+    env_keys: list[str] = Field(default_factory=list)
+    header_keys: list[str] = Field(default_factory=list)
+    enabled: bool = True
+    connection_state: McpConnectionState = McpConnectionState.ENABLED
+    connected_at: str | None = None
+    last_error: ErrorBody | None = None
+    can_toggle: bool = True
+    blocked_reason: str | None = None
+
+
+class AgentMcpListResponse(BaseModel):
+    agent_id: str
+    agent_status: AgentStatus
+    inherit_mcp: bool = False
+    acp_pid: int | None = None
+    conversation_id: str | None = None
+    last_error: ErrorBody | None = None
+    mcps: list[AgentMcpItem] = Field(default_factory=list)
+
+
+class AgentMcpActionResponse(BaseModel):
+    agent_id: str
+    action: McpActionKind
+    mcp_name: str | None = None
+    interrupted_turn_id: str | None = None
+    resumed_turn_id: str | None = None
+    acp_pid: int | None = None
+    conversation_id: str | None = None
+    agent_mcps: AgentMcpListResponse
+
+
+class McpRuntimeAgentItem(BaseModel):
+    agent_id: str
+    agent_name: str
+    project_id: str = ""
+    project_name: str = ""
+    status: AgentStatus
+    enabled: bool = True
+    connection_state: McpConnectionState
+    last_error: ErrorBody | None = None
+
+
+class McpBatchFailureItem(BaseModel):
+    agent_id: str
+    agent_name: str = ""
+    code: str
+    message: str
+    details: dict[str, Any] = Field(default_factory=dict)
+
+
+class McpBatchResultSummary(BaseModel):
+    timestamp: str
+    interrupt: bool = False
+    reconnected_ids: list[str] = Field(default_factory=list)
+    resumed_ids: list[str] = Field(default_factory=list)
+    skipped_running_ids: list[str] = Field(default_factory=list)
+    skipped_closed_ids: list[str] = Field(default_factory=list)
+    failed: list[McpBatchFailureItem] = Field(default_factory=list)
+
+
+class McpRuntimeGroup(BaseModel):
+    name: str
+    source_kind: McpMountSourceKind
+    catalog_source: McpCatalogSource | None = None
+    transport: McpTransport = McpTransport.STDIO
+    command_summary: str = ""
+    total_agents: int = 0
+    idle_count: int = 0
+    running_count: int = 0
+    closed_count: int = 0
+    stopped_count: int = 0
+    error_count: int = 0
+    agents: list[McpRuntimeAgentItem] = Field(default_factory=list)
+    last_batch_result: McpBatchResultSummary | None = None
+
+
+class McpRuntimeResponse(BaseModel):
+    items: list[McpRuntimeGroup] = Field(default_factory=list)
+    total: int = 0
+
+
+class McpBatchReconnectItem(BaseModel):
+    agent_id: str
+    agent_name: str = ""
+    outcome: McpReconnectOutcome
+    reason: str = ""
+    acp_pid: int | None = None
+    conversation_id: str | None = None
+    cancelled_turn_id: str | None = None
+    resumed_turn_id: str | None = None
+    error: ErrorBody | None = None
+
+
+class McpBatchReconnectResponse(BaseModel):
+    name: str
+    interrupt: bool = False
+    only_running: bool = False
+    reconnected_ids: list[str] = Field(default_factory=list)
+    resumed_ids: list[str] = Field(default_factory=list)
+    skipped_running_ids: list[str] = Field(default_factory=list)
+    skipped_closed_ids: list[str] = Field(default_factory=list)
+    failed: list[McpBatchFailureItem] = Field(default_factory=list)
+    results: list[McpBatchReconnectItem] = Field(default_factory=list)
+    runtime: McpRuntimeResponse

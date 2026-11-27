@@ -33,7 +33,19 @@ let fsReqSeq = 0;
 let usageReqSeq = 0;
 let modelsReqSeq = 0;
 let runtimeReqSeq = 0;
+const agentMcpsReqSeqByAgent = new Map();
+let mcpsRuntimeReqSeq = 0;
 let historySearchTimer = null;
+
+function nextAgentMcpsSeq(agentId) {
+  const next = (agentMcpsReqSeqByAgent.get(agentId) || 0) + 1;
+  agentMcpsReqSeqByAgent.set(agentId, next);
+  return next;
+}
+
+function getAgentMcpsSeq(agentId) {
+  return agentMcpsReqSeqByAgent.get(agentId) || 0;
+}
 let fsPathInputDirty = false;
 let resyncInFlight = null;
 let errorToastTimer = null;
@@ -139,6 +151,8 @@ async function loadAgentDetail(agentId, { silentLoading = false } = {}) {
   if (!silentLoading) {
     store.setDetailLoading(true);
   }
+  const cachedMcps = store.getState().agentMcpsByAgent?.[agentId];
+  void loadAgentMcps(agentId, { silent: silentLoading || Boolean(cachedMcps?.data) });
   try {
     const detail = await api.getAgent(agentId, {
       include_turns: true,
@@ -513,6 +527,172 @@ async function handleInterruptResumeRuntimeAgent(agentId) {
   }
 }
 
+async function loadAgentMcps(agentId, { silent = false } = {}) {
+  if (!agentId) return;
+  const reqId = nextAgentMcpsSeq(agentId);
+  if (!silent) {
+    store.setAgentMcps(agentId, { loading: true, error: null });
+  }
+  try {
+    const data = await api.getAgentMcps(agentId);
+    if (reqId !== getAgentMcpsSeq(agentId)) return;
+    store.setAgentMcps(agentId, { loading: false, data, error: null });
+  } catch (err) {
+    if (reqId !== getAgentMcpsSeq(agentId)) return;
+    store.setAgentMcps(agentId, {
+      loading: false,
+      error: { code: err.code, message: err.message },
+    });
+  }
+}
+
+async function loadMcpsRuntime({ silent = false } = {}) {
+  const reqId = ++mcpsRuntimeReqSeq;
+  if (!silent) {
+    store.setMcpsRuntime({ loading: true, error: null });
+  }
+  try {
+    const data = await api.getMcpsRuntime();
+    if (reqId !== mcpsRuntimeReqSeq) return;
+    store.setMcpsRuntime({ loading: false, data, error: null });
+  } catch (err) {
+    if (reqId !== mcpsRuntimeReqSeq) return;
+    store.setMcpsRuntime({
+      loading: false,
+      error: { code: err.code, message: err.message },
+    });
+  }
+}
+
+function summarizeSingleMcpNotice(kind, name, res) {
+  const pidPart = res?.acp_pid != null ? `（ACP PID ${res.acp_pid}，对话历史已保留）` : '';
+  if (kind === 'start') {
+    return `已启动 MCP「${name}」${pidPart}`;
+  }
+  if (kind === 'stop') {
+    const stopPid = res?.acp_pid != null ? `，ACP PID ${res.acp_pid}` : '';
+    return `已停用 MCP「${name}」（配置已保留${stopPid}）`;
+  }
+  if (res?.resumed_turn_id) {
+    const label = name ? `MCP「${name}」` : '全部 MCP';
+    return `已打断并续跑：${label}重连完成${pidPart}`;
+  }
+  if (name) {
+    return `已重连 MCP「${name}」${pidPart}`;
+  }
+  return `已重连并预热全部启用 MCP${pidPart}`;
+}
+
+async function runSingleAgentMcpAction(agentId, { kind, name = null, interrupt = false }) {
+  if (!agentId) return;
+  const pendingEntry = store.getState().mcpPending?.singleByAgent?.[agentId];
+  if (pendingEntry && (pendingEntry.wholeAgent || (pendingEntry.names || []).length > 0)) {
+    return;
+  }
+  const wholeAgent = name == null;
+  store.setSingleMcpPending(agentId, { wholeAgent, name, active: true });
+  store.setAgentMcps(agentId, { actionError: null, actionNotice: '' });
+  try {
+    let res;
+    if (kind === 'start') {
+      res = await api.startAgentMcp(agentId, { name, interrupt: Boolean(interrupt), source: 'human' });
+    } else if (kind === 'stop') {
+      res = await api.stopAgentMcp(agentId, { name, interrupt: Boolean(interrupt), source: 'human' });
+    } else {
+      res = await api.reconnectAgentMcp(agentId, {
+        name,
+        interrupt: Boolean(interrupt),
+        source: 'human',
+      });
+    }
+    nextAgentMcpsSeq(agentId);
+    const notice = summarizeSingleMcpNotice(kind, name, res);
+    store.setAgentMcps(agentId, {
+      loading: false,
+      data: res?.agent_mcps || store.getState().agentMcpsByAgent?.[agentId]?.data || null,
+      error: null,
+      actionNotice: notice,
+      actionError: null,
+    });
+  } catch (err) {
+    store.setAgentMcps(agentId, {
+      actionError: { code: err.code, message: err.message },
+      actionNotice: '',
+    });
+    // Sync authoritative connection_state & last_error even if SSE delivery lagged.
+    void loadAgentMcps(agentId, { silent: true });
+  } finally {
+    store.setSingleMcpPending(agentId, { wholeAgent, name, active: false });
+  }
+}
+
+function summarizeBatchMcpNotice(mcpName, res) {
+  const reconnected = Array.isArray(res?.reconnected_ids) ? res.reconnected_ids.length : 0;
+  const resumed = Array.isArray(res?.resumed_ids) ? res.resumed_ids.length : 0;
+  const totalReconnected = reconnected + resumed;
+  const skippedRunning = Array.isArray(res?.skipped_running_ids)
+    ? res.skipped_running_ids.length
+    : 0;
+  const skippedClosed = Array.isArray(res?.skipped_closed_ids)
+    ? res.skipped_closed_ids.length
+    : 0;
+  const failedCount = Array.isArray(res?.failed) ? res.failed.length : 0;
+
+  const parts = [];
+  if (resumed > 0 && reconnected > 0) {
+    parts.push(`已重连 ${totalReconnected} 个 Agent（含 ${resumed} 个打断续跑）`);
+  } else if (resumed > 0) {
+    parts.push(`已打断并续跑 ${resumed} 个运行中 Agent`);
+  } else {
+    parts.push(`已重连 ${totalReconnected} 个空闲 Agent`);
+  }
+  if (skippedRunning > 0) {
+    parts.push(`跳过 ${skippedRunning} 个运行中 (409 AGENT_BUSY)`);
+  }
+  if (skippedClosed > 0) {
+    parts.push(`跳过 ${skippedClosed} 个已关闭`);
+  }
+  if (failedCount > 0) {
+    parts.push(`失败 ${failedCount} 个`);
+  }
+  return `MCP「${mcpName}」：${parts.join('，')}。`;
+}
+
+async function handleBatchReconnectMcp(mcpName, { interrupt = false, onlyRunning = false } = {}) {
+  if (!mcpName) return;
+  const batchMap = store.getState().mcpPending?.batchByKey || {};
+  if (Object.values(batchMap).some(Boolean)) return;
+
+  const mode = interrupt ? 'interrupt' : 'idle';
+  store.setBatchMcpPending(mcpName, mode, true);
+  store.setMcpsRuntime({ actionError: null, actionNotice: '' });
+  try {
+    const res = await api.batchReconnectMcp({
+      name: mcpName,
+      interrupt: Boolean(interrupt),
+      only_running: Boolean(onlyRunning),
+      source: 'human',
+    });
+    mcpsRuntimeReqSeq += 1;
+    const notice = summarizeBatchMcpNotice(mcpName, res);
+    store.setMcpsRuntime({
+      loading: false,
+      data: res?.runtime || store.getState().mcpsRuntime.data,
+      error: null,
+      actionNotice: notice,
+      actionError: null,
+    });
+  } catch (err) {
+    store.setMcpsRuntime({
+      actionError: { code: err.code, message: err.message },
+      actionNotice: '',
+    });
+    void loadMcpsRuntime({ silent: true });
+  } finally {
+    store.setBatchMcpPending(mcpName, mode, false);
+  }
+}
+
 async function loadSessions(agentId, q = '') {
   if (!agentId) return;
   const reqId = ++historyReqSeq;
@@ -704,6 +884,21 @@ function openHistoryDrawer(agentId) {
   loadSessions(agentId, '');
 }
 
+function openInspectorDrawer(agentId, { focusSection = null } = {}) {
+  if (!agentId) return;
+  store.setDrawer({
+    type: 'inspector',
+    agentId,
+    focusSection: focusSection || null,
+    openedAt: Date.now(),
+    opSnippetTab: 'send',
+    error: null,
+    confirmDeleteAgentId: null,
+  });
+  const cached = store.getState().agentMcpsByAgent?.[agentId];
+  void loadAgentMcps(agentId, { silent: Boolean(cached?.data) });
+}
+
 function openQuotaDrawer() {
   store.setDrawer({
     type: 'quota',
@@ -712,6 +907,9 @@ function openQuotaDrawer() {
   const st = store.getState();
   if (!st.runtime.loading) {
     void loadRuntime({ silent: Boolean(st.runtime.data) });
+  }
+  if (!st.mcpsRuntime.loading) {
+    void loadMcpsRuntime({ silent: Boolean(st.mcpsRuntime.data) });
   }
   if (!st.usage.loading && (!st.usage.data || st.usage.error)) {
     void loadUsage({ refresh: false });
@@ -752,6 +950,7 @@ async function resyncSnapshot({ includeMeta = false } = {}) {
         await loadAgentDetail(selectedId, { silentLoading: true });
       }
       void loadRuntime({ silent: true });
+      void loadMcpsRuntime({ silent: true });
     } catch (err) {
       if (store.getState().agents.length === 0 && store.getState().projects.length === 0) {
         store.setBootstrapError(err);
@@ -793,6 +992,26 @@ const sseClient = createSseClient({
     if (outcome.runtimeVersionChanged) {
       void loadModels({ refresh: false });
     }
+    if (outcome.mcpUpdatedAgentId) {
+      nextAgentMcpsSeq(outcome.mcpUpdatedAgentId);
+    }
+    if (outcome.mcpsRuntimeUpdated) {
+      mcpsRuntimeReqSeq += 1;
+    }
+    if (outcome.updatedAgentId) {
+      const curState = store.getState();
+      const pendingEntry = curState.mcpPending?.singleByAgent?.[outcome.updatedAgentId];
+      const isPending = Boolean(
+        pendingEntry && (pendingEntry.wholeAgent || (pendingEntry.names || []).length > 0),
+      );
+      const isRelevant =
+        outcome.updatedAgentId === curState.selectedAgentId ||
+        (curState.drawer?.type === 'inspector' &&
+          curState.drawer.agentId === outcome.updatedAgentId);
+      if (isRelevant && !isPending) {
+        void loadAgentMcps(outcome.updatedAgentId, { silent: true });
+      }
+    }
   },
 });
 
@@ -825,8 +1044,9 @@ async function bootstrap({ reconnectStream = false } = {}) {
       sseClient.connect();
     }
 
-    // Background non-blocking Runtime & Quota warm-up
+    // Background non-blocking Runtime, MCP Runtime & Quota warm-up
     void loadRuntime();
+    void loadMcpsRuntime({ silent: true });
     void loadUsage({ refresh: false });
   } catch (err) {
     store.setBootstrapError(err);
@@ -1136,6 +1356,8 @@ async function handleCloseAgent(agentId) {
       agent_id: summary.agent_id,
       payload: { agent: summary },
     });
+    void loadAgentMcps(agentId, { silent: true });
+    void loadMcpsRuntime({ silent: true });
   } catch (err) {
     store.patchDrawer({ error: { code: err.code, message: err.message } });
     store.showErrorToast(`关闭失败：${formatErrorBrief(err)}`);
@@ -1151,6 +1373,8 @@ async function handleReopenAgent(agentId) {
       payload: { agent: summary },
     });
     store.setComposerError(null);
+    void loadAgentMcps(agentId, { silent: true });
+    void loadMcpsRuntime({ silent: true });
   } catch (err) {
     store.patchDrawer({ error: { code: err.code, message: err.message } });
     store.setComposerError(err);
@@ -1167,6 +1391,8 @@ async function handleCloneAgent(agentId) {
     store.setSelectedAgent(detail.agent_id);
     store.setAgentDetail(detail);
     store.setDrawer(null);
+    void loadAgentMcps(detail.agent_id);
+    void loadMcpsRuntime({ silent: true });
   } catch (err) {
     store.patchDrawer({ error: { code: err.code, message: err.message } });
     store.showErrorToast(`克隆失败：${formatErrorBrief(err)}`);
@@ -1232,6 +1458,8 @@ async function handleSubmitAgentCreate(payload) {
     store.setSelectedAgent(detail.agent_id);
     store.setAgentDetail(detail);
     store.setDrawer(null);
+    void loadAgentMcps(detail.agent_id);
+    void loadMcpsRuntime({ silent: true });
   } catch (err) {
     store.patchDrawer({
       submitting: false,
@@ -1249,6 +1477,8 @@ async function handleSubmitAgentUpdate(agentId, payload) {
     }
     store.mergeAgentSummary(detail);
     store.setDrawer(null);
+    void loadAgentMcps(agentId, { silent: true });
+    void loadMcpsRuntime({ silent: true });
   } catch (err) {
     store.patchDrawer({
       submitting: false,
@@ -1357,13 +1587,8 @@ const workspaceCallbacks = {
   onRevealProject(projectId) {
     store.expandProject(projectId);
   },
-  onOpenInspector(agentId) {
-    store.setDrawer({
-      type: 'inspector',
-      agentId,
-      error: null,
-      confirmDeleteAgentId: null,
-    });
+  onOpenInspector(agentId, opts) {
+    openInspectorDrawer(agentId, opts);
   },
   onOpenHistory(agentId) {
     openHistoryDrawer(agentId);
@@ -1602,6 +1827,47 @@ const drawerCallbacks = {
   onDismissRuntimeError() {
     store.setRuntime({ actionError: null }, { reason: 'runtime-ui' });
   },
+
+  // Per-Agent MCP lifecycle & OP snippet callbacks (Inspector)
+  onRefreshAgentMcps(agentId) {
+    loadAgentMcps(agentId, { silent: false });
+  },
+  onStartAgentMcp(agentId, name, { interrupt = false } = {}) {
+    runSingleAgentMcpAction(agentId, { kind: 'start', name, interrupt });
+  },
+  onStopAgentMcp(agentId, name, { interrupt = false } = {}) {
+    runSingleAgentMcpAction(agentId, { kind: 'stop', name, interrupt });
+  },
+  onReconnectAgentMcp(agentId, nameOrNull, { interrupt = false } = {}) {
+    runSingleAgentMcpAction(agentId, {
+      kind: 'reconnect',
+      name: nameOrNull ?? null,
+      interrupt,
+    });
+  },
+  onDismissAgentMcpNotice(agentId) {
+    store.setAgentMcps(agentId, { actionNotice: '' });
+  },
+  onDismissAgentMcpError(agentId) {
+    store.setAgentMcps(agentId, { actionError: null });
+  },
+  onSelectOpSnippetTab(tab) {
+    store.patchDrawer({ opSnippetTab: tab === 'reconnect' ? 'reconnect' : 'send' });
+  },
+
+  // Batch Reconnect by MCP Name callbacks (Runtime & Quota drawer)
+  onRefreshMcpsRuntime({ force = true } = {}) {
+    loadMcpsRuntime({ silent: !force && Boolean(store.getState().mcpsRuntime.data) });
+  },
+  onBatchReconnectMcp(mcpName, { interrupt = false, onlyRunning = false } = {}) {
+    handleBatchReconnectMcp(mcpName, { interrupt, onlyRunning });
+  },
+  onDismissMcpsRuntimeNotice() {
+    store.setMcpsRuntime({ actionNotice: '' });
+  },
+  onDismissMcpsRuntimeError() {
+    store.setMcpsRuntime({ actionError: null });
+  },
   onRefreshQuota({ force = true } = {}) {
     loadUsage({ refresh: Boolean(force) });
   },
@@ -1670,6 +1936,40 @@ function render(reason, meta = {}) {
   if (reason === 'runtime' || reason === 'runtime-ui' || reason === 'sse:runtime.updated') {
     renderRail(railEl, store.getRailState(), railCallbacks);
     if (st.drawer?.type === 'quota') {
+      renderDrawer(drawerBackdropEl, store.getDrawerState(), drawerCallbacks);
+    }
+    return;
+  }
+
+  if (reason === 'mcps-runtime' || reason === 'sse:mcp.runtime_updated') {
+    renderRail(railEl, store.getRailState(), railCallbacks);
+    if (st.drawer?.type === 'quota') {
+      renderDrawer(drawerBackdropEl, store.getDrawerState(), drawerCallbacks);
+    }
+    return;
+  }
+
+  if (reason === 'agent-mcps' || reason === 'sse:mcp.updated') {
+    if (!meta?.agentId || meta.agentId === st.selectedAgentId) {
+      renderWorkspace(workspaceEl, store.getWorkspaceState(), workspaceCallbacks, { reason });
+    }
+    if (
+      st.drawer?.type === 'inspector' &&
+      (!meta?.agentId || !st.drawer.agentId || meta.agentId === st.drawer.agentId)
+    ) {
+      renderDrawer(drawerBackdropEl, store.getDrawerState(), drawerCallbacks);
+    }
+    return;
+  }
+
+  if (reason === 'mcp-pending') {
+    renderRail(railEl, store.getRailState(), railCallbacks);
+    if (!meta?.agentId || meta.agentId === st.selectedAgentId) {
+      renderWorkspace(workspaceEl, store.getWorkspaceState(), workspaceCallbacks, {
+        reason: 'mcp-pending',
+      });
+    }
+    if (st.drawer?.type === 'inspector' || st.drawer?.type === 'quota') {
       renderDrawer(drawerBackdropEl, store.getDrawerState(), drawerCallbacks);
     }
     return;

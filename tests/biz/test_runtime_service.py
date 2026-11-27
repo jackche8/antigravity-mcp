@@ -122,7 +122,7 @@ def _make_runtime_env(
         auto_update_on_startup=auto_update_on_startup,
         update_timeout_sec=5.0,
     )
-    agent_svc.set_on_pool_changed(runtime_svc.broadcast_snapshot)
+    agent_svc.add_on_pool_changed(runtime_svc.broadcast_snapshot)
 
     return {
         "store": store,
@@ -600,6 +600,61 @@ async def test_runtime_recycle_and_interrupt_resume_edge_cases(
             batch_b.agent_id, turn_id=by_id[batch_b.agent_id].resumed_turn_id, timeout_sec=5.0
         )
         assert wait_b.status == TurnStatus.COMPLETED
+    finally:
+        await runtime_svc.shutdown()
+        await agent_svc.shutdown_all_sessions()
+
+
+async def test_busy_operations_guards_runtime_switch_and_send_interrupt(tmp_path: Path) -> None:
+    """_busy_operations blocks recycle, interrupt-resume, and send(interrupt=True) with 409."""
+    env = _make_runtime_env(tmp_path, initial_version="1.5.16")
+    agent_svc: AgentService = env["agent_svc"]
+    runtime_svc: RuntimeService = env["runtime_svc"]
+    ver_file: Path = env["ver_file"]
+    proj: Path = env["proj"]
+
+    try:
+        created = agent_svc.create_agent(CreateAgentRequest(name="BusyGuardAgent", cwd=str(proj)))
+        aid = created.agent_id
+        r1 = await agent_svc.send_message(aid, SendMessageRequest(prompt="warm up", wait=True))
+        assert r1.status == TurnStatus.COMPLETED
+        ver_file.write_text("1.5.17", encoding="utf-8")
+
+        async with agent_svc.agent_lock(aid):
+            token = agent_svc.begin_busy_operation_locked(aid, "mcp_reconnect")
+        try:
+            # 1. send_message EVEN with interrupt=True MUST fail 409 AGENT_BUSY
+            with pytest.raises(HubError) as send_exc:
+                await agent_svc.send_message(
+                    aid, SendMessageRequest(prompt="try interrupt", interrupt=True, wait=False)
+                )
+            assert send_exc.value.code == "AGENT_BUSY"
+            assert send_exc.value.status_code == 409
+
+            # 2. Single recycle fails 409 AGENT_BUSY
+            with pytest.raises(HubError) as rec_exc:
+                await runtime_svc.recycle_idle_processes(agent_ids=[aid])
+            assert rec_exc.value.code == "AGENT_BUSY"
+            assert rec_exc.value.status_code == 409
+
+            # 3. Single interrupt-resume fails 409 AGENT_BUSY; batch skips cleanly
+            with pytest.raises(HubError) as ir_exc:
+                await runtime_svc.interrupt_and_resume_processes(agent_ids=[aid])
+            assert ir_exc.value.code == "AGENT_BUSY"
+            assert ir_exc.value.status_code == 409
+
+            batch_ir = await runtime_svc.interrupt_and_resume_processes(
+                agent_ids=[aid, "agt_nonexistent"]
+            )
+            by_id = {item.agent_id: item for item in batch_ir.results}
+            assert by_id[aid].outcome == ProcessSwitchOutcome.SKIPPED
+            assert by_id[aid].reason == "agent_busy_operation"
+        finally:
+            await agent_svc.end_busy_operation(aid, token)
+
+        # Once released, recycle succeeds normally
+        ok_rec = await runtime_svc.recycle_idle_processes(agent_ids=[aid])
+        assert ok_rec.recycled_count == 1
     finally:
         await runtime_svc.shutdown()
         await agent_svc.shutdown_all_sessions()

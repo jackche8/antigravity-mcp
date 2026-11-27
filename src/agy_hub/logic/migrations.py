@@ -1,4 +1,4 @@
-"""Idempotent SQLite schema DDL and lossless v1 -> v2 -> v3 migrations (`user_version = 3`)."""
+"""Idempotent SQLite schema DDL and lossless v1 -> v2 -> v3 -> v4 migrations (user_version = 4)."""
 
 from __future__ import annotations
 
@@ -9,7 +9,8 @@ from pathlib import Path
 from agy_hub.logic.models import TokenUsage, new_id, utc_now_iso
 
 V2_SCHEMA_VERSION = 2
-SCHEMA_VERSION = 3
+V3_SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 DEFAULT_SESSION_TITLE = "新对话"
 
 _CREATE_PROJECTS_SQL = """
@@ -374,12 +375,39 @@ def migrate_to_v3(conn: sqlite3.Connection) -> None:
     conn.execute(_CREATE_SESSION_COMPACTS_INDEX_SQL)
 
     user_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
-    if user_version >= SCHEMA_VERSION:
+    if user_version >= V3_SCHEMA_VERSION:
         return
 
     fk_violations = conn.execute("PRAGMA foreign_key_check").fetchall()
     if fk_violations:
         details = [tuple(v) for v in fk_violations]
         raise RuntimeError(f"SQLite v3 migration failed PRAGMA foreign_key_check: {details}")
+
+    conn.execute(f"PRAGMA user_version = {V3_SCHEMA_VERSION}")
+
+
+def migrate_to_v4(conn: sqlite3.Connection) -> None:
+    """Losslessly initialize or migrate a database to schema v4 (`PRAGMA user_version = 4`).
+
+    Chains `migrate_to_v3(conn)` first, then idempotently adds
+    `agents.disabled_inherited_mcps_json TEXT NOT NULL DEFAULT '[]'`.
+    Must be invoked inside an active transaction.
+    """
+    migrate_to_v3(conn)
+
+    agent_cols = _table_columns(conn, "agents")
+    if "disabled_inherited_mcps_json" not in agent_cols:
+        conn.execute(
+            "ALTER TABLE agents ADD COLUMN disabled_inherited_mcps_json TEXT NOT NULL DEFAULT '[]'"
+        )
+
+    user_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+    if user_version >= SCHEMA_VERSION:
+        return
+
+    fk_violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+    if fk_violations:
+        details = [tuple(v) for v in fk_violations]
+        raise RuntimeError(f"SQLite v4 migration failed PRAGMA foreign_key_check: {details}")
 
     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")

@@ -4,6 +4,7 @@
  * Data in via `state`, user intents out via `callbacks`. Zero network, zero localStorage.
  */
 
+import { hasAnyBatchMcpPending } from './drawer_mcps.js';
 import {
   ICONS,
   ORIGIN_META,
@@ -581,7 +582,48 @@ function renderProjectTreeHtml(state) {
   return nodesHtml;
 }
 
-function resolveRailRuntimeDisplay(state) {
+function resolveRailMcpSignals(state) {
+  const mcpsRuntime = state.mcpsRuntime || null;
+  const data = mcpsRuntime?.data || null;
+  const items = Array.isArray(data?.items) ? data.items : [];
+  const total = Number(data?.total ?? items.length) || 0;
+
+  const singleByAgent = state.mcpPending?.singleByAgent || null;
+  const singlePending = Boolean(
+    singleByAgent &&
+      Object.values(singleByAgent).some((entry) => {
+        if (!entry) return false;
+        if (entry.wholeAgent) return true;
+        if (entry.names instanceof Set) return entry.names.size > 0;
+        if (Array.isArray(entry.names)) return entry.names.length > 0;
+        if (entry.names && typeof entry.names === 'object') {
+          return Object.values(entry.names).some(Boolean);
+        }
+        return false;
+      }),
+  );
+
+  const reconnecting =
+    hasAnyBatchMcpPending(state.mcpPending) ||
+    singlePending ||
+    items.some(
+      (g) =>
+        Array.isArray(g?.agents) &&
+        g.agents.some((a) => a && a.connection_state === 'reconnecting'),
+    );
+
+  const hasGroupError = items.some(
+    (g) =>
+      Number(g?.error_count) > 0 ||
+      (Array.isArray(g?.last_batch_result?.failed) && g.last_batch_result.failed.length > 0),
+  );
+  const hasError =
+    Boolean(mcpsRuntime?.error) || Boolean(mcpsRuntime?.actionError) || hasGroupError;
+
+  return { total, reconnecting, hasError };
+}
+
+function resolveRailRuntimeDisplay(state, mcpSignals) {
   const runtimeState = state.runtime || null;
   const rt = runtimeState?.data || null;
   const diskVersion = rt?.disk_version || state.meta?.agy_version || '';
@@ -595,9 +637,12 @@ function resolveRailRuntimeDisplay(state) {
 
   const updateStatus = runtimeState?.updating ? 'updating' : rt?.update_status || 'idle';
   const outdatedCount = Number(rt?.outdated_count) || 0;
-  const hasError =
+  const hasAgyError =
     updateStatus === 'error' || Boolean(rt?.update_error) || Boolean(runtimeState?.error);
 
+  // 7-level priority (Master Plan §4.2):
+  // 1. agy updating -> 2. agy update_error -> 3. agy outdated>0 ->
+  // 4. MCP reconnecting -> 5. MCP error/failed -> 6. agy up_to_date/updated -> 7. agy idle
   if (updateStatus === 'updating') {
     return {
       verLabel,
@@ -608,7 +653,7 @@ function resolveRailRuntimeDisplay(state) {
       triggerCls: '',
     };
   }
-  if (hasError) {
+  if (hasAgyError) {
     return {
       verLabel,
       verTitle,
@@ -626,6 +671,26 @@ function resolveRailRuntimeDisplay(state) {
       badgeIcon: ICONS.alert,
       badgeText: `${outdatedCount} 旧版`,
       triggerCls: 'has-alert',
+    };
+  }
+  if (mcpSignals?.reconnecting) {
+    return {
+      verLabel,
+      verTitle,
+      badgeCls: 'is-updating',
+      badgeIcon: '<span class="pulse-dot" aria-hidden="true"></span>',
+      badgeText: 'MCP 重连中',
+      triggerCls: '',
+    };
+  }
+  if (mcpSignals?.hasError) {
+    return {
+      verLabel,
+      verTitle,
+      badgeCls: 'is-error',
+      badgeIcon: ICONS.alert,
+      badgeText: 'MCP 异常',
+      triggerCls: 'has-error',
     };
   }
   if (updateStatus === 'up_to_date' || updateStatus === 'updated') {
@@ -673,7 +738,15 @@ function renderRailFooterHtml(state) {
     state.modelsCatalog?.data?.models?.length ?? state.meta?.models?.length ?? 0;
   const usageData = state.usage?.data || null;
   const buckets = Array.isArray(usageData?.buckets) ? usageData.buckets.slice(0, 2) : [];
-  const runtimeDisplay = resolveRailRuntimeDisplay(state);
+  const mcpSignals = resolveRailMcpSignals(state);
+  const runtimeDisplay = resolveRailRuntimeDisplay(state, mcpSignals);
+  const mcpPrefix = mcpSignals.total > 0 ? `${mcpSignals.total} MCP · ` : '';
+  const countLabel =
+    modelsCount > 0
+      ? `${mcpPrefix}${modelsCount} 模型 ›`
+      : mcpSignals.total > 0
+        ? `${mcpSignals.total} MCP ›`
+        : '查看 ›';
 
   let miniBarsHtml = '';
   if (buckets.length > 0) {
@@ -722,7 +795,7 @@ function renderRailFooterHtml(state) {
           ${ICONS.barChart}
           <span class="truncate">运行环境与额度</span>
         </span>
-        <span class="quota-trigger-count mono">${modelsCount > 0 ? `${modelsCount} 模型 ›` : '查看 ›'}</span>
+        <span class="quota-trigger-count mono">${esc(countLabel)}</span>
       </div>
       <div class="rail-cli-row" data-el="rail-cli-row">
         <span class="rail-cli-ver mono truncate" data-el="rail-cli-ver" title="${esc(runtimeDisplay.verTitle)}">

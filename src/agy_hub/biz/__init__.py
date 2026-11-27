@@ -9,6 +9,7 @@ from agy_hub.biz.agent_service import (
     LiveAcpProcessEntry,
 )
 from agy_hub.biz.compact_service import CompactService
+from agy_hub.biz.mcp_service import DEFAULT_RESUME_AFTER_MCP_RECONNECT_PROMPT, McpService
 from agy_hub.biz.preset_service import PresetService
 from agy_hub.biz.project_service import ProjectService
 from agy_hub.biz.runtime_service import RuntimeService
@@ -19,7 +20,9 @@ __all__ = [
     "CancelTarget",
     "CompactAcpHandle",
     "CompactService",
+    "DEFAULT_RESUME_AFTER_MCP_RECONNECT_PROMPT",
     "LiveAcpProcessEntry",
+    "McpService",
     "PresetService",
     "ProjectService",
     "RuntimeService",

@@ -10,7 +10,14 @@ import html
 import re
 from collections.abc import Mapping, Sequence
 
-MCP_TOOL_COUNT = 18
+from agy_hub.logic.mcp_ops import (
+    MCP_OP_SPECS,
+    MCP_TOOL_NAMES,
+)
+from agy_hub.logic.mcp_ops import (
+    MCP_TOOL_COUNT as MCP_TOOL_COUNT,
+)
+
 HELP_TITLE = "Antigravity Agent Hub · 使用帮助（AI & 人工通用）"
 
 _INLINE_TOKEN_RE = re.compile(r"(`[^`]+`|\*\*[^*]+\*\*)")
@@ -21,29 +28,47 @@ def build_mcp_instructions(
     hub_url: str,
     default_model: str = "gemini-4-neon-xhigh",
 ) -> str:
-    """Return concise (~12-line) zero-guess instructions for MCP initialize."""
+    """Return concise zero-guess instructions for MCP initialize (4 domain OP tools)."""
     base_url = hub_url.rstrip("/")
+    tool_list = " / ".join(f"`{name}`" for name in MCP_TOOL_NAMES)
     return "\n".join(
         [
-            "Antigravity Agent Hub (project-scoped stdio MCP, 18 tools).",
-            "1. Scope: Every tool is strictly bound to your current project directory (cwd).",
-            "   Cross-project management lives in Web Console, REST API, and `agy-agent` CLI.",
-            "2. Start here: Call `agent_list()` ONCE first to inspect active project agents "
-            "(status, created_by, last_called_by), defaults, presets, and selectable MCPs.",
-            "3. Reuse before creating: Reuse an idle project agent before calling `agent_create`.",
+            f"Antigravity Agent Hub (project-scoped stdio MCP, {MCP_TOOL_COUNT} domain OP tools: "
+            f"{tool_list}).",
+            "1. Uniform OP protocol: Call `<tool>(op='<action>', params={...})`; every tool "
+            "supports `op='help'` (optional `params={'op': '<action>'}`) for exact schema.",
+            "2. Strict project scope: Every tool is bound to your current project directory (cwd); "
+            "cross-project agent_id calls fail with 403 PROJECT_SCOPE_VIOLATION.",
+            "3. Start here: Call `agent(op='list')` ONCE first to inspect active project agents, "
+            "defaults, presets, and selectable available_mcps; reuse idle agents before creating.",
             f"4. Defaults: model='{default_model}', tool_profile='read_only', "
             "exclude_default_components=true, inherit_mcp=false.",
-            "   Use `tool_profile` ('pure_chat' | 'read_only' | 'full_coder') or explicit `tools`.",
-            "5. Async send: `agent_send` defaults to interrupt=true, wait=false and returns "
-            "`wait_command`. Run `agy-agent wait <agent_id> --turn <turn_id>` in shell "
-            "(exit 0=done, 2=cancelled, 1=error, 124=timeout) instead of polling.",
-            "6. Custom MCPs: `mcp_servers` accepts standard `{\"mcpServers\": {...}}` JSON.",
+            "5. Async send & compact: `agent(op='send')` defaults to interrupt=true, wait=false "
+            "and returns `wait_command` (`agy-agent wait <agent_id> --turn <turn_id>` — run in "
+            "shell instead of polling). Use `session(op='compact')` to compress long sessions.",
+            "6. External MCP control: Use `mcp(op='catalog|status|start|stop|reconnect')` to "
+            "toggle or hot-reconnect Agent MCPs with immediate agy acp prewarm (running agents "
+            "stay protected with 409 AGENT_BUSY / skipped_running_ids unless interrupt=true).",
             "   Anti-recursion: self-referencing agy-hub/agy-mcp servers are auto-skipped under "
             "`inherit_mcp=true` and rejected (400 RECURSIVE_MCP_FORBIDDEN) if explicitly mounted.",
-            f"7. Full reference: Call `help()` or open {base_url}/help "
+            f"7. Full reference: Call `hub(op='guide')` or open {base_url}/help "
             f"({base_url}/help?format=md).",
         ]
     )
+
+
+def _build_op_table_rows() -> list[str]:
+    rows: list[str] = []
+    for tool_name in MCP_TOOL_NAMES:
+        spec = MCP_OP_SPECS[tool_name]
+        for idx, op_spec in enumerate(spec.ops):
+            tool_cell = f"**`{tool_name}`** ({len(spec.ops)} op)" if idx == 0 else ""
+            param_sig = ", ".join(
+                f"`{p.name}`" if p.required else f"`{p.name}?`" for p in op_spec.params
+            )
+            params_cell = param_sig or "—"
+            rows.append(f"| {tool_cell} | `{op_spec.name}` | {params_cell} | {op_spec.summary} |")
+    return rows
 
 
 def build_help_markdown(
@@ -53,7 +78,7 @@ def build_help_markdown(
     tool_profiles: Mapping[str, tuple[str, Sequence[str]]],
     builtin_tools: Sequence[tuple[str, str]],
 ) -> str:
-    """Build the single-source Markdown guide shared by /help, /api/help, and MCP help()."""
+    """Build the single-source Markdown guide shared by /help, /api/help, and hub(op='guide')."""
     base_url = hub_url.rstrip("/")
     profile_rows = [
         f"| `{key}` | {label} | "
@@ -61,6 +86,7 @@ def build_help_markdown(
         for key, (label, tools) in tool_profiles.items()
     ]
     tool_rows = [f"| `{tool_id}` | {desc} |" for tool_id, desc in builtin_tools]
+    op_rows = _build_op_table_rows()
 
     sections = [
         f"# {HELP_TITLE}",
@@ -70,18 +96,27 @@ def build_help_markdown(
         "",
         "## 1. 核心原则与零猜测工作流（AI 必读）",
         "",
-        "- **单项目聚焦（18 工具）**：`stdio` MCP 严格绑定调用方当前项目目录"
-        "（`--cwd` → MCP `roots/list` → `os.getcwd()`），不提供跨项目管理"
-        "（项目增删改留在网页控制台、REST 与 `agy-agent projects` CLI）。",
-        "- **一次全览**：进入项目先调一次 `agent_list()`，即可同时获取当前项目活跃 "
+        f"- **单项目聚焦（{MCP_TOOL_COUNT} 个领域 OP 工具）**：`stdio` MCP 仅暴露 "
+        "`agent` / `session` / `mcp` / `hub` 4 个领域工具，统一采用 "
+        "`(op, params)` 协议且全部内置 `op=\"help\"`。所有调用严格绑定当前项目目录"
+        "（`--cwd` → MCP `roots/list` → `os.getcwd()`），跨项目 `agent_id` "
+        "统一拒绝并返回 `403 PROJECT_SCOPE_VIOLATION`。",
+        "- **一次全览**：进入项目先调一次 `agent(op=\"list\")`，即可同时获取当前项目活跃 "
         "Agent（含 `created_by` / `status` / `last_called_by` / `mcp_names`，"
         "不倾倒大段 `system_prompt`）、默认配置（`defaults`）、精简预设"
         "（`presets`）与可直接挂载的 MCP 清单（`available_mcps`）。",
-        "- **先复用后新建**：已有空闲 Agent 直接 `agent_send` 续聊；确实需要新角色"
-        "再 `agent_create`（优先选 `preset_id` 或 `tool_profile`）。",
-        "- **异步派发 + Shell 阻塞等待**：`agent_send` 默认 `interrupt=true, "
+        "- **先复用后新建**：已有空闲 Agent 直接 `agent(op=\"send\", params={...})` 续聊；"
+        "确实需要新角色再 `agent(op=\"create\", params={...})`（优先选 `preset_id` "
+        "或 `tool_profile`）。",
+        "- **异步派发 + Shell 阻塞等待**：`agent(op=\"send\")` 默认 `interrupt=true, "
         "wait=false`，立刻返回 `turn_id` 与 `wait_command`。直接在终端执行 "
-        "`agy-agent wait <agent_id> --turn <turn_id>`，禁止轮询 `agent_get_messages`。",
+        "`agy-agent wait <agent_id> --turn <turn_id>`，禁止轮询 `agent(op=\"messages\")`。",
+        "- **外部 MCP 启停与热重连**：支持通过 `mcp(op=\"start|stop|reconnect\")`、网页控制台"
+        "或 `agy-agent mcps` 对三类来源（`catalog` / `custom` / `inherited`）挂载的 MCP "
+        "执行启停（保留配置不删除）或按 MCP 名称批量重连；重连后立刻预热新 `agy acp` "
+        "并完整保留 `conversation_id` 历史。运行中 Agent 默认受保护（单 Agent 拒 "
+        "`409 AGENT_BUSY`，批量跳过记 `skipped_running_ids`），显式传 `interrupt=true` "
+        "时才先打断、预热并沿原会话续跑。",
         "",
         "```bash",
         "# 阻塞等待指定回合结束（不消耗额外上下文 Token）",
@@ -89,38 +124,11 @@ def build_help_markdown(
         "# 退出码: 0=已完成  2=已取消/被打断  1=异常/不可达  124=等待超时(不终止运行回合)",
         "```",
         "",
-        "## 2. 完整 18 个 MCP 工具速查",
+        f"## 2. 完整 {MCP_TOOL_COUNT} 个领域 OP MCP 工具速查",
         "",
-        "| 分类 | 工具名 | 核心参数与说明 |",
-        "|---|---|---|",
-        "| **帮助与目录** | `help` | 返回本指南全文与 `tool_count=18` |",
-        "| | `mcp_list_available` | 列出当前项目与全局 5 文件发现的全部 MCP"
-        "（含 `blocked_reason` 标注） |",
-        "| **角色预设** | `preset_list` | `(created_by?, include_prompt=false)` "
-        "默认返回精简摘要与 `system_prompt_chars` |",
-        "| | `preset_create` | 创建当前项目可用预设；支持 `tool_profile` 与"
-        "同款 `mcpServers` JSON |",
-        "| **Agent 全览与配置** | `agent_list` | `(status?, created_by?, "
-        "include_closed=false)` 返回 `project_cwd`、`defaults`、活跃 `agents`、"
-        "`closed_count`、`presets`、`available_mcps` |",
-        "| | `agent_create` | 当前项目新建持久 Agent；支持 `preset_id`、"
-        "`tool_profile`、`tools`、`mcp_server_names`、`mcp_servers` |",
-        "| | `agent_update` | 更新空闲 Agent 的名称、模型、提示词、"
-        "`tool_profile`、`tools` 或 MCP 配置 |",
-        "| | `agent_cancel` | 中止正在运行的回合 |",
-        "| | `agent_close` / `agent_reopen` | 关闭释放进程（保留历史） / "
-        "重新激活回空闲态 |",
-        "| | `agent_delete` | 永久删除 Agent、隔离配置与历史 |",
-        "| **对话与多会话** | `agent_send` | `(agent_id, prompt, interrupt=true, "
-        "wait=false, timeout_sec=120)` 返回 `wait_command` |",
-        "| | `agent_get_messages` | `(agent_id, session_id?, turn_id?, "
-        "limit=20, include_trace=true)` 读取回合与追踪 |",
-        "| | `agent_session_list` | `(agent_id, q?)` 列出并检索该 Agent 的历史会话 |",
-        "| | `agent_session_create` | `(agent_id, title?)` 新建并激活空白会话 |",
-        "| | `agent_session_switch` | `(agent_id, session_id)` 切换空闲 Agent 当前会话 |",
-        "| **额度与模型** | `usage_get` | `(refresh=false)` 查询实时 5h / Weekly "
-        "剩余配额（0 模型额度消耗） |",
-        "| | `models_list` | `(refresh=false)` 列出可用模型及默认模型 |",
+        "| 领域工具 | `op` | 参数（`?` 可选） | 说明 |",
+        "|---|---|---|---|",
+        *op_rows,
         "",
         "## 3. 默认模型与工具权限档位（`tool_profile`）",
         "",
@@ -140,7 +148,7 @@ def build_help_markdown(
         "|---|---|",
         *tool_rows,
         "",
-        "## 4. MCP 5 文件自动发现、防套娃与同格式 JSON 接入",
+        "## 4. MCP 5 文件自动发现、三源启停、防套娃与同格式 JSON 接入",
         "",
         "### 自动发现来源与优先级（同源内前者覆盖后者）",
         "",
@@ -149,6 +157,14 @@ def build_help_markdown(
         "（向上查找至 `.git` 根目录）",
         "2. `project_mcp`：`<cwd>/.mcp.json`（兼容扁平对象与 `mcpServers` 包装）",
         "3. `global`：`~/.gemini/config/mcp_config.json` → `~/.gemini/settings.json`",
+        "",
+        "### 三源挂载优先级与停用覆盖规则",
+        "",
+        "- 优先级：`custom` > `catalog` > `inherited`；高优停用显式屏蔽低优同名项，"
+        "`disabled_inherited_mcps` 仅过滤继承层而不影响高优显式启用项。",
+        "- 停用任何来源的 MCP 均**保留原配置不删除**，重建隔离 profile 时写入 "
+        "`disabled: true` shadow（全部停用时写 `inheritMcp: false`），"
+        "随后立刻预热新 `agy acp` 保持会话历史连续。",
         "",
         "### 硬防套娃规则（防止子 Agent 递归拉起 `agy-hub`）",
         "",
@@ -183,15 +199,21 @@ def build_help_markdown(
         "## 5. 网页控制台与 `agy-agent` CLI 常用命令",
         "",
         "- **网页控制台**：支持可折叠项目树、本地目录浏览器与拖拽添加项目、"
-        "多会话历史抽屉、输入框底栏热切模型、上传附件插回绝对路径、"
-        "`粘贴 JSON 导入` 自定义 MCP，以及实时额度与模型抽屉。",
+        "多会话历史抽屉与就地压缩、右侧 Inspector 单 MCP 启停/重连、"
+        "底部运行环境抽屉按 MCP 名批量重连（空闲/打断续跑）与实时额度查询。",
         "- **CLI 跨项目与运维命令**：",
         "",
         "```bash",
         "agy-agent daemon [--host 127.0.0.1] [--port 4319] [--auto-update | --no-auto-update]",
+        "agy-agent mcp [--cwd PATH] [--hub-url URL]  # stdio MCP 桥接（4 领域 OP 工具）",
         "agy-agent hub status [--json]",
         "agy-agent runtime {status | update | recycle [--agent ID ...] "
         "[--all-idle | --interrupt-running]} [--json]",
+        "agy-agent mcps catalog [--cwd PATH] [--json]",
+        "agy-agent mcps status [--agent ID | --project-id PID | --cwd PATH] [--name NAME] [--json]",
+        "agy-agent mcps {start | stop} <agent_id> <name> [--interrupt] [--json]",
+        "agy-agent mcps reconnect [--agent ID] [--name NAME] [--interrupt] [--only-running] "
+        "[--project-id PID] [--cwd PATH] [--json]",
         "agy-agent list [--cwd PATH] [--origin mcp|human|cli] [--json]",
         "agy-agent send <agent_id> \"<prompt>\" [--no-interrupt] [--wait] [--json]",
         "agy-agent wait <agent_id> [--turn <turn_id>] [--timeout 300] [--json]",
@@ -200,7 +222,8 @@ def build_help_markdown(
         "agy-agent projects {list | add <cwd> [--name NAME] | rename <id> <name> "
         "| delete <id>} [--json]",
         "agy-agent sessions {list <agent_id> [-q KW] | new <agent_id> [--title T] "
-        "| switch <agent_id> <sid> | delete <agent_id> <sid>} [--json]",
+        "| switch <agent_id> <sid> | compact <agent_id> [--focus TEXT] [--wait] [--timeout SEC] "
+        "| delete <agent_id> <sid>} [--json]",
         "```",
     ]
     return "\n".join(sections) + "\n"

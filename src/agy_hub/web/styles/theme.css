@@ -1246,7 +1246,8 @@ summary:focus-visible,
   border-color: var(--status-success-border);
 }
 
-.status-badge.interrupted {
+.status-badge.interrupted,
+.status-badge.warning {
   background: var(--status-warning-bg);
   color: var(--status-warning-text);
   border-color: var(--status-warning-border);
@@ -1262,6 +1263,12 @@ summary:focus-visible,
   background: var(--status-closed-bg);
   color: var(--status-closed);
   border-color: var(--status-closed-border);
+}
+
+/* Fixed minimum width on MCP status badge prevents horizontal jitter across all 4 states */
+.mcp-state-badge {
+  min-width: 78px;
+  justify-content: center;
 }
 
 .origin-badge {
@@ -1337,6 +1344,18 @@ summary:focus-visible,
   border-color: var(--status-closed-border);
 }
 
+.source-tag.source-custom {
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  border-color: var(--border-default);
+}
+
+.source-tag.source-inherited {
+  background: var(--origin-cli-bg);
+  color: var(--origin-cli-fg);
+  border-color: var(--origin-cli-border);
+}
+
 .secret-key-tag {
   display: inline-flex;
   align-items: center;
@@ -1347,18 +1366,6 @@ summary:focus-visible,
   background: var(--bg-elevated);
   color: var(--text-secondary);
   border: 1px dashed var(--border-default);
-}
-
-.catalog-ref-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--sp-6);
-  padding: 2px var(--sp-6);
-  border-radius: var(--radius-xs);
-  font-size: var(--fs-12);
-  color: var(--text-primary);
-  background: var(--bg-secondary);
-  border: 1px solid var(--border-subtle);
 }
 
 .pulse-dot {
@@ -1533,6 +1540,44 @@ summary:focus-visible,
 .meta-sep {
   color: var(--border-default);
   flex-shrink: 0;
+}
+
+/* v5 Template A: Fixed-size light deep-link trigger in meta row -> Inspector MCP section */
+.meta-mcp-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 22px;
+  min-width: 102px;
+  padding: 0 7px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: var(--fs-11);
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background-color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+}
+
+.meta-mcp-link:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-default);
+  color: var(--text-primary);
+}
+
+.meta-mcp-link.is-reconnecting {
+  background: var(--status-running-bg);
+  border-color: var(--status-running-border);
+  color: var(--status-running-text);
+}
+
+.meta-mcp-link.is-error {
+  background: var(--status-danger-bg);
+  border-color: var(--status-danger-border);
+  color: var(--status-danger-text);
 }
 
 .ws-meta-tools {
@@ -1950,6 +1995,11 @@ summary:focus-visible,
   overflow-wrap: anywhere;
   font-family: var(--font-mono);
   font-size: var(--fs-12);
+}
+
+.trace-body-compact {
+  max-height: 88px;
+  overflow-y: auto;
 }
 
 .trace-thinking-prose {
@@ -3133,6 +3183,13 @@ summary:focus-visible,
   color: var(--text-muted);
 }
 
+.empty-inline-box.is-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--sp-8);
+}
+
 /* Skeletons */
 .skel {
   background: linear-gradient(90deg, var(--skel-bg) 25%, var(--skel-shine) 50%, var(--skel-bg) 75%);
@@ -3163,6 +3220,7 @@ summary:focus-visible,
 .skel-line-mid { height: 12px; width: 76%; }
 .skel-line-short { height: 12px; width: 48%; }
 .skel-model-row { height: 34px; width: 100%; }
+.skel-mcp-row { height: 64px; width: 100%; }
 
 /* ==========================================================================
    Slide-Over Drawer (History | Quota & Models | Local FS | Inspector | Forms | Presets)
@@ -3595,6 +3653,244 @@ summary:focus-visible,
   gap: var(--sp-8);
 }
 
+.proc-notice-line.is-warn {
+  color: var(--status-warning-text);
+  background: var(--status-warning-bg);
+  border-color: var(--status-warning-border);
+}
+
+/* ==========================================================================
+   v5 Template A: Mounted MCP Control (Inspector), OP Snippet & Batch Reconnect
+   ========================================================================== */
+.mcp-ctrl-row {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-6);
+  padding: 10px var(--sp-12);
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  transition: background-color var(--dur-fast) var(--ease-out);
+}
+
+.mcp-ctrl-row:last-child {
+  border-bottom: none;
+}
+
+.mcp-ctrl-row:hover {
+  background: var(--bg-secondary);
+}
+
+.mcp-ctrl-row.is-stopped {
+  background: var(--bg-secondary);
+}
+
+.mcp-ctrl-row.is-error-row {
+  background: var(--bg-elevated);
+}
+
+.mcp-ctrl-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-8);
+  min-width: 0;
+}
+
+.mcp-ctrl-id {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-6);
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.mcp-ctrl-name {
+  font-size: var(--fs-13);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.mcp-ctrl-row.is-stopped .mcp-ctrl-name {
+  color: var(--text-secondary);
+}
+
+.mcp-ctrl-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-8);
+  min-width: 0;
+  min-height: 24px;
+}
+
+.mcp-ctrl-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.mcp-ctrl-cmd {
+  font-size: var(--fs-11);
+  color: var(--text-muted);
+}
+
+.mcp-ctrl-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-6);
+  flex-shrink: 0;
+}
+
+/* Fixed minimum widths keep row buttons steady across Stop/Start/Pending transitions */
+.btn-mcp-toggle {
+  min-width: 58px;
+}
+
+.btn-mcp-reconn {
+  min-width: 70px;
+}
+
+.mcp-guard-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-8);
+  flex-wrap: wrap;
+  padding: var(--sp-8) 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--status-warning-border);
+  background: var(--status-warning-bg);
+  color: var(--status-warning-text);
+  font-size: var(--fs-12);
+}
+
+.mcp-guard-bar.is-closed {
+  border-color: var(--status-closed-border);
+  background: var(--status-closed-bg);
+  color: var(--status-closed);
+}
+
+.mcp-guard-bar.is-running-progress {
+  border-color: var(--status-running-border);
+  background: var(--status-running-bg);
+  color: var(--status-running-text);
+}
+
+.mcp-guard-text {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: var(--sp-6);
+  font-weight: 500;
+  min-width: 0;
+  flex: 1 1 220px;
+  line-height: var(--lh-snug);
+}
+
+.mcp-guard-text svg {
+  margin-top: 2px;
+  flex-shrink: 0;
+}
+
+.mcp-progress-dot {
+  margin-top: 5px;
+}
+
+.snippet-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-8);
+  flex-wrap: wrap;
+}
+
+.snippet-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-4);
+}
+
+.snippet-tab {
+  height: 22px;
+  padding: 0 7px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-secondary);
+  color: var(--text-muted);
+  font-size: var(--fs-11);
+  font-weight: 500;
+  transition: background-color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+}
+
+.snippet-tab:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.snippet-tab.active {
+  background: var(--accent-primary-bg);
+  border-color: var(--accent-primary-border);
+  color: var(--accent-primary-text);
+  font-weight: 600;
+}
+
+.snippet-foot {
+  margin-top: var(--sp-6);
+  display: flex;
+  align-items: center;
+  gap: var(--sp-8);
+  flex-wrap: wrap;
+}
+
+.batch-agent-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-4);
+  min-width: 0;
+}
+
+.batch-agent-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-4);
+  max-width: 100%;
+  height: 20px;
+  padding: 0 var(--sp-6);
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-secondary);
+  color: var(--text-secondary);
+  font-size: var(--fs-11);
+  min-width: 0;
+}
+
+.batch-agent-chip.is-running {
+  border-color: var(--status-running-border);
+  background: var(--status-running-bg);
+  color: var(--status-running-text);
+}
+
+.batch-agent-chip.is-error {
+  border-color: var(--status-danger-border);
+  background: var(--status-danger-bg);
+  color: var(--status-danger-text);
+}
+
+.batch-agent-chip.is-closed {
+  border-color: var(--status-closed-border);
+  background: var(--status-closed-bg);
+  color: var(--status-closed);
+}
+
+.chip-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+}
+
 /* Quota Sub-Drawer Cards */
 .quota-card {
   border: 1px solid var(--border);
@@ -3974,24 +4270,9 @@ summary:focus-visible,
   margin-top: var(--sp-4);
 }
 
-.kv-actions-top {
-  margin-top: var(--sp-8);
-}
-
-.kv-mcp-item {
-  margin-top: var(--sp-4);
-  display: flex;
-  flex-direction: column;
-  gap: var(--sp-4);
-}
-
-.kv-mcp-head {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-8);
-  flex-wrap: wrap;
-  font-weight: 600;
-  color: var(--text-primary);
+.kv-row .trace-body.kv-block {
+  border: 1px solid var(--code-block-border);
+  border-radius: var(--radius-sm);
 }
 
 .tags-wrap {
@@ -4209,6 +4490,15 @@ summary:focus-visible,
   .list-row {
     flex-wrap: wrap;
     align-items: flex-start;
+  }
+
+  .mcp-ctrl-foot {
+    flex-wrap: wrap;
+  }
+
+  .mcp-ctrl-actions {
+    width: 100%;
+    justify-content: flex-end;
   }
 
   .runtime-meta-list {

@@ -22,6 +22,8 @@ from agy_hub.logic.guide import (
 from agy_hub.logic.models import (
     CreateAgentRequest,
     CreatePresetRequest,
+    McpCatalogRef,
+    McpCatalogSource,
     McpServerInput,
     McpServerStored,
     McpTransport,
@@ -33,6 +35,8 @@ from agy_hub.logic.models import (
 )
 from agy_hub.logic.sdk_adapter import (
     SDK_ERROR_STATUS_MAP,
+    hub_catalog_ref_to_sdk,
+    sdk_catalog_ref_to_hub,
     sdk_catalog_result_to_hub,
     sdk_error_to_hub_error,
 )
@@ -590,10 +594,11 @@ def test_models_tool_profile_standard_mcp_json_and_guide_single_source() -> None
         Path(__file__).resolve().parents[2] / "src" / "agy_hub" / "logic" / "guide.py"
     ).read_text(encoding="utf-8")
     assert "agy_sdk" not in guide_src.split('"""', 2)[-1] or "import agy_sdk" not in guide_src
-    assert MCP_TOOL_COUNT == 18
+    assert MCP_TOOL_COUNT == 4
 
     instr = build_mcp_instructions(hub_url="http://127.0.0.1:4319", default_model=DEFAULT_MODEL)
-    assert "agent_list()" in instr and "agy-agent wait" in instr and "help()" in instr
+    assert "agent(op='list')" in instr and "agy-agent wait" in instr and "hub(op='guide')" in instr
+    assert "agent_list()" not in instr and "help()" not in instr
 
     profiles_arg = {k: (v.label, v.tools) for k, v in TOOL_PROFILES.items()}
     tools_arg = [(t.id, t.desc) for t in BUILTIN_TOOLS]
@@ -607,6 +612,8 @@ def test_models_tool_profile_standard_mcp_json_and_guide_single_source() -> None
     assert DEFAULT_MODEL in md
     assert "RECURSIVE_MCP_FORBIDDEN" in md
     assert "full_coder" in md and "read_file" in md
+    assert "agy-agent mcps" in md and "compact" in md
+    assert "mcp_list_available" not in md and "agent_session_list" not in md
 
     html_doc = render_help_html(
         hub_url="http://127.0.0.1:4319/<script>",
@@ -617,3 +624,63 @@ def test_models_tool_profile_standard_mcp_json_and_guide_single_source() -> None
     assert "/static/styles/theme.css" in html_doc
     assert "https://cdn" not in html_doc
     assert "<script>" not in html_doc and "&lt;script&gt;" in html_doc
+
+
+def test_profile_store_disabled_shadows_zero_enabled_and_adapter_enabled_roundtrip(
+    tmp_path: Path,
+) -> None:
+    """ProfileStore writes disabled shadows for stopped mounts & inheritMcp:false when 0 enabled."""
+    gemini = _make_fake_gemini(tmp_path)
+    _repo_root, nested_cwd = _make_fake_git_workspace(tmp_path)
+    store = ProfileStore(profiles_dir=tmp_path / "profiles", global_gemini_dir=gemini)
+
+    # Adapter propagates McpCatalogRef.enabled both ways
+    hub_ref = McpCatalogRef(name="codegraph", source=McpCatalogSource.GLOBAL, enabled=False)
+    sdk_ref = hub_catalog_ref_to_sdk(hub_ref)
+    assert sdk_ref.enabled is False
+    assert sdk_catalog_ref_to_hub(sdk_ref) == hub_ref
+
+    # Stopping inherited ppwiki while keeping codegraph writes disabled shadow for ppwiki
+    prof_partial = store.build_profile(
+        agent_id="agt_partial_stop",
+        name="Partial Stop",
+        cwd=nested_cwd,
+        system_prompt="",
+        exclude_default_components=True,
+        tools=["read_file"],
+        inherit_mcp=True,
+        catalog_refs=[],
+        mcp_servers=[],
+        disabled_inherited_mcps=["ppwiki"],
+    )
+    partial_md = (prof_partial / "config" / "agents" / "agt_partial_stop.md").read_text(
+        encoding="utf-8"
+    )
+    assert "inheritMcp: true" in partial_md
+    partial_mcp = json.loads(
+        (prof_partial / "config" / "mcp_config.json").read_text(encoding="utf-8")
+    )["mcpServers"]
+    assert partial_mcp["codegraph"]["command"] == "codegraph"
+    assert partial_mcp["ppwiki"] == {"command": "/bin/false", "disabled": True}
+
+    # Stopping ALL mounted MCPs -> inheritMcp: false & {} (no shadows needed)
+    prof_all_stopped = store.build_profile(
+        agent_id="agt_all_stop",
+        name="All Stopped",
+        cwd=nested_cwd,
+        system_prompt="",
+        exclude_default_components=True,
+        tools=[],
+        inherit_mcp=False,
+        catalog_refs=[
+            SdkMcpCatalogRef(name="codegraph", source=SdkMcpCatalogSource.GLOBAL, enabled=False)
+        ],
+        mcp_servers=[],
+    )
+    all_stop_md = (prof_all_stopped / "config" / "agents" / "agt_all_stop.md").read_text(
+        encoding="utf-8"
+    )
+    assert "inheritMcp: false" in all_stop_md
+    assert json.loads(
+        (prof_all_stopped / "config" / "mcp_config.json").read_text(encoding="utf-8")
+    ) == {"mcpServers": {}}

@@ -413,7 +413,13 @@ def test_v2_web_console_real_chain_end_to_end(
                 f"{live_daemon.base_url}/help", wait_until="domcontentloaded"
             )
             assert help_resp is not None and help_resp.status == 200
-            expect(help_page.locator(".help-article")).to_contain_text("18", timeout=5000)
+            expect(help_page.locator(".help-article")).to_contain_text(
+                "完整 4 个领域 OP MCP 工具速查", timeout=5000
+            )
+            expect(help_page.locator(".help-article")).to_contain_text('op="help"', timeout=5000)
+            expect(help_page.locator(".help-article")).to_contain_text(
+                'mcp(op="start|stop|reconnect")', timeout=5000
+            )
             help_bg = help_page.evaluate(
                 "() => getComputedStyle(document.documentElement)"
                 ".getPropertyValue('--bg-base').trim().toLowerCase()"
@@ -1563,3 +1569,476 @@ def test_v4_runtime_version_management_and_usage_drop_real_chain(
                 page.request.delete(f"{v4_daemon.base_url}/api/agents/{aid}")
         context.close()
         v4_daemon.stop()
+
+
+def test_v5_mcp_controls_and_batch_reconnect_real_chain(
+    tmp_path: Path, browser: Browser
+) -> None:
+    """Real-chain Playwright E2E for v5 per-Agent MCP controls, OP snippet tabs & batch reconnect.
+
+    Covers against real localhost Daemon + real fake_acp.py (zero mocks):
+    1. Topbar `#btnOpenInspectorMcps` direct jump + 3 sources (`catalog`/`custom`/`inherited`)
+       + anti-recursion `防套娃已禁用` + zero plaintext secret leak + OP 4-tool snippet tabs.
+    2. Single-Agent stop (preserves config & survives Edit-Agent save), start, disk reload
+       reconnect -> fresh prewarmed `agy acp` PID, updated MCP args loaded, preserved
+       `conversation_id`, and preserved workspace stream DOM identity across SSE `mcp.updated`.
+    3. Prewarm failure (`__FAIL_MCP__` -> `502 MCP_RECONNECT_FAILED`) -> inline row/action error
+       + topbar error + left rail `MCP 异常` badge via SSE `mcp.runtime_updated` -> inline Retry
+       recovery after disk fix.
+    4. Running Agent (`[HOLD]`) guard (`409 AGENT_BUSY`, disabled toggle, explicit interrupt CTA).
+    5. Runtime & Quota drawer Batch Reconnect by MCP Name: `重连空闲` skips running (409 notice +
+       skipped closed) & updates idle -> explicit `打断续跑` interrupts & resumes running.
+    6. Closed Agent guard disables MCP controls -> Reopen restores control.
+    7. Responsive 1280x800 & 375x812 zero overflow, zero console/page/HTTP/external errors.
+    """
+    daemon = LiveDaemonHandle(tmp_path / "v5_daemon")
+    daemon.start()
+    context = browser.new_context(viewport={"width": 1280, "height": 800})
+    page = context.new_page()
+
+    console_errors: list[str] = []
+    page_errors: list[str] = []
+    unexpected_http_errors: list[str] = []
+    external_requests: list[str] = []
+    allow_error_status: set[int] = set()
+
+    def _on_request(req: Any) -> None:
+        parsed = urlparse(req.url)
+        if parsed.scheme in ("http", "https") and parsed.hostname not in ("127.0.0.1", "localhost"):
+            external_requests.append(req.url)
+
+    def _on_response(resp: Any) -> None:
+        if resp.status >= 400 and resp.status not in allow_error_status:
+            unexpected_http_errors.append(f"{resp.status} {resp.request.method} {resp.url}")
+
+    def _on_console(msg: Any) -> None:
+        if msg.type != "error":
+            return
+        if allow_error_status and "Failed to load resource" in msg.text:
+            return
+        console_errors.append(msg.text)
+
+    page.on("console", _on_console)
+    page.on("pageerror", lambda err: page_errors.append(str(err)))
+    page.on("request", _on_request)
+    page.on("response", _on_response)
+
+    screenshot_dir_raw = os.environ.get("AGY_V5_SCREENSHOT_DIR", "").strip()
+    screenshot_dir = Path(screenshot_dir_raw) if screenshot_dir_raw else None
+    if screenshot_dir is not None:
+        screenshot_dir.mkdir(parents=True, exist_ok=True)
+
+    ppwiki_cfg_path = daemon.proj_a / ".agents" / "mcp_config.json"
+    agent1_id = ""
+    agent2_id = ""
+    agent3_id = ""
+
+    try:
+        # Create 3 real persistent agents in proj_a:
+        # - Agent 1 (idle): catalog (ppwiki) + inherited (codegraph, gem_local, blocked agy-hub)
+        #   + custom (custom_api with secret header)
+        # - Agent 2 (will run [HOLD]): catalog (ppwiki)
+        # - Agent 3 (closed): catalog (ppwiki)
+        r1 = page.request.post(
+            f"{daemon.base_url}/api/agents",
+            data=json.dumps(
+                {
+                    "name": "MCP 控制助手",
+                    "cwd": str(daemon.proj_a),
+                    "inherit_mcp": True,
+                    "catalog_refs": [{"source": "project_agy", "name": "ppwiki"}],
+                    "mcp_servers": [
+                        {
+                            "name": "custom_api",
+                            "transport": "http",
+                            "url": "http://127.0.0.1:4999/mcp",
+                            "headers": {"X-Api-Key": "secret-custom-token-must-not-leak"},
+                        }
+                    ],
+                }
+            ),
+            headers={"Content-Type": "application/json"},
+        )
+        assert r1.status == 201, r1.text()
+        agent1_id = r1.json()["agent_id"]
+
+        r2 = page.request.post(
+            f"{daemon.base_url}/api/agents",
+            data=json.dumps(
+                {
+                    "name": "MCP 批处理运行器",
+                    "cwd": str(daemon.proj_a),
+                    "inherit_mcp": False,
+                    "catalog_refs": [{"source": "project_agy", "name": "ppwiki"}],
+                }
+            ),
+            headers={"Content-Type": "application/json"},
+        )
+        assert r2.status == 201, r2.text()
+        agent2_id = r2.json()["agent_id"]
+
+        r3 = page.request.post(
+            f"{daemon.base_url}/api/agents",
+            data=json.dumps(
+                {
+                    "name": "已关闭对照助手",
+                    "cwd": str(daemon.proj_a),
+                    "inherit_mcp": False,
+                    "catalog_refs": [{"source": "project_agy", "name": "ppwiki"}],
+                }
+            ),
+            headers={"Content-Type": "application/json"},
+        )
+        assert r3.status == 201, r3.text()
+        agent3_id = r3.json()["agent_id"]
+        r3_close = page.request.post(f"{daemon.base_url}/api/agents/{agent3_id}/close")
+        assert r3_close.status == 200, r3_close.text()
+
+        # ------------------------------------------------------------------
+        # 1. Initial [LIST_MCPS] turn, topbar light entry, 3 sources & OP snippet tabs
+        # ------------------------------------------------------------------
+        page.goto(daemon.base_url, wait_until="domcontentloaded")
+        expect(page.locator(f'[data-select-agent="{agent1_id}"]')).to_be_visible(timeout=5000)
+        page.locator(f'[data-select-agent="{agent1_id}"]').click()
+        expect(page.locator("#workspace")).to_have_attribute(
+            "data-active-agent-id", agent1_id, timeout=5000
+        )
+
+        # Topbar MCP light entry reflects 4 enabled / 5 total (ppwiki, codegraph, gem_local,
+        # custom_api enabled + blocked self-hub agy-hub)
+        topbar_mcp_btn = page.locator("#btnOpenInspectorMcps")
+        expect(topbar_mcp_btn).to_contain_text("MCP 4/5", timeout=5000)
+        initial_mcp_btn_w = topbar_mcp_btn.evaluate(
+            "el => Math.round(el.getBoundingClientRect().width * 10) / 10"
+        )
+
+        composer = page.locator("#composerInput")
+        composer.fill("[LIST_MCPS] initial v5 check")
+        composer.press("Enter")
+        expect(page.locator(".turn-block").last.locator(".assistant-prose")).to_contain_text(
+            "[MCPS pid=", timeout=8000
+        )
+        reply1_text = page.locator(".turn-block").last.locator(".assistant-prose").inner_text()
+        pid_match_1 = re.search(r"\[MCPS pid=(\d+) loaded=(.*)\]", reply1_text)
+        assert pid_match_1 is not None, f"Missing [MCPS ...] marker in: {reply1_text}"
+        pid_1 = int(pid_match_1.group(1))
+        assert "ppwiki" in pid_match_1.group(2)
+        assert "codegraph" in pid_match_1.group(2)
+        assert "custom_api" in pid_match_1.group(2)
+
+        detail1_resp = page.request.get(
+            f"{daemon.base_url}/api/agents/{agent1_id}?include_turns=false"
+        )
+        assert detail1_resp.status == 200
+        conv_id_1 = detail1_resp.json()["conversation_id"]
+        assert conv_id_1
+
+        # Tag first turn DOM node to prove MCP SSE/REST never rebuilds workspace stream
+        first_turn_id = page.locator(".turn-block").first.get_attribute("data-turn-id")
+        assert first_turn_id
+        page.evaluate(
+            "(tid) => {"
+            ' const el = document.querySelector(`.turn-block[data-turn-id="${tid}"]`);'
+            ' if (el) el.__domIdentity = "v5-stream-alive";'
+            " }",
+            first_turn_id,
+        )
+
+        # Open Inspector directly to MCP section via topbar light entry
+        topbar_mcp_btn.click()
+        expect(page.locator('[data-el="drawer-title"]')).to_have_text(
+            "Agent 配置与控制", timeout=5000
+        )
+        expect(page.locator('[data-section="inspector-mcps"]')).to_be_visible(timeout=5000)
+        expect(page.locator('[data-agent-mcp-row="ppwiki"]')).to_contain_text("已启用")
+        expect(page.locator('[data-agent-mcp-row="codegraph"]')).to_contain_text("继承")
+        expect(page.locator('[data-agent-mcp-row="codegraph"]')).to_contain_text("ENV:GLOBAL_TOKEN")
+        expect(page.locator('[data-agent-mcp-row="custom_api"]')).to_contain_text("自定义")
+        expect(page.locator('[data-agent-mcp-row="custom_api"]')).to_contain_text("HDR:X-Api-Key")
+        expect(page.locator('[data-agent-mcp-row="agy-hub"]')).to_contain_text("防套娃已禁用")
+        expect(
+            page.locator('[data-agent-mcp-row="agy-hub"] [data-mcp-toggle="agy-hub"]')
+        ).to_be_disabled()
+
+        # Zero plaintext secret leakage anywhere in Inspector DOM
+        drawer_html = page.locator('[data-el="drawer-body"]').inner_html()
+        assert "secret-must-not-leak" not in drawer_html
+        assert "secret-custom-token-must-not-leak" not in drawer_html
+
+        # Verify OP-mode 4-tool snippet tabs (default `agent · send` -> switch `mcp · reconnect`)
+        op_pre = page.locator('[data-el="inspector-op-snippet-pre"]')
+        expect(op_pre).to_contain_text('"tool": "agent"', timeout=5000)
+        expect(op_pre).to_contain_text('"op": "send"')
+        assert "agent_send" not in op_pre.inner_text()
+
+        page.locator('[data-op-snippet-tab="reconnect"]').click()
+        expect(op_pre).to_contain_text('"tool": "mcp"', timeout=5000)
+        expect(op_pre).to_contain_text('"op": "reconnect"')
+        page.locator('[data-op-snippet-tab="send"]').click()
+        expect(op_pre).to_contain_text('"tool": "agent"', timeout=5000)
+
+        _assert_no_horizontal_overflow(page, "v5-inspector-desktop-1280x800")
+        if screenshot_dir is not None:
+            page.screenshot(
+                path=str(screenshot_dir / "v5-live-inspector-desktop.png"),
+                animations="disabled",
+            )
+
+        # ------------------------------------------------------------------
+        # 2. Stop MCP (preserves config & survives Edit-Agent save), Start, Disk Reload Reconnect
+        # ------------------------------------------------------------------
+        page.locator('[data-mcp-toggle="ppwiki"]').click()
+        expect(page.locator('[data-agent-mcp-row="ppwiki"]')).to_contain_text(
+            "已停用", timeout=8000
+        )
+        expect(page.locator('[data-mcp-toggle="ppwiki"]')).to_have_text("启动", timeout=5000)
+        expect(page.locator('[data-mcp-reconnect="ppwiki"]')).to_be_disabled()
+        expect(topbar_mcp_btn).to_contain_text("MCP 3/5", timeout=5000)
+
+        # Fixed topbar button width: zero horizontal shift when label updates
+        stopped_mcp_btn_w = topbar_mcp_btn.evaluate(
+            "el => Math.round(el.getBoundingClientRect().width * 10) / 10"
+        )
+        assert stopped_mcp_btn_w == initial_mcp_btn_w, (
+            f"Topbar MCP button width jittered: {initial_mcp_btn_w} -> {stopped_mcp_btn_w}"
+        )
+
+        # Edit Agent form round-trip MUST preserve catalog_refs enabled=false (normalizeCatalogRefs)
+        page.locator(f'[data-edit-agent="{agent1_id}"]').click()
+        expect(page.locator('[data-el="drawer-title"]')).to_have_text(
+            "编辑 Agent 配置", timeout=5000
+        )
+        page.locator('[data-action="submit-form"]').click()
+        expect(page.locator("#drawerBackdrop")).not_to_have_class(
+            re.compile(r"\bopen\b"), timeout=8000
+        )
+        topbar_mcp_btn.click()
+        expect(page.locator('[data-agent-mcp-row="ppwiki"]')).to_contain_text(
+            "已停用", timeout=5000
+        )
+
+        # Re-start ppwiki
+        page.locator('[data-mcp-toggle="ppwiki"]').click()
+        expect(page.locator('[data-agent-mcp-row="ppwiki"]')).to_contain_text(
+            "已启用", timeout=8000
+        )
+        expect(topbar_mcp_btn).to_contain_text("MCP 4/5", timeout=5000)
+
+        # Update ppwiki args on disk and trigger single-MCP reconnect
+        ppwiki_cfg_path.write_text(
+            json.dumps(
+                {"mcpServers": {"ppwiki": {"command": "ppwiki", "args": ["--v5-reloaded"]}}}
+            ),
+            encoding="utf-8",
+        )
+        page.locator('[data-mcp-reconnect="ppwiki"]').click()
+        expect(page.locator('[data-el="agent-mcp-notice"]')).to_contain_text(
+            "已重连 MCP「ppwiki」", timeout=8000
+        )
+        expect(page.locator('[data-agent-mcp-row="ppwiki"]')).to_contain_text(
+            "--v5-reloaded", timeout=5000
+        )
+
+        # Close drawer & verify real fake_acp PID changed, disk args loaded, conversation_id kept
+        page.locator('[data-action="close-drawer"]').first.click()
+        composer.fill("[LIST_MCPS] after disk reload")
+        composer.press("Enter")
+        expect(page.locator(".turn-block").last.locator(".assistant-prose")).to_contain_text(
+            "--v5-reloaded", timeout=8000
+        )
+        reply2_text = page.locator(".turn-block").last.locator(".assistant-prose").inner_text()
+        pid_match_2 = re.search(r"\[MCPS pid=(\d+) loaded=(.*)\]", reply2_text)
+        assert pid_match_2 is not None
+        pid_2 = int(pid_match_2.group(1))
+        assert pid_2 != pid_1, f"Expected fresh prewarmed agy acp PID after reconnect (got {pid_2})"
+
+        detail2_resp = page.request.get(
+            f"{daemon.base_url}/api/agents/{agent1_id}?include_turns=false"
+        )
+        assert detail2_resp.status == 200
+        assert detail2_resp.json()["conversation_id"] == conv_id_1
+
+        # Workspace stream DOM identity MUST survive MCP stop/start/reconnect SSE untouched!
+        assert _read_dom_identity(page, first_turn_id) == "v5-stream-alive", (
+            "MCP SSE/REST updates unexpectedly rebuilt workspace stream DOM!"
+        )
+
+        # ------------------------------------------------------------------
+        # 3. Prewarm failure (__FAIL_MCP__ -> 502 MCP_RECONNECT_FAILED) + rail badge + inline Retry
+        # ------------------------------------------------------------------
+        topbar_mcp_btn.click()
+        expect(page.locator('[data-agent-mcp-row="ppwiki"]')).to_be_visible(timeout=5000)
+        ppwiki_cfg_path.write_text(
+            json.dumps({"mcpServers": {"ppwiki": {"command": "__FAIL_MCP__", "args": []}}}),
+            encoding="utf-8",
+        )
+        allow_error_status.add(502)
+        try:
+            page.locator('[data-mcp-reconnect="ppwiki"]').click()
+            expect(page.locator('[data-el="agent-mcp-action-error"]')).to_contain_text(
+                "MCP_RECONNECT_FAILED", timeout=8000
+            )
+            expect(
+                page.locator('[data-agent-mcp-row="ppwiki"] [data-el="agent-mcp-row-error"]')
+            ).to_contain_text("MCP_RECONNECT_FAILED", timeout=5000)
+            expect(topbar_mcp_btn).to_contain_text("异常", timeout=5000)
+            expect(page.locator('[data-el="rail-cli-badge"]')).to_contain_text(
+                "MCP 异常", timeout=5000
+            )
+        finally:
+            allow_error_status.discard(502)
+
+        # Fix config on disk and click inline Retry inside row error -> full recovery
+        ppwiki_cfg_path.write_text(
+            json.dumps(
+                {"mcpServers": {"ppwiki": {"command": "ppwiki", "args": ["--v5-recovered"]}}}
+            ),
+            encoding="utf-8",
+        )
+        page.locator('[data-agent-mcp-row="ppwiki"] [data-el="agent-mcp-row-error"] button').click()
+        expect(page.locator('[data-agent-mcp-row="ppwiki"]')).to_contain_text(
+            "已启用", timeout=8000
+        )
+        expect(page.locator('[data-agent-mcp-row="ppwiki"]')).to_contain_text(
+            "--v5-recovered", timeout=5000
+        )
+        expect(page.locator('[data-el="agent-mcp-row-error"]')).to_have_count(0, timeout=5000)
+        expect(topbar_mcp_btn).to_contain_text("MCP 4/5", timeout=5000)
+        expect(page.locator('[data-el="rail-cli-badge"]')).not_to_contain_text(
+            "MCP 异常", timeout=5000
+        )
+
+        # ------------------------------------------------------------------
+        # 4. Running Agent protection (409 AGENT_BUSY) + explicit interrupt CTA
+        # ------------------------------------------------------------------
+        page.locator('[data-action="close-drawer"]').first.click()
+        send_hold = page.request.post(
+            f"{daemon.base_url}/api/agents/{agent2_id}/send",
+            data=json.dumps(
+                {"prompt": "[HOLD] batch mcp running guard", "source": "human", "wait": False}
+            ),
+            headers={"Content-Type": "application/json"},
+        )
+        assert send_hold.status == 202, send_hold.text()
+        expect(page.locator(f'[data-select-agent="{agent2_id}"].is-running')).to_be_visible(
+            timeout=5000
+        )
+
+        page.locator(f'[data-select-agent="{agent2_id}"]').click()
+        expect(page.locator("#workspace")).to_have_attribute(
+            "data-active-agent-id", agent2_id, timeout=5000
+        )
+        page.locator("#btnOpenInspectorMcps").click()
+        expect(page.locator('[data-el="agent-mcp-running-guard"]')).to_contain_text(
+            "409 AGENT_BUSY", timeout=5000
+        )
+        expect(page.locator('[data-mcp-toggle="ppwiki"]')).to_be_disabled()
+        expect(page.locator('[data-mcp-reconnect-all="true"]')).to_contain_text(
+            "打断并重连续跑", timeout=5000
+        )
+        expect(page.locator('[data-mcp-reconnect="ppwiki"]')).to_contain_text(
+            "打断重连", timeout=5000
+        )
+
+        # ------------------------------------------------------------------
+        # 5. Runtime & Quota drawer: Batch Reconnect by MCP Name (idle first, then interrupt)
+        # ------------------------------------------------------------------
+        page.locator('[data-action="close-drawer"]').first.click()
+        page.locator("#btnOpenQuota").click()
+        expect(page.locator('[data-el="drawer-title"]')).to_have_text(
+            "运行环境与额度", timeout=5000
+        )
+        batch_row = page.locator('[data-batch-mcp-row="ppwiki"]')
+        expect(batch_row).to_be_visible(timeout=5000)
+        expect(batch_row).to_contain_text("1 空闲 / 1 运行中", timeout=5000)
+        expect(page.locator('[data-batch-mcp-idle="ppwiki"]')).to_contain_text("重连空闲 (1)")
+        expect(page.locator('[data-batch-mcp-interrupt="ppwiki"]')).to_contain_text("打断续跑 (1)")
+
+        _assert_no_horizontal_overflow(page, "v5-batch-desktop-1280x800")
+        if screenshot_dir is not None:
+            batch_row.scroll_into_view_if_needed()
+            page.screenshot(
+                path=str(screenshot_dir / "v5-live-batch-desktop.png"),
+                animations="disabled",
+            )
+
+        # Mobile 375x812 responsive check on Runtime & Quota drawer with Batch MCP section
+        page.set_viewport_size({"width": 375, "height": 812})
+        _assert_no_horizontal_overflow(page, "v5-batch-mobile-375x812")
+        if screenshot_dir is not None:
+            batch_row.scroll_into_view_if_needed()
+            page.screenshot(
+                path=str(screenshot_dir / "v5-live-batch-mobile-375.png"),
+                animations="disabled",
+            )
+        page.set_viewport_size({"width": 1280, "height": 800})
+
+        # Update disk ppwiki config for batch reload & click `重连空闲 (1)`
+        ppwiki_cfg_path.write_text(
+            json.dumps(
+                {"mcpServers": {"ppwiki": {"command": "ppwiki", "args": ["--v5-batch-v2"]}}}
+            ),
+            encoding="utf-8",
+        )
+        page.locator('[data-batch-mcp-idle="ppwiki"]').click()
+        expect(batch_row.locator('[data-el="batch-skip-notice"]')).to_contain_text(
+            "已重连 1 个 Agent；1 个运行中 Agent 已按保护策略跳过 (409 AGENT_BUSY)",
+            timeout=10000,
+        )
+        expect(page.locator('[data-el="mcps-runtime-notice"]')).to_contain_text(
+            "已重连 1 个空闲 Agent", timeout=5000
+        )
+        # Running agent must still be running (never killed by idle batch reconnect!)
+        expect(page.locator(f'[data-select-agent="{agent2_id}"].is-running')).to_be_visible(
+            timeout=5000
+        )
+
+        # Explicit `打断续跑 (1)` interrupts Agent 2, prewarms with --v5-batch-v2 & resumes
+        page.locator('[data-batch-mcp-interrupt="ppwiki"]').click()
+        expect(page.locator('[data-el="mcps-runtime-notice"]')).to_contain_text(
+            "已打断并续跑 1 个运行中 Agent", timeout=10000
+        )
+        expect(batch_row).to_contain_text("2 空闲", timeout=10000)
+        expect(page.locator('[data-batch-mcp-interrupt="ppwiki"]')).to_have_count(0, timeout=8000)
+
+        # Verify Agent 2 actually loaded `--v5-batch-v2` in its live fake_acp process
+        probe_agent2 = page.request.post(
+            f"{daemon.base_url}/api/agents/{agent2_id}/send",
+            data=json.dumps(
+                {"prompt": "[LIST_MCPS] verify batch v2", "source": "human", "wait": True}
+            ),
+            headers={"Content-Type": "application/json"},
+        )
+        assert probe_agent2.status == 200, probe_agent2.text()
+        assert "--v5-batch-v2" in probe_agent2.json()["turn"]["assistant_markdown"]
+
+        # ------------------------------------------------------------------
+        # 6. Closed Agent guard disables MCP controls -> Reopen restores control
+        # ------------------------------------------------------------------
+        page.locator('[data-action="close-drawer"]').first.click()
+        page.locator(f'[data-select-agent="{agent3_id}"]').click()
+        expect(page.locator("#workspace")).to_have_attribute(
+            "data-active-agent-id", agent3_id, timeout=5000
+        )
+        page.locator("#btnOpenInspectorMcps").click()
+        expect(page.locator('[data-el="agent-mcp-closed-guard"]')).to_be_visible(timeout=5000)
+        expect(page.locator('[data-mcp-toggle="ppwiki"]')).to_be_disabled()
+        expect(page.locator('[data-mcp-reconnect="ppwiki"]')).to_be_disabled()
+        expect(page.locator('[data-mcp-reconnect-all="true"]')).to_be_disabled()
+
+        # Reopen from guard banner -> controls become enabled
+        page.locator('[data-el="agent-mcp-closed-guard"] [data-reopen-agent]').click()
+        expect(page.locator('[data-el="agent-mcp-closed-guard"]')).to_have_count(0, timeout=5000)
+        expect(page.locator('[data-mcp-toggle="ppwiki"]')).to_be_enabled(timeout=5000)
+        expect(page.locator('[data-mcp-reconnect="ppwiki"]')).to_be_enabled(timeout=5000)
+
+        assert console_errors == [], f"Console errors: {console_errors}"
+        assert page_errors == [], f"Uncaught page errors: {page_errors}"
+        assert unexpected_http_errors == [], f"Unexpected HTTP >= 400: {unexpected_http_errors}"
+        assert external_requests == [], f"Unexpected external requests: {external_requests}"
+    finally:
+        for aid in (agent1_id, agent2_id, agent3_id):
+            if aid:
+                page.request.delete(f"{daemon.base_url}/api/agents/{aid}")
+        context.close()
+        daemon.stop()

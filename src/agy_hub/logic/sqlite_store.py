@@ -6,13 +6,13 @@ import json
 import os
 import sqlite3
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from agy_hub.logic.migrations import DEFAULT_SESSION_TITLE, migrate_to_v3
+from agy_hub.logic.migrations import DEFAULT_SESSION_TITLE, migrate_to_v4
 from agy_hub.logic.models import (
     AgentStatus,
     AgentSummary,
@@ -66,6 +66,7 @@ SELECT
     a.inherit_mcp,
     a.catalog_refs_json,
     a.mcp_servers_json,
+    a.disabled_inherited_mcps_json,
     s.agy_session_id AS conversation_id,
     a.active_turn_id,
     a.active_step,
@@ -158,6 +159,26 @@ def _parse_stored_mcps(raw: str) -> list[McpServerStored]:
     return [McpServerStored.model_validate(item) for item in json.loads(raw)]
 
 
+def _dedupe_strings(items: Sequence[str] | None) -> list[str]:
+    if not items:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in items:
+        cleaned = str(raw).strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            out.append(cleaned)
+    return out
+
+
+def _parse_string_list(raw: str) -> list[str]:
+    parsed = json.loads(raw)
+    if not isinstance(parsed, list):
+        return []
+    return _dedupe_strings([str(item) for item in parsed])
+
+
 def _summarize_preview(raw: str, *, max_len: int = 120) -> str:
     collapsed = " ".join(raw.split())
     if len(collapsed) <= max_len:
@@ -231,6 +252,7 @@ def _row_to_agent_with_secrets(row: sqlite3.Row) -> AgentRecordWithSecrets:
         inherit_mcp=bool(row["inherit_mcp"]),
         catalog_refs=_parse_catalog_refs(row["catalog_refs_json"]),
         mcp_servers=[s.to_public() for s in stored],
+        disabled_inherited_mcps=_parse_string_list(row["disabled_inherited_mcps_json"]),
         conversation_id=row["conversation_id"],
         active_turn_id=row["active_turn_id"],
         active_step=row["active_step"],
@@ -315,7 +337,7 @@ class SQLiteStore:
 
     def _init_schema(self) -> None:
         with self._tx() as conn:
-            migrate_to_v3(conn)
+            migrate_to_v4(conn)
 
     def seed_default_presets_if_empty(self) -> list[Preset]:
         """Seed 3 starter presets once on a brand-new database (never re-seeds if user deletes)."""
@@ -819,11 +841,13 @@ class SQLiteStore:
         mcp_servers: list[McpServerStored],
         created_by: Origin,
         active_step: str,
+        disabled_inherited_mcps: list[str] | None = None,
         project_id: str | None = None,
         initial_session_id: str | None = None,
     ) -> AgentSummary:
         now = utc_now_iso()
         session_id = initial_session_id or new_id("ses")
+        cleaned_disabled_inherited = _dedupe_strings(disabled_inherited_mcps)
         with self._tx() as conn:
             if project_id is None:
                 proj, _created = self._ensure_project_conn(conn, cwd=cwd)
@@ -837,9 +861,9 @@ class SQLiteStore:
                     agent_id, project_id, active_session_id, name, cwd, status, model,
                     preset_id, preset_name, exclude_default_components, system_prompt,
                     tools_json, inherit_mcp, catalog_refs_json, mcp_servers_json,
-                    active_turn_id, active_step, elapsed_ms, created_at,
-                    last_activity_at, created_by
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    disabled_inherited_mcps_json, active_turn_id, active_step, elapsed_ms,
+                    created_at, last_activity_at, created_by
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     agent_id,
@@ -857,6 +881,7 @@ class SQLiteStore:
                     int(inherit_mcp),
                     _dump_json([r.model_dump(mode="json") for r in catalog_refs]),
                     _dump_json([s.model_dump(mode="json") for s in mcp_servers]),
+                    _dump_json(cleaned_disabled_inherited),
                     None,
                     active_step,
                     0,
@@ -956,26 +981,70 @@ class SQLiteStore:
         inherit_mcp: bool,
         catalog_refs: list[McpCatalogRef],
         mcp_servers: list[McpServerStored],
+        disabled_inherited_mcps: list[str] | None = None,
     ) -> AgentSummary | None:
         now = utc_now_iso()
+        sets = [
+            "name = ?",
+            "model = ?",
+            "exclude_default_components = ?",
+            "system_prompt = ?",
+            "tools_json = ?",
+            "inherit_mcp = ?",
+            "catalog_refs_json = ?",
+            "mcp_servers_json = ?",
+            "last_activity_at = ?",
+        ]
+        params: list[Any] = [
+            name,
+            model,
+            int(exclude_default_components),
+            system_prompt,
+            _dump_json(tools),
+            int(inherit_mcp),
+            _dump_json([r.model_dump(mode="json") for r in catalog_refs]),
+            _dump_json([s.model_dump(mode="json") for s in mcp_servers]),
+            now,
+        ]
+        if disabled_inherited_mcps is not None:
+            sets.append("disabled_inherited_mcps_json = ?")
+            params.append(_dump_json(_dedupe_strings(disabled_inherited_mcps)))
+        params.append(agent_id)
+        with self._tx() as conn:
+            cur = conn.execute(
+                f"UPDATE agents SET {', '.join(sets)} WHERE agent_id = ?",
+                params,
+            )
+            if cur.rowcount == 0:
+                return None
+            row = self._get_agent_row_conn(conn, agent_id)
+            return _row_to_agent_with_secrets(row).summary if row is not None else None
+
+    def update_agent_mcp_state(
+        self,
+        agent_id: str,
+        *,
+        catalog_refs: list[McpCatalogRef],
+        mcp_servers: list[McpServerStored],
+        disabled_inherited_mcps: list[str],
+    ) -> AgentSummary | None:
+        """Single authoritative write path for persisting per-Agent MCP toggle state."""
+        now = utc_now_iso()
+        cleaned_disabled = _dedupe_strings(disabled_inherited_mcps)
         with self._tx() as conn:
             cur = conn.execute(
                 """
                 UPDATE agents SET
-                    name = ?, model = ?, exclude_default_components = ?, system_prompt = ?,
-                    tools_json = ?, inherit_mcp = ?, catalog_refs_json = ?, mcp_servers_json = ?,
+                    catalog_refs_json = ?,
+                    mcp_servers_json = ?,
+                    disabled_inherited_mcps_json = ?,
                     last_activity_at = ?
                 WHERE agent_id = ?
                 """,
                 (
-                    name,
-                    model,
-                    int(exclude_default_components),
-                    system_prompt,
-                    _dump_json(tools),
-                    int(inherit_mcp),
                     _dump_json([r.model_dump(mode="json") for r in catalog_refs]),
                     _dump_json([s.model_dump(mode="json") for s in mcp_servers]),
+                    _dump_json(cleaned_disabled),
                     now,
                     agent_id,
                 ),

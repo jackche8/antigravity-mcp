@@ -245,6 +245,12 @@ def test_route_mount_table_and_endpoint_signatures(tmp_path: Path) -> None:
         ("POST", "/api/agents/{agent_id}/sessions/{session_id}/activate"),
         ("DELETE", "/api/agents/{agent_id}/sessions/{session_id}"),
         ("POST", "/api/agents/{agent_id}/compact"),
+        ("GET", "/api/agents/{agent_id}/mcps"),
+        ("POST", "/api/agents/{agent_id}/mcps/start"),
+        ("POST", "/api/agents/{agent_id}/mcps/stop"),
+        ("POST", "/api/agents/{agent_id}/mcps/reconnect"),
+        ("GET", "/api/mcps/runtime"),
+        ("POST", "/api/mcps/reconnect"),
         ("GET", "/api/presets"),
         ("GET", "/api/presets/{preset_id}"),
         ("POST", "/api/presets"),
@@ -789,9 +795,9 @@ async def test_help_routes_tool_profile_standard_mcp_json_anti_recursion_and_las
         r_api = await client.get("/api/help")
         assert r_api.status_code == 200
         api_help = r_api.json()
-        assert api_help["tool_count"] == 18
+        assert api_help["tool_count"] == 4
         assert "RECURSIVE_MCP_FORBIDDEN" in api_help["markdown"]
-        assert "agent_list" in api_help["markdown"]
+        assert 'agent(op="list")' in api_help["markdown"]
 
         r_html = await client.get("/help")
         assert r_html.status_code == 200
@@ -1303,3 +1309,171 @@ async def test_runtime_api_and_sse_real_chain(tmp_path: Path) -> None:
         assert proc_b["acp_version"] == "1.5.17"
         assert proc_b["pid"] != old_pid_b
         assert proc_b["is_outdated"] is False
+
+
+async def test_mcp_lifecycle_and_batch_reconnect_http_sse_real_chain(tmp_path: Path) -> None:
+    """Real HTTP + SSE verification for all 6 MCP endpoints, status matrix, prewarm & batch."""
+    async with (
+        _live_server(tmp_path / "mcp_http_sse") as (base_url, _gemini, proj),
+        HubClient(base_url) as hub,
+        httpx.AsyncClient(base_url=base_url) as client,
+    ):
+        # Create 2 agents in proj mounting catalog `ppwiki`
+        ag1 = await hub.create_agent(
+            {
+                "name": "MCP-Idle",
+                "cwd": str(proj),
+                "catalog_refs": [{"name": "ppwiki", "source": "project_agy"}],
+            }
+        )
+        ag2 = await hub.create_agent(
+            {
+                "name": "MCP-Runner",
+                "cwd": str(proj),
+                "catalog_refs": [{"name": "ppwiki", "source": "project_agy"}],
+            }
+        )
+        aid1, aid2 = ag1.agent_id, ag2.agent_id
+
+        # Seed conversation history on ag1
+        t1 = await hub.send_message(aid1, {"prompt": "[LIST_MCPS] seed", "wait": True})
+        assert t1.status.value == "completed"
+        conv1 = (await hub.get_agent(aid1)).conversation_id
+        assert conv1 is not None
+        mcps1 = await hub.get_agent_mcps(aid1)
+        assert mcps1.acp_pid is not None
+        pid1_initial = mcps1.acp_pid
+        assert mcps1.mcps[0].name == "ppwiki"
+        assert mcps1.mcps[0].connection_state.value == "enabled"
+
+        # Watch SSE for agent.updated, mcp.updated (reconnecting + final), mcp.runtime_updated
+        sse_ready = asyncio.Event()
+        hold_tool_ready = asyncio.Event()
+        error_sse_seen = asyncio.Event()
+        seen_events: list[tuple[str, dict[str, Any]]] = []
+
+        async def _watch_mcp_sse() -> None:
+            async with client.stream("GET", "/api/events", timeout=httpx.Timeout(10.0)) as resp:
+                cur_ev: str | None = None
+                async for line in resp.aiter_lines():
+                    if line.startswith(": connected"):
+                        sse_ready.set()
+                    elif line.startswith("event: "):
+                        cur_ev = line[7:].strip()
+                    elif line.startswith("data: ") and cur_ev is not None:
+                        ev_data = json.loads(line[6:])
+                        if cur_ev in ("agent.updated", "mcp.updated", "mcp.runtime_updated"):
+                            seen_events.append((cur_ev, ev_data))
+                            if cur_ev == "mcp.updated":
+                                mcps_list = (
+                                    ev_data.get("payload", {})
+                                    .get("agent_mcps", {})
+                                    .get("mcps", [])
+                                )
+                                if any(m.get("connection_state") == "error" for m in mcps_list):
+                                    error_sse_seen.set()
+                        elif cur_ev == "turn.tool_call" and ev_data.get("agent_id") == aid2:
+                            hold_tool_ready.set()
+                        cur_ev = None
+
+        watcher = asyncio.create_task(_watch_mcp_sse())
+        try:
+            await asyncio.wait_for(sse_ready.wait(), timeout=5.0)
+
+            # 1. Stop ppwiki via REST -> 200, config preserved, new PID prewarmed, conv_id kept
+            stopped = await hub.stop_agent_mcp(aid1, name="ppwiki", source="human")
+            assert stopped.action.value == "stop"
+            assert stopped.acp_pid is not None and stopped.acp_pid != pid1_initial
+            assert stopped.conversation_id == conv1
+            assert stopped.agent_mcps.mcps[0].enabled is False
+            assert stopped.agent_mcps.mcps[0].connection_state.value == "stopped"
+
+            # Reconnecting stopped MCP returns 409 MCP_STOPPED
+            r_stopped = await client.post(
+                f"/api/agents/{aid1}/mcps/reconnect", json={"name": "ppwiki"}
+            )
+            assert r_stopped.status_code == 409
+            assert r_stopped.json()["error"]["code"] == "MCP_STOPPED"
+
+            # Validation error 422 on unknown body key
+            r_422 = await client.post(
+                f"/api/agents/{aid1}/mcps/start", json={"name": "ppwiki", "bogus": 1}
+            )
+            assert r_422.status_code == 422
+            assert r_422.json()["error"]["code"] == "VALIDATION_ERROR"
+
+            # Update disk config -> start ppwiki -> reloads updated args on new PID
+            (proj / ".agents" / "mcp_config.json").write_text(
+                json.dumps(
+                    {"mcpServers": {"ppwiki": {"command": "ppwiki", "args": ["--reloaded"]}}}
+                ),
+                encoding="utf-8",
+            )
+            started = await hub.start_agent_mcp(aid1, name="ppwiki", source="human")
+            assert started.acp_pid is not None and started.acp_pid != stopped.acp_pid
+            assert started.conversation_id == conv1
+            assert started.agent_mcps.mcps[0].connection_state.value == "enabled"
+
+            t2 = await hub.send_message(aid1, {"prompt": "[LIST_MCPS] verify", "wait": True})
+            assert "--reloaded" in t2.turn.assistant_markdown
+            assert f"pid={started.acp_pid}" in t2.turn.assistant_markdown
+
+            # 2. Start [HOLD] turn on ag2 -> wait deterministically on turn.tool_call SSE event
+            await hub.send_message(aid2, {"prompt": "[HOLD] busy", "wait": False})
+            await asyncio.wait_for(hold_tool_ready.wait(), timeout=5.0)
+
+            rt = await hub.get_mcps_runtime(cwd=str(proj), name="ppwiki")
+            assert rt.total == 1
+            assert rt.items[0].idle_count == 1
+            assert rt.items[0].running_count == 1
+
+            # Single running reconnect without interrupt -> 409 AGENT_BUSY
+            r_busy = await client.post(
+                f"/api/agents/{aid2}/mcps/reconnect", json={"name": "ppwiki", "interrupt": False}
+            )
+            assert r_busy.status_code == 409
+            assert r_busy.json()["error"]["code"] == "AGENT_BUSY"
+
+            # Batch reconnect safe (interrupt=False): reconnects ag1, skips ag2
+            batch_safe = await hub.batch_reconnect_mcp(
+                name="ppwiki", interrupt=False, cwd=str(proj), source="human"
+            )
+            assert batch_safe.reconnected_ids == [aid1]
+            assert batch_safe.skipped_running_ids == [aid2]
+
+            # Batch reconnect interrupt=True, only_running=True: interrupts & resumes ag2
+            batch_int = await hub.batch_reconnect_mcp(
+                name="ppwiki", interrupt=True, only_running=True, cwd=str(proj), source="human"
+            )
+            assert batch_int.resumed_ids == [aid2]
+            assert batch_int.reconnected_ids == []
+            res_turn_id = batch_int.results[0].resumed_turn_id
+            assert res_turn_id is not None
+            waited = await hub.wait_for_turn(aid2, turn_id=res_turn_id, timeout_sec=5.0)
+            assert waited.status.value == "completed"
+
+            # 3. Verify 502 MCP_RECONNECT_FAILED over real HTTP when disk config breaks
+            (proj / ".agents" / "mcp_config.json").write_text(
+                json.dumps({"mcpServers": {"ppwiki": {"command": "__FAIL_MCP__", "args": []}}}),
+                encoding="utf-8",
+            )
+            r_502 = await client.post(
+                f"/api/agents/{aid1}/mcps/reconnect", json={"name": "ppwiki"}
+            )
+            assert r_502.status_code == 502
+            assert r_502.json()["error"]["code"] == "MCP_RECONNECT_FAILED"
+            await asyncio.wait_for(error_sse_seen.wait(), timeout=5.0)
+        finally:
+            watcher.cancel()
+            with suppress(asyncio.CancelledError, httpx.HTTPError):
+                await watcher
+
+        ev_types = {et for et, _ in seen_events}
+        assert {"agent.updated", "mcp.updated", "mcp.runtime_updated"} <= ev_types
+        mcp_states = {
+            m["connection_state"]
+            for et, ev in seen_events
+            if et == "mcp.updated"
+            for m in ev["payload"]["agent_mcps"]["mcps"]
+        }
+        assert {"reconnecting", "stopped", "enabled", "error"} <= mcp_states

@@ -14,6 +14,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from agy_hub.api import (
     routes_agents,
+    routes_mcps,
     routes_meta,
     routes_presets,
     routes_projects,
@@ -22,6 +23,7 @@ from agy_hub.api import (
 )
 from agy_hub.biz.agent_service import AgentService
 from agy_hub.biz.compact_service import CompactService
+from agy_hub.biz.mcp_service import McpService
 from agy_hub.biz.preset_service import PresetService
 from agy_hub.biz.project_service import ProjectService
 from agy_hub.biz.runtime_service import RuntimeService
@@ -65,6 +67,7 @@ class HubAppState:
     agent_service: AgentService
     session_service: SessionService
     compact_service: CompactService
+    mcp_service: McpService
     runtime_service: RuntimeService
     started_at: str
     web_dir: Path
@@ -149,6 +152,12 @@ def create_app(
         event_bus=event_bus,
         agent_service=agent_service,
     )
+    mcp_service = McpService(
+        store=store,
+        event_bus=event_bus,
+        agent_service=agent_service,
+        global_gemini_dir=cfg.global_gemini_dir,
+    )
     runtime_service = RuntimeService(
         store=store,
         event_bus=event_bus,
@@ -158,7 +167,9 @@ def create_app(
         auto_update_on_startup=cfg.auto_update_on_startup,
         update_timeout_sec=cfg.agy_update_timeout_sec,
     )
-    agent_service.set_on_pool_changed(runtime_service.broadcast_snapshot)
+    agent_service.add_on_pool_changed(runtime_service.broadcast_snapshot)
+    agent_service.add_on_pool_changed(mcp_service.on_pool_changed)
+    agent_service.add_on_agent_cleanup(mcp_service.on_agent_cleanup)
     resolved_web_dir = (
         web_dir if web_dir is not None else Path(__file__).resolve().parent.parent / "web"
     )
@@ -176,6 +187,7 @@ def create_app(
         agent_service=agent_service,
         session_service=session_service,
         compact_service=compact_service,
+        mcp_service=mcp_service,
         runtime_service=runtime_service,
         started_at=utc_now_iso(),
         web_dir=resolved_web_dir,
@@ -192,6 +204,7 @@ def create_app(
             yield
         finally:
             await hub_state.runtime_service.shutdown()
+            await hub_state.mcp_service.shutdown()
             await hub_state.agent_service.shutdown_all_sessions()
 
     app = FastAPI(title="Antigravity Agent Hub", version="0.1.0", lifespan=_lifespan)
@@ -240,6 +253,7 @@ def create_app(
     app.include_router(routes_runtime.router)
     app.include_router(routes_projects.router)
     app.include_router(routes_agents.router)
+    app.include_router(routes_mcps.router)
     app.include_router(routes_sessions.router)
     app.include_router(routes_presets.router)
 

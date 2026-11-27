@@ -1,4 +1,4 @@
-"""Project-scoped stdio MCP server exposing 18 tools backed solely by the local Daemon HTTP API."""
+"""Project-scoped stdio MCP server exposing 4 domain OP tools backed solely by Daemon HTTP API."""
 
 from __future__ import annotations
 
@@ -19,13 +19,22 @@ from mcp.server.mcpserver.exceptions import ToolError
 from agy_hub.config import HubConfig
 from agy_hub.logic.guide import build_mcp_instructions
 from agy_hub.logic.hub_client import HubClient
+from agy_hub.logic.mcp_ops import (
+    AgentOpName,
+    HubOpName,
+    McpOpName,
+    SessionOpName,
+    build_tool_description,
+    render_tool_help,
+    validate_op_params,
+)
 from agy_hub.logic.models import (
+    AgentDetail,
     AgentStatus,
     AgentSummary,
     HubError,
     Origin,
     Preset,
-    ToolProfileName,
 )
 
 
@@ -77,10 +86,11 @@ def _format_hub_error(exc: HubError) -> ToolError:
 
 
 def _collect_mcp_names(agent_or_preset: AgentSummary | Preset) -> list[str]:
+    """Return deduplicated names of enabled catalog & custom MCPs on an Agent or Preset."""
     names: list[str] = []
     seen: set[str] = set()
     for ref in agent_or_preset.catalog_refs:
-        if ref.name not in seen:
+        if ref.enabled and ref.name not in seen:
             seen.add(ref.name)
             names.append(ref.name)
     for srv in agent_or_preset.mcp_servers:
@@ -124,16 +134,34 @@ def _compact_preset(preset: Preset) -> dict[str, Any]:
     }
 
 
+async def _assert_agent_in_project(
+    client: HubClient,
+    agent_id: str,
+    project_cwd: str,
+) -> AgentDetail:
+    """Enforce single-project cwd scope for every MCP op targeting an `agent_id`."""
+    detail = await client.get_agent(agent_id, include_turns=False)
+    if _normalize_cwd(detail.cwd) != _normalize_cwd(project_cwd):
+        raise HubError(
+            "PROJECT_SCOPE_VIOLATION",
+            f"Agent '{agent_id}' belongs to a different project directory and cannot be "
+            f"accessed from '{project_cwd}'.",
+            status_code=403,
+            details={"agent_id": agent_id, "project_cwd": project_cwd},
+        )
+    return detail
+
+
 def build_mcp_server(
     hub_url: str,
     *,
     cli_cwd: Path | None = None,
     startup_cwd: Path | None = None,
 ) -> MCPServer:
-    """Construct the project-scoped stdio MCP bridge server (18 tools, stamps origin='mcp')."""
+    """Construct project-scoped stdio MCP bridge server (4 domain OP tools, origin='mcp')."""
     base_cwd = (startup_cwd or Path.cwd()).resolve()
     resolved_cli_cwd = cli_cwd.expanduser().resolve() if cli_cwd is not None else None
-    mcp = MCPServer(
+    server = MCPServer(
         name="antigravity-agent-hub",
         instructions=build_mcp_instructions(hub_url=hub_url),
     )
@@ -143,401 +171,341 @@ def build_mcp_server(
             explicit_cwd=None, cli_cwd=resolved_cli_cwd, ctx=ctx, startup_cwd=base_cwd
         )
 
-    @mcp.tool(
-        description=(
-            "Return the complete AI & human usage guide (18-tool reference, async wait workflow, "
-            "tool_profile shortcuts, 5-file MCP discovery, and standard mcpServers JSON format)."
-        )
-    )
-    async def help() -> dict[str, Any]:
-        try:
-            async with HubClient(hub_url) as client:
-                return (await client.get_help()).model_dump(mode="json")
-        except HubError as exc:
-            raise _format_hub_error(exc) from exc
-
-    @mcp.tool(
-        description=(
-            "Discover read-only MCP servers for the current project across 5 config files "
-            "(global + .agents/.agent/.gemini/settings.json + .mcp.json), transparently marking "
-            "self-referencing servers with blocked_reason='RECURSIVE_MCP_FORBIDDEN'."
-        )
-    )
-    async def mcp_list_available(
+    @server.tool(description=build_tool_description("agent"))
+    async def agent(
+        op: AgentOpName,
+        params: dict[str, Any] | None = None,
         ctx: Context[Any, Any] | None = None,
     ) -> dict[str, Any]:
-        target_cwd = await _project_cwd(ctx)
         try:
+            p = validate_op_params("agent", op, params)
+            if op == "help":
+                return render_tool_help("agent", p["op"], hub_url=hub_url)
+
+            project_cwd = await _project_cwd(ctx)
             async with HubClient(hub_url) as client:
-                return (await client.list_mcp_catalog(cwd=target_cwd)).model_dump(mode="json")
+                if op == "list":
+                    agents_resp, presets_resp, catalog_resp, meta_resp = await asyncio.gather(
+                        client.list_agents(cwd=project_cwd, created_by=p["created_by"]),
+                        client.list_presets(),
+                        client.list_mcp_catalog(cwd=project_cwd),
+                        client.get_meta(),
+                    )
+                    all_agents = agents_resp.items
+                    closed_count = sum(1 for a in all_agents if a.status == AgentStatus.CLOSED)
+                    status_filter = p["status"]
+                    if status_filter is not None and status_filter.strip():
+                        wanted = status_filter.strip().lower()
+                        filtered = [a for a in all_agents if a.status.value == wanted]
+                    elif p["include_closed"]:
+                        filtered = list(all_agents)
+                    else:
+                        filtered = [a for a in all_agents if a.status != AgentStatus.CLOSED]
+
+                    available_mcps = [
+                        {
+                            "name": item.name,
+                            "source": item.source.value,
+                            "transport": item.transport.value,
+                            "enabled": item.enabled,
+                        }
+                        for item in catalog_resp.items
+                        if not item.blocked_reason
+                    ]
+                    defaults = {
+                        "model": meta_resp.default_model,
+                        "tool_profile": "read_only",
+                        "tool_profiles": {
+                            k: list(v.tools) for k, v in meta_resp.tool_profiles.items()
+                        },
+                        "exclude_default_components": True,
+                        "inherit_mcp": False,
+                        "anti_recursion": (
+                            "Self-referencing agy-hub/agy-mcp servers are auto-skipped under "
+                            "inherit_mcp=true and rejected (400 RECURSIVE_MCP_FORBIDDEN) if "
+                            "explicitly mounted."
+                        ),
+                    }
+                    compact_agents = [_compact_agent(a) for a in filtered]
+                    return {
+                        "project_cwd": project_cwd,
+                        "defaults": defaults,
+                        "agents": compact_agents,
+                        "total": len(compact_agents),
+                        "closed_count": closed_count,
+                        "presets": [_compact_preset(pr) for pr in presets_resp.items],
+                        "available_mcps": available_mcps,
+                    }
+
+                if op == "create":
+                    body: dict[str, Any] = {
+                        "name": p["name"],
+                        "cwd": project_cwd,
+                        "preset_id": p["preset_id"],
+                        "model": p["model"],
+                        "system_prompt": p["system_prompt"],
+                        "exclude_default_components": p["exclude_default_components"],
+                        "tool_profile": p["tool_profile"],
+                        "tools": p["tools"],
+                        "inherit_mcp": p["inherit_mcp"],
+                        "catalog_refs": p["catalog_refs"],
+                        "mcp_servers": p["mcp_servers"],
+                        "mcp_server_names": p["mcp_server_names"],
+                        "created_by": Origin.MCP.value,
+                    }
+                    return (await client.create_agent(body)).model_dump(mode="json")
+
+                agent_id = p["agent_id"]
+                await _assert_agent_in_project(client, agent_id, project_cwd)
+
+                if op == "update":
+                    update_body = {
+                        k: v for k, v in p.items() if k != "agent_id" and v is not None
+                    }
+                    return (await client.update_agent(agent_id, update_body)).model_dump(
+                        mode="json"
+                    )
+                if op == "send":
+                    send_body: dict[str, Any] = {
+                        "prompt": p["prompt"],
+                        "source": Origin.MCP.value,
+                        "interrupt": p["interrupt"],
+                        "wait": p["wait"],
+                        "timeout_sec": p["timeout_sec"],
+                    }
+                    return (await client.send_message(agent_id, send_body)).model_dump(mode="json")
+                if op == "messages":
+                    return (
+                        await client.get_messages(
+                            agent_id,
+                            session_id=p["session_id"],
+                            turn_id=p["turn_id"],
+                            limit=p["limit"],
+                            include_trace=p["include_trace"],
+                        )
+                    ).model_dump(mode="json")
+                if op == "cancel":
+                    return (
+                        await client.cancel_agent(agent_id, reason=p["reason"])
+                    ).model_dump(mode="json")
+                if op == "close":
+                    return (await client.close_agent(agent_id)).model_dump(mode="json")
+                if op == "reopen":
+                    return (await client.reopen_agent(agent_id)).model_dump(mode="json")
+                if op == "delete":
+                    return (await client.delete_agent(agent_id)).model_dump(mode="json")
+                raise HubError("INVALID_PARAMS", f"Unsupported agent op '{op}'.", status_code=400)
         except HubError as exc:
             raise _format_hub_error(exc) from exc
 
-    @mcp.tool(
-        description=(
-            "List reusable Agent role presets. Compact summaries with system_prompt_chars by "
-            "default; pass include_prompt=true only when full system_prompt text is needed."
-        )
-    )
-    async def preset_list(
-        created_by: str | None = None,
-        include_prompt: bool = False,
-    ) -> dict[str, Any]:
-        try:
-            async with HubClient(hub_url) as client:
-                resp = await client.list_presets(created_by=created_by)
-        except HubError as exc:
-            raise _format_hub_error(exc) from exc
-
-        if include_prompt:
-            items = [
-                {**p.model_dump(mode="json"), "system_prompt_chars": len(p.system_prompt)}
-                for p in resp.items
-            ]
-        else:
-            items = [_compact_preset(p) for p in resp.items]
-        return {
-            "items": items,
-            "total": resp.total,
-            "include_prompt": include_prompt,
-        }
-
-    @mcp.tool(
-        description=(
-            "Create a reusable Agent role preset in the current project (tagged created_by='mcp'). "
-            "Supports tool_profile ('pure_chat'|'read_only'|'full_coder') and standard "
-            "{'mcpServers': {...}} JSON in mcp_servers."
-        )
-    )
-    async def preset_create(
-        name: str,
-        description: str = "",
-        model: str | None = None,
-        system_prompt: str = "",
-        exclude_default_components: bool = True,
-        tool_profile: ToolProfileName | None = None,
-        tools: list[str] | None = None,
-        inherit_mcp: bool = False,
-        catalog_refs: list[dict[str, Any]] | None = None,
-        mcp_servers: Any = None,
-        mcp_server_names: list[str] | None = None,
+    @server.tool(description=build_tool_description("session"))
+    async def session(
+        op: SessionOpName,
+        params: dict[str, Any] | None = None,
         ctx: Context[Any, Any] | None = None,
     ) -> dict[str, Any]:
-        target_cwd = await _project_cwd(ctx)
-        body: dict[str, Any] = {
-            "name": name,
-            "description": description,
-            "model": model,
-            "system_prompt": system_prompt,
-            "exclude_default_components": exclude_default_components,
-            "tool_profile": tool_profile,
-            "tools": tools,
-            "inherit_mcp": inherit_mcp,
-            "catalog_refs": catalog_refs if catalog_refs is not None else [],
-            "mcp_servers": mcp_servers if mcp_servers is not None else [],
-            "mcp_server_names": mcp_server_names,
-            "cwd": target_cwd,
-            "created_by": Origin.MCP.value,
-        }
         try:
-            async with HubClient(hub_url) as client:
-                return (await client.create_preset(body)).model_dump(mode="json")
-        except HubError as exc:
-            raise _format_hub_error(exc) from exc
+            p = validate_op_params("session", op, params)
+            if op == "help":
+                return render_tool_help("session", p["op"], hub_url=hub_url)
 
-    @mcp.tool(
-        description=(
-            "Create a persistent Agent bound strictly to the current project directory "
-            "(default model='gemini-4-neon-xhigh', tool_profile='read_only', "
-            "exclude_default_components=true, inherit_mcp=false). Precedence: explicit tools > "
-            "tool_profile > preset.tools > read_only. mcp_servers accepts list or standard "
-            "{'mcpServers': {...}} JSON; self-referencing agy-hub/agy-mcp is rejected (400)."
-        )
-    )
-    async def agent_create(
-        name: str | None = None,
-        preset_id: str | None = None,
-        model: str | None = None,
-        system_prompt: str | None = None,
-        exclude_default_components: bool | None = None,
-        tool_profile: ToolProfileName | None = None,
-        tools: list[str] | None = None,
-        inherit_mcp: bool | None = None,
-        catalog_refs: list[dict[str, Any]] | None = None,
-        mcp_servers: Any = None,
-        mcp_server_names: list[str] | None = None,
-        ctx: Context[Any, Any] | None = None,
-    ) -> dict[str, Any]:
-        target_cwd = await _project_cwd(ctx)
-        body: dict[str, Any] = {
-            "name": name,
-            "cwd": target_cwd,
-            "preset_id": preset_id,
-            "model": model,
-            "system_prompt": system_prompt,
-            "exclude_default_components": exclude_default_components,
-            "tool_profile": tool_profile,
-            "tools": tools,
-            "inherit_mcp": inherit_mcp,
-            "catalog_refs": catalog_refs,
-            "mcp_servers": mcp_servers,
-            "mcp_server_names": mcp_server_names,
-            "created_by": Origin.MCP.value,
-        }
-        try:
+            project_cwd = await _project_cwd(ctx)
+            agent_id = p["agent_id"]
             async with HubClient(hub_url) as client:
-                return (await client.create_agent(body)).model_dump(mode="json")
-        except HubError as exc:
-            raise _format_hub_error(exc) from exc
-
-    @mcp.tool(
-        description=(
-            "Call ONCE first: returns a compact live snapshot of the current project's active "
-            "agents (excluding closed unless include_closed=true), defaults, compact presets, and "
-            "selectable available_mcps (self-blocked agy-hub excluded)."
-        )
-    )
-    async def agent_list(
-        status: str | None = None,
-        created_by: str | None = None,
-        include_closed: bool = False,
-        ctx: Context[Any, Any] | None = None,
-    ) -> dict[str, Any]:
-        project_cwd = await _project_cwd(ctx)
-        try:
-            async with HubClient(hub_url) as client:
-                agents_resp, presets_resp, catalog_resp, meta_resp = await asyncio.gather(
-                    client.list_agents(cwd=project_cwd, created_by=created_by),
-                    client.list_presets(),
-                    client.list_mcp_catalog(cwd=project_cwd),
-                    client.get_meta(),
+                await _assert_agent_in_project(client, agent_id, project_cwd)
+                if op == "list":
+                    return (await client.list_sessions(agent_id, q=p["q"])).model_dump(mode="json")
+                if op == "create":
+                    return (
+                        await client.create_session(agent_id, title=p["title"])
+                    ).model_dump(mode="json")
+                if op == "switch":
+                    return (
+                        await client.activate_session(agent_id, p["session_id"])
+                    ).model_dump(mode="json")
+                if op == "compact":
+                    return (
+                        await client.compact_session(
+                            agent_id,
+                            focus=p["focus"],
+                            wait=p["wait"],
+                            timeout_sec=p["timeout_sec"],
+                        )
+                    ).model_dump(mode="json")
+                raise HubError(
+                    "INVALID_PARAMS", f"Unsupported session op '{op}'.", status_code=400
                 )
         except HubError as exc:
             raise _format_hub_error(exc) from exc
 
-        all_agents = agents_resp.items
-        closed_count = sum(1 for a in all_agents if a.status == AgentStatus.CLOSED)
-        if status is not None and status.strip():
-            wanted = status.strip().lower()
-            filtered = [a for a in all_agents if a.status.value == wanted]
-        elif include_closed:
-            filtered = list(all_agents)
-        else:
-            filtered = [a for a in all_agents if a.status != AgentStatus.CLOSED]
-
-        compact_agents = [_compact_agent(a) for a in filtered]
-        compact_presets = [_compact_preset(p) for p in presets_resp.items]
-        available_mcps = [
-            {
-                "name": item.name,
-                "source": item.source.value,
-                "transport": item.transport.value,
-                "enabled": item.enabled,
-            }
-            for item in catalog_resp.items
-            if not item.blocked_reason
-        ]
-        defaults = {
-            "model": meta_resp.default_model,
-            "tool_profile": "read_only",
-            "tool_profiles": {k: list(v.tools) for k, v in meta_resp.tool_profiles.items()},
-            "exclude_default_components": True,
-            "inherit_mcp": False,
-            "anti_recursion": (
-                "Self-referencing agy-hub/agy-mcp servers are auto-skipped under "
-                "inherit_mcp=true and rejected (400 RECURSIVE_MCP_FORBIDDEN) if explicitly "
-                "mounted."
-            ),
-        }
-        return {
-            "project_cwd": project_cwd,
-            "defaults": defaults,
-            "agents": compact_agents,
-            "total": len(compact_agents),
-            "closed_count": closed_count,
-            "presets": compact_presets,
-            "available_mcps": available_mcps,
-        }
-
-    @mcp.tool(
-        description=(
-            "Send a prompt asynchronously (default interrupt=true, wait=false). Returns turn_id "
-            "and wait_command (`agy-agent wait <agent_id> --turn <turn_id>`) — run wait_command "
-            "in shell instead of polling."
-        )
-    )
-    async def agent_send(
-        agent_id: str,
-        prompt: str,
-        interrupt: bool = True,
-        wait: bool = False,
-        timeout_sec: float = 120.0,
-    ) -> dict[str, Any]:
-        body: dict[str, Any] = {
-            "prompt": prompt,
-            "source": Origin.MCP.value,
-            "interrupt": interrupt,
-            "wait": wait,
-            "timeout_sec": timeout_sec,
-        }
-        try:
-            async with HubClient(hub_url) as client:
-                return (await client.send_message(agent_id, body)).model_dump(mode="json")
-        except HubError as exc:
-            raise _format_hub_error(exc) from exc
-
-    @mcp.tool(
-        description=(
-            "Retrieve turn history and assistant messages for an Agent "
-            "(optional session_id selects a specific Hub session)."
-        )
-    )
-    async def agent_get_messages(
-        agent_id: str,
-        session_id: str | None = None,
-        turn_id: str | None = None,
-        limit: int = 20,
-        include_trace: bool = True,
+    @server.tool(description=build_tool_description("mcp"))
+    async def mcp(
+        op: McpOpName,
+        params: dict[str, Any] | None = None,
+        ctx: Context[Any, Any] | None = None,
     ) -> dict[str, Any]:
         try:
+            p = validate_op_params("mcp", op, params)
+            if op == "help":
+                return render_tool_help("mcp", p["op"], hub_url=hub_url)
+
+            project_cwd = await _project_cwd(ctx)
             async with HubClient(hub_url) as client:
-                return (
-                    await client.get_messages(
-                        agent_id,
-                        session_id=session_id,
-                        turn_id=turn_id,
-                        limit=limit,
-                        include_trace=include_trace,
-                    )
-                ).model_dump(mode="json")
+                if op == "catalog":
+                    return (await client.list_mcp_catalog(cwd=project_cwd)).model_dump(mode="json")
+
+                if op == "status":
+                    agent_id = p["agent_id"]
+                    name_filter = p["name"]
+                    if agent_id is not None:
+                        await _assert_agent_in_project(client, agent_id, project_cwd)
+                        view = await client.get_agent_mcps(agent_id)
+                        if name_filter is None:
+                            return view.model_dump(mode="json")
+                        matched = next((m for m in view.mcps if m.name == name_filter), None)
+                        if matched is None:
+                            raise HubError(
+                                "MCP_NOT_MOUNTED",
+                                f"MCP server '{name_filter}' is not mounted on agent "
+                                f"'{agent_id}'.",
+                                status_code=404,
+                                details={"agent_id": agent_id, "name": name_filter},
+                            )
+                        return {
+                            "agent_id": view.agent_id,
+                            "agent_status": view.agent_status.value,
+                            "inherit_mcp": view.inherit_mcp,
+                            "acp_pid": view.acp_pid,
+                            "conversation_id": view.conversation_id,
+                            "last_error": (
+                                view.last_error.model_dump(mode="json")
+                                if view.last_error is not None
+                                else None
+                            ),
+                            "mcp": matched.model_dump(mode="json"),
+                        }
+                    return (
+                        await client.get_mcps_runtime(cwd=project_cwd, name=name_filter)
+                    ).model_dump(mode="json")
+
+                if op == "start":
+                    agent_id = p["agent_id"]
+                    await _assert_agent_in_project(client, agent_id, project_cwd)
+                    return (
+                        await client.start_agent_mcp(
+                            agent_id,
+                            name=p["name"],
+                            interrupt=p["interrupt"],
+                            source=Origin.MCP.value,
+                        )
+                    ).model_dump(mode="json")
+
+                if op == "stop":
+                    agent_id = p["agent_id"]
+                    await _assert_agent_in_project(client, agent_id, project_cwd)
+                    return (
+                        await client.stop_agent_mcp(
+                            agent_id,
+                            name=p["name"],
+                            interrupt=p["interrupt"],
+                            source=Origin.MCP.value,
+                        )
+                    ).model_dump(mode="json")
+
+                if op == "reconnect":
+                    agent_id = p["agent_id"]
+                    target_name = p["name"]
+                    if agent_id is not None:
+                        await _assert_agent_in_project(client, agent_id, project_cwd)
+                        return (
+                            await client.reconnect_agent_mcp(
+                                agent_id,
+                                name=target_name,
+                                interrupt=p["interrupt"],
+                                source=Origin.MCP.value,
+                            )
+                        ).model_dump(mode="json")
+                    assert target_name is not None
+                    return (
+                        await client.batch_reconnect_mcp(
+                            name=target_name,
+                            interrupt=p["interrupt"],
+                            cwd=project_cwd,
+                            source=Origin.MCP.value,
+                        )
+                    ).model_dump(mode="json")
+
+                raise HubError("INVALID_PARAMS", f"Unsupported mcp op '{op}'.", status_code=400)
         except HubError as exc:
             raise _format_hub_error(exc) from exc
 
-    @mcp.tool(description="Cancel an Agent's currently running turn.")
-    async def agent_cancel(agent_id: str, reason: str | None = None) -> dict[str, Any]:
-        try:
-            async with HubClient(hub_url) as client:
-                return (await client.cancel_agent(agent_id, reason=reason)).model_dump(mode="json")
-        except HubError as exc:
-            raise _format_hub_error(exc) from exc
-
-    @mcp.tool(description="Close an Agent (stops agy process & cleans profile, preserves history).")
-    async def agent_close(agent_id: str) -> dict[str, Any]:
-        try:
-            async with HubClient(hub_url) as client:
-                return (await client.close_agent(agent_id)).model_dump(mode="json")
-        except HubError as exc:
-            raise _format_hub_error(exc) from exc
-
-    @mcp.tool(description="Reopen a closed Agent (rebuilds isolated profile and marks idle).")
-    async def agent_reopen(agent_id: str) -> dict[str, Any]:
-        try:
-            async with HubClient(hub_url) as client:
-                return (await client.reopen_agent(agent_id)).model_dump(mode="json")
-        except HubError as exc:
-            raise _format_hub_error(exc) from exc
-
-    @mcp.tool(description="Permanently delete an Agent, its isolated profile, and history.")
-    async def agent_delete(agent_id: str) -> dict[str, Any]:
-        try:
-            async with HubClient(hub_url) as client:
-                return (await client.delete_agent(agent_id)).model_dump(mode="json")
-        except HubError as exc:
-            raise _format_hub_error(exc) from exc
-
-    @mcp.tool(
-        description=(
-            "Update an idle Agent's configuration (name, model, system_prompt, tool_profile, "
-            "tools, or MCP; mcp_servers accepts list or standard {'mcpServers': {...}} JSON)."
-        )
-    )
-    async def agent_update(
-        agent_id: str,
-        name: str | None = None,
-        model: str | None = None,
-        system_prompt: str | None = None,
-        exclude_default_components: bool | None = None,
-        tool_profile: ToolProfileName | None = None,
-        tools: list[str] | None = None,
-        inherit_mcp: bool | None = None,
-        catalog_refs: list[dict[str, Any]] | None = None,
-        mcp_servers: Any = None,
-        mcp_server_names: list[str] | None = None,
-    ) -> dict[str, Any]:
-        fields: dict[str, Any] = {
-            "name": name,
-            "model": model,
-            "system_prompt": system_prompt,
-            "exclude_default_components": exclude_default_components,
-            "tool_profile": tool_profile,
-            "tools": tools,
-            "inherit_mcp": inherit_mcp,
-            "catalog_refs": catalog_refs,
-            "mcp_servers": mcp_servers,
-            "mcp_server_names": mcp_server_names,
-        }
-        body = {k: v for k, v in fields.items() if v is not None}
-        try:
-            async with HubClient(hub_url) as client:
-                return (await client.update_agent(agent_id, body)).model_dump(mode="json")
-        except HubError as exc:
-            raise _format_hub_error(exc) from exc
-
-    @mcp.tool(description="Query real-time Antigravity quota usage (5h & Weekly remaining %).")
-    async def usage_get(refresh: bool = False) -> dict[str, Any]:
-        try:
-            async with HubClient(hub_url) as client:
-                return (await client.get_usage(refresh=refresh)).model_dump(mode="json")
-        except HubError as exc:
-            raise _format_hub_error(exc) from exc
-
-    @mcp.tool(description="List available Antigravity models and the configured default model.")
-    async def models_list(refresh: bool = False) -> dict[str, Any]:
-        try:
-            async with HubClient(hub_url) as client:
-                return (await client.get_models(refresh=refresh)).model_dump(mode="json")
-        except HubError as exc:
-            raise _format_hub_error(exc) from exc
-
-    @mcp.tool(description="List an Agent's Hub-scoped conversation sessions (optional keyword q).")
-    async def agent_session_list(
-        agent_id: str,
-        q: str | None = None,
+    @server.tool(description=build_tool_description("hub"))
+    async def hub(
+        op: HubOpName,
+        params: dict[str, Any] | None = None,
+        ctx: Context[Any, Any] | None = None,
     ) -> dict[str, Any]:
         try:
+            p = validate_op_params("hub", op, params)
+            if op == "help":
+                return render_tool_help("hub", p["op"], hub_url=hub_url)
+
             async with HubClient(hub_url) as client:
-                return (await client.list_sessions(agent_id, q=q)).model_dump(mode="json")
+                if op == "guide":
+                    return (await client.get_help()).model_dump(mode="json")
+                if op == "usage":
+                    return (await client.get_usage(refresh=p["refresh"])).model_dump(mode="json")
+                if op == "models":
+                    return (await client.get_models(refresh=p["refresh"])).model_dump(mode="json")
+                if op == "preset_list":
+                    resp = await client.list_presets(created_by=p["created_by"])
+                    include_prompt = bool(p["include_prompt"])
+                    if include_prompt:
+                        items = [
+                            {
+                                **pr.model_dump(mode="json"),
+                                "system_prompt_chars": len(pr.system_prompt),
+                            }
+                            for pr in resp.items
+                        ]
+                    else:
+                        items = [_compact_preset(pr) for pr in resp.items]
+                    return {
+                        "items": items,
+                        "total": resp.total,
+                        "include_prompt": include_prompt,
+                    }
+                if op == "preset_create":
+                    project_cwd = await _project_cwd(ctx)
+                    body: dict[str, Any] = {
+                        "name": p["name"],
+                        "description": p["description"],
+                        "model": p["model"],
+                        "system_prompt": p["system_prompt"],
+                        "exclude_default_components": p["exclude_default_components"],
+                        "tool_profile": p["tool_profile"],
+                        "tools": p["tools"],
+                        "inherit_mcp": p["inherit_mcp"],
+                        "catalog_refs": (
+                            p["catalog_refs"] if p["catalog_refs"] is not None else []
+                        ),
+                        "mcp_servers": p["mcp_servers"] if p["mcp_servers"] is not None else [],
+                        "mcp_server_names": p["mcp_server_names"],
+                        "cwd": project_cwd,
+                        "created_by": Origin.MCP.value,
+                    }
+                    return (await client.create_preset(body)).model_dump(mode="json")
+                raise HubError("INVALID_PARAMS", f"Unsupported hub op '{op}'.", status_code=400)
         except HubError as exc:
             raise _format_hub_error(exc) from exc
 
-    @mcp.tool(description="Create and activate a new blank conversation session for an idle Agent.")
-    async def agent_session_create(
-        agent_id: str,
-        title: str | None = None,
-    ) -> dict[str, Any]:
-        try:
-            async with HubClient(hub_url) as client:
-                return (await client.create_session(agent_id, title=title)).model_dump(mode="json")
-        except HubError as exc:
-            raise _format_hub_error(exc) from exc
-
-    @mcp.tool(
-        description="Switch an idle Agent's active conversation session and return AgentDetail."
-    )
-    async def agent_session_switch(agent_id: str, session_id: str) -> dict[str, Any]:
-        try:
-            async with HubClient(hub_url) as client:
-                return (await client.activate_session(agent_id, session_id)).model_dump(mode="json")
-        except HubError as exc:
-            raise _format_hub_error(exc) from exc
-
-    return mcp
+    return server
 
 
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         prog="agy-mcp",
-        description="Antigravity Persistent Agent Hub stdio MCP bridge",
+        description="Antigravity Persistent Agent Hub stdio MCP bridge (4 domain OP tools)",
     )
     parser.add_argument("--cwd", type=Path, default=None, help="Override default project cwd")
     parser.add_argument("--hub-url", type=str, default=None, help="Daemon HTTP URL")

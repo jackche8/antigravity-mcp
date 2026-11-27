@@ -13,13 +13,10 @@ from typing import Any
 from agy_sdk.catalog import validate_builtin_tools
 from agy_sdk.errors import AgyValidationError
 from agy_sdk.mcp_catalog import (
-    assert_no_self_hub_mcp_servers,
-    discover_mcp_catalog_internal,
-    is_self_hub_mcp_server,
     list_workspace_agy_server_names,
-    resolve_catalog_refs_for_profile,
+    resolve_agent_mcp_mounts,
 )
-from agy_sdk.types import McpCatalogRef, McpCatalogSource, McpServerConfig, McpTransport
+from agy_sdk.types import McpCatalogRef, McpServerConfig, McpTransport
 
 SAFE_AGENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SHADOW_DISABLED_ENTRY: dict[str, Any] = {"command": "/bin/false", "disabled": True}
@@ -130,6 +127,7 @@ class ProfileStore:
         inherit_mcp: bool,
         catalog_refs: Sequence[McpCatalogRef],
         mcp_servers: Sequence[McpServerConfig],
+        disabled_inherited_mcps: Sequence[str] = (),
     ) -> Path:
         """Create/refresh isolated --gemini-dir profile enforcing CASE D_disabled_override."""
         resolved_cwd = cwd.expanduser().resolve()
@@ -142,36 +140,17 @@ class ProfileStore:
 
         validated_tools = validate_builtin_tools(tools)
 
-        # Resolve catalog_refs & reject self-referencing MCP servers FIRST (fail-closed before I/O).
-        resolved_catalog_servers = resolve_catalog_refs_for_profile(
-            catalog_refs, self._global_gemini_dir, resolved_cwd
+        # Single-source 3-layer MCP resolution (fail-closed before any profile writes).
+        plan = resolve_agent_mcp_mounts(
+            self._global_gemini_dir,
+            resolved_cwd,
+            inherit_mcp=inherit_mcp,
+            catalog_refs=catalog_refs,
+            mcp_servers=mcp_servers,
+            disabled_inherited_mcps=disabled_inherited_mcps,
+            strict=True,
         )
-        assert_no_self_hub_mcp_servers(resolved_catalog_servers)
-        assert_no_self_hub_mcp_servers(mcp_servers)
-
-        # Compute effective enabled MCP server map.
-        effective_servers: dict[str, McpServerConfig] = {}
-        if inherit_mcp:
-            discovered = discover_mcp_catalog_internal(self._global_gemini_dir, resolved_cwd)
-            # Load global first, then project_agy so workspace definitions override global,
-            # while skipping self-referencing agy-hub/agy-mcp entries to prevent recursion.
-            for src in (McpCatalogSource.GLOBAL, McpCatalogSource.PROJECT_AGY):
-                for entry in discovered.entries:
-                    if (
-                        entry.source == src
-                        and entry.server.enabled
-                        and not is_self_hub_mcp_server(
-                            entry.server.name, entry.server.command, entry.server.args
-                        )
-                    ):
-                        effective_servers[entry.server.name] = entry.server
-
-        # Explicitly selected catalog_refs are mounted unconditionally even if disabled globally.
-        for srv in resolved_catalog_servers:
-            effective_servers[srv.name] = srv
-        for srv in mcp_servers:
-            if srv.enabled:
-                effective_servers[srv.name] = srv
+        effective_servers = plan.effective_servers
 
         prof_dir = self.profile_dir(agent_id)
         prof_dir.mkdir(parents=True, exist_ok=True)
@@ -212,7 +191,8 @@ class ProfileStore:
             for srv_name, srv_spec in effective_servers.items():
                 mcp_payload[srv_name] = _serialize_mcp_server(srv_spec)
             workspace_agy_names = list_workspace_agy_server_names(resolved_cwd)
-            for ws_name in sorted(workspace_agy_names):
+            shadow_names = workspace_agy_names | set(plan.explicitly_disabled_names)
+            for ws_name in sorted(shadow_names):
                 if ws_name not in effective_servers:
                     mcp_payload[ws_name] = dict(_SHADOW_DISABLED_ENTRY)
 

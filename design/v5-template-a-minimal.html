@@ -1,0 +1,3154 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>v5 Template A · 现有抽屉升维版（最简方案·推荐基准） — Antigravity Agent Hub</title>
+  <style>
+    /* ==========================================================================
+       v5 Template A — Simplest Design / Recommended Baseline
+       「现有抽屉升维版」（零新增抽屉 · 零新增导航项 · 零新增路由）
+       Strictly extends MYAI studio-light (晨雾白 · 松石) tokens from
+       src/agy_hub/web/styles/theme.css and design/v4-template-a-minimal.html.
+
+       ==========================================================================
+       [1] 本模板展示的核心界面变化
+       ==========================================================================
+         1. 工作区顶栏 Meta 行轻入口 (workspace.js:690-696):
+            将原静态文案 `6 内置工具 / 4 MCP` 中的 MCP 部分升维为定高轻入口按钮
+            （如 `MCP 3/4` / `MCP 重连中…` / `MCP 1 异常`），点击直达右侧
+            Inspector 抽屉并聚焦至「已挂载 MCP 服务与连接控制」区块（非重复控制面）。
+         2. 单 Agent MCP 启停与重连 (drawer.js:230-370 Inspector 抽屉升维):
+            合并替代原只读的「已加载目录 MCP」与「自定义 MCP Servers」，统一展示
+            catalog_refs + mcp_servers + inherit_mcp 解析出的全部 MCP：
+            - 逐个停止 / 启动（保留配置不删记录，非乐观更新，等待后端回收旧
+              agy acp 并立刻预热拉起新 agy acp 保留 conversation_id 后更新真值）；
+            - 单 MCP 重连与整 Agent「一键重连全部」；
+            - 运行中保护：Agent 为 running 时，明确提示 409 默认拒绝保护，禁用
+              普通启停/重连按钮，提供显式「打断并重连续跑」(btn-warning-outline)；
+            - 已关闭保护：Agent 为 closed 时，禁用全部 MCP 动作并提示先「重新激活」。
+         3. Inspector 调用片段同步为新 4 工具 OP 模式 (drawer.js:234-245, 335-348):
+            将旧 `agent_send` 片段替换为新 OP 模式（默认展示 `agent(op="send", params={...})`，
+            并支持一键切换查看 `mcp(op="reconnect", params={...})` 片段）。
+         4. 按 MCP 名称批量重连 (drawer_quota.js 运行环境与额度抽屉自然扩展):
+            紧跟「活跃 agy acp 进程」区块新增「按 MCP 名称批量重连」，按 MCP 名称
+            聚合所有挂载该 MCP 的常驻 Agent（明确区分空闲 / 运行中数量）：
+            - 一键「重连空闲 (N)」：安全刷新全部空闲 Agent，运行中 Agent 默认跳过(409)
+              并内联提示；
+            - 显式「打断续跑 (M)」(btn-warning-outline)：显式打断运行中回合、重读
+              磁盘最新 MCP 配置、拉起新 agy acp 并沿原会话续跑。
+
+       ==========================================================================
+       [2] 展示的数据字段（供后续后端接口契约定义）
+       ==========================================================================
+         A. 单 Agent 挂载 MCP 视图 (AgentMcpMount / GET /api/agents/{agent_id}/mcps):
+            - agent_id: string
+            - agent_status: "idle" | "running" | "interrupted" | "error" | "closed"
+            - inherit_mcp: boolean
+            - acp_pid: number | null
+            - conversation_id: string | null
+            - mcps: Array<{
+                name: string,
+                source_kind: "catalog" | "custom" | "inherited",
+                catalog_source?: "global" | "project_agy" | "project_mcp",
+                source_path?: string,
+                transport: "stdio" | "http",
+                command_summary: string,
+                env_keys: string[],
+                header_keys: string[],
+                enabled: boolean,                  // 持久化启停开关（停止保留配置）
+                connection_state: "enabled" | "stopped" | "reconnecting" | "error",
+                connected_at: string | null,       // 最近成功挂载/预热时间戳
+                last_error: { code: string, message: string } | null,
+                can_toggle: boolean,               // 是否允许单条启停（防套娃禁用项为 false）
+                blocked_reason?: string | null
+              }>
+
+         B. 按 MCP 名称批量重连视图 (McpBatchGroup / GET /api/mcps/runtime):
+            - items: Array<{
+                name: string,
+                source_kind: "catalog" | "custom" | "inherited",
+                catalog_source?: "global" | "project_agy" | "project_mcp",
+                transport: "stdio" | "http",
+                command_summary: string,
+                total_agents: number,
+                idle_count: number,
+                running_count: number,
+                closed_count: number,
+                error_count: number,
+                agents: Array<{
+                  agent_id: string,
+                  agent_name: string,
+                  project_id: string,
+                  project_name: string,
+                  status: "idle" | "running" | "interrupted" | "error" | "closed",
+                  enabled: boolean,
+                  connection_state: "enabled" | "stopped" | "reconnecting" | "error",
+                  last_error?: { code: string, message: string } | null
+                }>,
+                last_batch_result?: {
+                  reconnected_ids: string[],
+                  skipped_running_ids: string[],
+                  failed: Array<{ agent_id: string, agent_name: string, code: string, message: string }>
+                } | null
+              }>
+
+       ==========================================================================
+       [3] 触发的用户动作列表（全部非乐观更新，等待后端真值回读）
+       ==========================================================================
+         - 单 Agent 单 MCP 停止:       mcp.stop(agent_id, name, { interrupt: false })
+         - 单 Agent 单 MCP 启动:       mcp.start(agent_id, name, { interrupt: false })
+         - 单 Agent 单 MCP 重连:       mcp.reconnect(agent_id, name, { interrupt: false })
+         - 单 Agent 整机全部重连:      mcp.reconnect(agent_id, null, { interrupt: false })
+         - 单 Agent 运行中打断重连:    mcp.interrupt_reconnect(agent_id, name | null, { interrupt: true })
+         - 按 MCP 名批量重连空闲:      mcp.batch_reconnect_idle(name, { interrupt: false })
+         - 按 MCP 名批量打断重连续跑:  mcp.batch_interrupt_reconnect(name, { interrupt: true })
+         - 刷新 MCP 运行态快照:        mcp.refresh_runtime()
+         - 复用动作:                   复制 OP 调用片段 / 重新激活 Agent / 编辑配置 / 打开对应抽屉
+
+       ==========================================================================
+       [4] 复用的现有界面、组件与文件路径
+       ==========================================================================
+         - src/agy_hub/web/styles/theme.css        (全部色值/字阶/间距/圆角/阴影/抽屉/列表原语)
+         - src/agy_hub/web/ui/workspace.js         (顶栏面包屑与 ws-meta-facts 行 #L600-717)
+         - src/agy_hub/web/ui/drawer.js            (右侧滑出抽屉与 Inspector 视图 #L230-401)
+         - src/agy_hub/web/ui/drawer_quota.js      (运行环境与额度抽屉及活跃 ACP 进程双态动作 #L202-401)
+         - src/agy_hub/web/ui/icons.js             (统一线宽 SVG 图标、STATUS_META、MCP_SOURCE_META)
+         - design/v4-template-a-minimal.html       (v4 已选 MYAI studio-light 基准模板)
+
+       ==========================================================================
+       [5] 设计判据遵守清单 (ui-craft & ui-encapsulation & Decisions #5/#13/#21)
+       ==========================================================================
+         - 零 AI 味：沿用 MYAI 晨雾白·松石色板，零紫蓝渐变、零 emoji 当图标、零卡片套卡片。
+         - 一屏一主按钮：Inspector 仅底部「编辑配置」用 btn-primary；运行环境抽屉仅
+           「检查并更新 (agy update)」用 btn-primary；MCP 动作统一走 btn-outline /
+           btn-ghost / btn-warning-outline。
+         - 双编码状态：颜色 + 图标 + 明确文字（已启用 / 已停用 / 重连中… / 连接失败）。
+         - 零布局抖动：顶栏 MCP 入口定高 22px；MCP 状态徽章固定最小宽 78px；启停/重连
+           按钮槽位固定最小宽；切换四态或展开/收起不推挤周围元素；flex 项均带 min-width:0。
+         - 非乐观更新：点击任何启停/重连按钮均进入显式处理中态，回包后才切换最终态。
+       ========================================================================== */
+    :root {
+      /* MYAI studio-light four-layer neutrals (exact theme.css tokens) */
+      --bg-base: #F4F6F6;
+      --bg-secondary: #F8FAFA;
+      --bg-elevated: #FFFFFF;
+      --bg-surface: #ECEFEF;
+      --bg-primary: #EEF1F1;
+      --bg-hover: #E3E9E9;
+      --bg-active: #DAE2E2;
+      --bg-readonly: #F3F6F6;
+
+      /* Text hierarchy */
+      --text-primary: #131A1C;
+      --text-secondary: #34403F;
+      --text-muted: #556260;
+      --text-disabled: rgba(85, 98, 96, 0.50);
+      --text-on-accent: #FFFFFF;
+
+      /* Borders & focus rings */
+      --border: #D5DCDC;
+      --border-subtle: #E4E9E9;
+      --border-default: #B6C1C1;
+      --border-hover: #C6CFCF;
+      --border-strong: #9AA6A4;
+      --border-focus: #0B8284;
+      --input-bg: #FFFFFF;
+      --input-border: #C9D2D2;
+      --ring-glow: rgba(11, 130, 132, 0.18);
+
+      /* Single primary accent: 松石 Teal */
+      --accent-primary: #0B8284;
+      --accent-primary-hover: #086C6E;
+      --accent-primary-text: #075F61;
+      --accent-primary-bg: #DDF0EF;
+      --accent-primary-border: #A6D4D3;
+
+      /* User prompt bubble: MYAI frosted mist-blue */
+      --user-bg: rgba(201, 216, 236, 0.55);
+      --user-border: rgba(169, 193, 224, 0.72);
+      --user-text: #15304F;
+
+      /* Semantic status colors (always dual-encoded with icon + text) */
+      --status-running: #1D6FB8;
+      --status-running-bg: #E4EFF9;
+      --status-running-border: #AFCBEA;
+      --status-running-text: #175A96;
+
+      --status-success: #1B7F45;
+      --status-success-bg: #E3F2E8;
+      --status-success-border: #AFD6BD;
+      --status-success-text: #176B3B;
+
+      --status-warning: #B56A00;
+      --status-warning-bg: #FBF0DF;
+      --status-warning-border: #EBC98F;
+      --status-warning-hover: #F5E2C3;
+      --status-warning-text: #8A5100;
+
+      --status-danger: #C8372D;
+      --status-danger-bg: #FBE7E5;
+      --status-danger-border: #EDB3AE;
+      --status-danger-hover: #F5D5D2;
+      --status-danger-text: #9E2A22;
+
+      --status-closed: #556260;
+      --status-closed-bg: #E8ECEC;
+      --status-closed-border: #C9D2D2;
+
+      /* Origin & catalog source tags */
+      --origin-mcp-bg: #E4F2F2;
+      --origin-mcp-fg: #075F61;
+      --origin-mcp-border: #B3D9D8;
+      --origin-human-bg: #EEF1F1;
+      --origin-human-fg: #34403F;
+      --origin-human-border: #CFD8D8;
+      --origin-cli-bg: #F1F4F4;
+      --origin-cli-fg: #485654;
+      --origin-cli-border: #D2DBDB;
+
+      /* Code, Markdown & skeleton */
+      --code-bg: #EDF1F1;
+      --code-block-bg: #F6F8F8;
+      --code-block-border: #DFE5E5;
+      --md-code-color: #075F61;
+      --skel-bg: #E6ECEC;
+      --skel-shine: #EFF4F4;
+      --backdrop-scrim: rgba(19, 26, 28, 0.28);
+
+      /* Typography */
+      --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+      --font-mono: "JetBrains Mono", "Noto Sans Mono CJK SC", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+      --fs-10: 10px;
+      --fs-11: 11px;
+      --fs-12: 12px;
+      --fs-125: 12.5px;
+      --fs-13: 13px;
+      --fs-135: 13.5px;
+      --fs-14: 14px;
+      --fs-16: 16px;
+      --fs-20: 20px;
+
+      --lh-tight: 1.25;
+      --lh-snug: 1.4;
+      --lh-body: 1.6;
+
+      /* Spacing rhythm */
+      --sp-4: 4px;
+      --sp-6: 6px;
+      --sp-8: 8px;
+      --sp-12: 12px;
+      --sp-16: 16px;
+      --sp-20: 20px;
+      --sp-24: 24px;
+      --sp-32: 32px;
+
+      /* Shape, elevation, motion */
+      --radius-xs: 4px;
+      --radius-sm: 6px;
+      --radius-base: 8px;
+      --radius-lg: 10px;
+      --radius-pill: 999px;
+
+      --shadow-drawer: -12px 0 32px rgba(19, 26, 28, 0.08);
+      --shadow-popover: 0 8px 24px rgba(19, 26, 28, 0.12);
+
+      --dur-fast: 130ms;
+      --dur-slow: 220ms;
+      --ease-out: cubic-bezier(0.2, 0.7, 0.2, 1);
+
+      --z-rail-backdrop: 30;
+      --z-rail-mobile: 35;
+      --z-drawer: 50;
+
+      --rail-width: 286px;
+      --stream-max: 820px;
+      --preview-bar-h: 40px;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background: var(--bg-base);
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: var(--fs-14);
+      line-height: var(--lh-body);
+      -webkit-font-smoothing: antialiased;
+    }
+
+    button, input, textarea { font: inherit; color: inherit; }
+    button { cursor: pointer; background: transparent; border: none; padding: 0; }
+
+    button:focus-visible,
+    input:focus-visible,
+    textarea:focus-visible,
+    [tabindex]:focus-visible {
+      outline: 2px solid var(--border-focus);
+      outline-offset: 1px;
+    }
+
+    .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+    .truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+
+    /* ==========================================================================
+       Preview-Only State Switcher Toolbar (Not part of production UI)
+       ========================================================================== */
+    .template-preview-bar {
+      min-height: var(--preview-bar-h);
+      background: var(--bg-surface);
+      border-bottom: 1px solid var(--border);
+      padding: var(--sp-6) var(--sp-12);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--sp-8);
+      flex-wrap: wrap;
+      flex-shrink: 0;
+      position: relative;
+      z-index: 60;
+    }
+
+    .preview-brand {
+      display: inline-flex;
+      align-items: center;
+      gap: var(--sp-8);
+      font-size: var(--fs-12);
+      font-weight: 600;
+      color: var(--text-primary);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .preview-badge {
+      padding: 1px 6px;
+      border-radius: var(--radius-xs);
+      background: var(--accent-primary-bg);
+      border: 1px solid var(--accent-primary-border);
+      color: var(--accent-primary-text);
+      font-size: var(--fs-11);
+      font-weight: 600;
+    }
+
+    .preview-only-tag {
+      padding: 1px 6px;
+      border-radius: var(--radius-xs);
+      background: var(--bg-elevated);
+      border: 1px dashed var(--border-default);
+      color: var(--text-muted);
+      font-size: var(--fs-10);
+      font-weight: 500;
+    }
+
+    .preview-controls {
+      display: inline-flex;
+      align-items: center;
+      gap: var(--sp-8);
+      flex-wrap: wrap;
+      min-width: 0;
+    }
+
+    .preview-tabs {
+      display: inline-flex;
+      align-items: center;
+      gap: var(--sp-4);
+      flex-wrap: wrap;
+    }
+
+    .preview-tab {
+      height: 26px;
+      padding: 0 var(--sp-8);
+      border-radius: var(--radius-sm);
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-secondary);
+      font-size: var(--fs-11);
+      font-weight: 500;
+      white-space: nowrap;
+      transition: background-color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+    }
+    .preview-tab:hover { background: var(--bg-hover); color: var(--text-primary); }
+    .preview-tab.active {
+      background: var(--bg-elevated);
+      border-color: var(--accent-primary-border);
+      color: var(--accent-primary-text);
+    }
+
+    .preview-sep {
+      width: 1px;
+      height: 16px;
+      background: var(--border);
+      flex-shrink: 0;
+    }
+
+    /* ==========================================================================
+       2-Pane App Shell (MYAI Studio-Light)
+       ========================================================================== */
+    .page-frame {
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      width: 100%;
+      overflow: hidden;
+    }
+
+    .app-shell {
+      display: flex;
+      flex: 1 1 auto;
+      min-height: 0;
+      width: 100%;
+      overflow: hidden;
+      background: var(--bg-base);
+      position: relative;
+    }
+
+    /* ==========================================================================
+       Left Rail (MYAI .mx-tree + Runtime & Quota Footer)
+       ========================================================================== */
+    .rail {
+      width: var(--rail-width);
+      flex: 0 0 var(--rail-width);
+      background: var(--bg-secondary);
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+    }
+
+    .rail-backdrop {
+      display: none;
+      position: absolute;
+      inset: 0;
+      background: var(--backdrop-scrim);
+      z-index: var(--z-rail-backdrop);
+    }
+    .rail-backdrop.open { display: block; }
+
+    .rail-header {
+      padding: var(--sp-12) var(--sp-12) 10px;
+      display: flex;
+      flex-direction: column;
+      gap: var(--sp-8);
+      border-bottom: 1px solid var(--border-subtle);
+      flex-shrink: 0;
+    }
+
+    .brand-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--sp-6);
+    }
+    .brand-id { display: flex; align-items: center; gap: var(--sp-8); min-width: 0; }
+    .brand-mark {
+      width: 22px;
+      height: 22px;
+      border-radius: 5px;
+      background: var(--accent-primary);
+      color: var(--text-on-accent);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+    .brand-title {
+      font-size: var(--fs-135);
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      color: var(--text-primary);
+    }
+    .brand-actions { display: inline-flex; align-items: center; gap: var(--sp-4); flex-shrink: 0; }
+
+    .hub-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 22px;
+      padding: 0 7px;
+      border-radius: var(--radius-pill);
+      border: 1px solid var(--status-success-border);
+      background: var(--status-success-bg);
+      color: var(--status-success-text);
+      font-size: var(--fs-11);
+      font-weight: 500;
+      flex-shrink: 0;
+    }
+    .hub-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+
+    .search-box { position: relative; display: flex; align-items: center; min-width: 0; }
+    .search-box svg { position: absolute; left: 9px; color: var(--text-muted); pointer-events: none; }
+    .search-box .input-control { padding-left: 29px; }
+
+    .origin-filter-row {
+      display: flex;
+      align-items: center;
+      gap: var(--sp-4);
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+    .origin-filter-row::-webkit-scrollbar { display: none; }
+
+    .filter-pill {
+      height: 24px;
+      padding: 0 var(--sp-8);
+      border-radius: var(--radius-sm);
+      border: 1px solid transparent;
+      color: var(--text-muted);
+      font-size: var(--fs-11);
+      font-weight: 500;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .filter-pill.active {
+      background: var(--accent-primary-bg);
+      color: var(--accent-primary-text);
+      border-color: var(--accent-primary-border);
+      font-weight: 600;
+    }
+
+    .rail-scroll {
+      flex: 1 1 auto;
+      min-height: 0;
+      overflow-y: auto;
+      padding: var(--sp-8) var(--sp-8) var(--sp-12);
+      display: flex;
+      flex-direction: column;
+      gap: var(--sp-8);
+    }
+
+    .project-dropzone {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--sp-8);
+      padding: 7px 10px;
+      border: 1px dashed var(--border-default);
+      border-radius: var(--radius-sm);
+      background: var(--bg-elevated);
+      color: var(--text-secondary);
+      font-size: var(--fs-12);
+      flex-shrink: 0;
+    }
+    .dropzone-left { display: inline-flex; align-items: center; gap: 7px; min-width: 0; }
+    .dropzone-tag { font-size: var(--fs-11); color: var(--accent-primary-text); font-weight: 500; flex-shrink: 0; }
+
+    .mx-tree { display: flex; flex-direction: column; font-size: var(--fs-13); min-width: 0; }
+    .tree-project-node { display: flex; flex-direction: column; margin-top: var(--sp-4); min-width: 0; }
+    .tree-project-node:first-child { margin-top: 0; }
+    .tree-project-row {
+      display: flex;
+      align-items: center;
+      min-height: 32px;
+      padding: 0 10px 0 var(--sp-4);
+      border-radius: var(--radius-sm);
+      background: var(--bg-surface);
+    }
+    .tree-project-row.is-current-project .tree-project-toggle,
+    .tree-project-row.is-current-project .tree-folder-ico { color: var(--accent-primary); }
+    .tree-twisty {
+      width: 20px;
+      height: 22px;
+      flex: 0 0 20px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--text-muted);
+    }
+    .tree-project-toggle {
+      flex: 1 1 auto;
+      min-width: 0;
+      height: 32px;
+      display: flex;
+      align-items: center;
+      gap: var(--sp-6);
+      text-align: left;
+      color: var(--text-primary);
+      font-size: var(--fs-135);
+      font-weight: 600;
+    }
+    .tree-folder-ico {
+      width: 16px;
+      height: 16px;
+      flex: 0 0 16px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--text-muted);
+    }
+    .proj-trail { flex: 0 0 auto; margin-left: var(--sp-6); font-size: var(--fs-11); color: var(--text-muted); }
+    .proj-trail-run { color: var(--status-running-text); font-weight: 600; }
+
+    .tree-children {
+      padding: 2px 0 var(--sp-8) 22px;
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+    }
+    .tree-agent-row {
+      position: relative;
+      display: flex;
+      align-items: center;
+      gap: var(--sp-8);
+      width: 100%;
+      min-height: 28px;
+      padding: 3px 18px 3px var(--sp-6);
+      border-radius: var(--radius-sm);
+      text-align: left;
+      transition: background-color var(--dur-fast) var(--ease-out);
+    }
+    .tree-agent-row:hover { background: var(--bg-hover); }
+    .tree-agent-row.active::before {
+      content: "";
+      position: absolute;
+      right: 5px;
+      top: 50%;
+      width: 6px;
+      height: 6px;
+      margin-top: -3px;
+      border-radius: 50%;
+      background: var(--accent-primary);
+    }
+    .tree-agent-ava {
+      width: 18px;
+      height: 18px;
+      flex: 0 0 18px;
+      border-radius: 50%;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-default);
+      color: var(--text-muted);
+      font-size: var(--fs-10);
+      font-weight: 600;
+    }
+    .tree-agent-name { flex: 1 1 auto; min-width: 0; font-size: var(--fs-125); color: var(--text-secondary); }
+    .tree-agent-row.active .tree-agent-name { color: var(--accent-primary); font-weight: 500; }
+    .tree-agent-row.active .tree-agent-ava {
+      color: var(--accent-primary);
+      border-color: var(--accent-primary-border);
+      background: var(--accent-primary-bg);
+    }
+    .tree-agent-origin {
+      flex: 0 0 auto;
+      font-size: var(--fs-10);
+      line-height: 1;
+      padding: 2px 5px;
+      border-radius: var(--radius-xs);
+      border: 1px solid var(--origin-human-border);
+      background: var(--origin-human-bg);
+      color: var(--origin-human-fg);
+      font-weight: 500;
+    }
+    .tree-agent-origin.mcp {
+      background: var(--origin-mcp-bg);
+      color: var(--origin-mcp-fg);
+      border-color: var(--origin-mcp-border);
+    }
+    .tree-agent-time { flex: 0 0 auto; margin-left: auto; font-size: var(--fs-11); color: var(--text-muted); }
+    .tree-agent-time.is-run { color: var(--status-running); font-weight: 500; }
+    .tree-agent-row.is-running::after {
+      content: "";
+      position: absolute;
+      left: 32px;
+      right: 6px;
+      bottom: 1px;
+      height: 2px;
+      border-radius: 2px;
+      background: linear-gradient(90deg, transparent, var(--status-running), transparent) no-repeat;
+      background-size: 50% 100%;
+      animation: mxSweep 1.8s linear infinite;
+    }
+    @keyframes mxSweep {
+      from { background-position: -50% 0; }
+      to { background-position: 150% 0; }
+    }
+
+    .rail-footer {
+      padding: var(--sp-8) 10px 10px;
+      border-top: 1px solid var(--border-subtle);
+      background: var(--bg-secondary);
+      flex-shrink: 0;
+    }
+
+    .quota-trigger {
+      width: 100%;
+      padding: var(--sp-8) 10px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--bg-elevated);
+      display: flex;
+      flex-direction: column;
+      gap: var(--sp-6);
+      text-align: left;
+      transition: border-color var(--dur-fast) var(--ease-out), background-color var(--dur-fast) var(--ease-out);
+    }
+    .quota-trigger:hover { border-color: var(--border-default); background: var(--bg-base); }
+    .quota-trigger.has-error { border-color: var(--status-danger-border); }
+    .quota-trigger-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--sp-6);
+      font-size: var(--fs-12);
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+    .quota-trigger-title { display: inline-flex; align-items: center; gap: var(--sp-6); min-width: 0; }
+    .quota-trigger-count { font-size: var(--fs-11); color: var(--accent-primary-text); font-weight: 500; flex-shrink: 0; }
+
+    .rail-cli-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--sp-6);
+      min-height: 22px;
+      padding: 2px 0;
+      border-bottom: 1px solid var(--border-subtle);
+      min-width: 0;
+    }
+    .rail-cli-ver {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: var(--fs-11);
+      color: var(--text-secondary);
+      font-weight: 500;
+      min-width: 0;
+    }
+    .rail-cli-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      height: 19px;
+      padding: 0 6px;
+      border-radius: var(--radius-pill);
+      border: 1px solid var(--status-success-border);
+      background: var(--status-success-bg);
+      color: var(--status-success-text);
+      font-size: var(--fs-10);
+      font-weight: 600;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .rail-cli-badge.is-error {
+      background: var(--status-danger-bg);
+      border-color: var(--status-danger-border);
+      color: var(--status-danger-text);
+    }
+    .rail-cli-badge.is-updating {
+      background: var(--status-running-bg);
+      border-color: var(--status-running-border);
+      color: var(--status-running-text);
+    }
+
+    .quota-mini-bars { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--sp-8); }
+    .quota-mini-item { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+    .quota-mini-label { display: flex; justify-content: space-between; font-size: var(--fs-10); color: var(--text-muted); gap: var(--sp-4); }
+    .quota-track { height: 4px; border-radius: var(--radius-pill); background: var(--bg-surface); overflow: hidden; }
+    .quota-bar-lg { height: 6px; border-radius: var(--radius-pill); background: var(--bg-surface); overflow: hidden; }
+    .quota-fill { height: 100%; border-radius: var(--radius-pill); background: var(--accent-primary); }
+    .quota-fill.is-warn { background: var(--status-warning); }
+
+    /* ==========================================================================
+       Shared Controls, Badges & Boxes (Exact theme.css Primitives)
+       ========================================================================== */
+    .input-control {
+      width: 100%;
+      height: 30px;
+      padding: 0 10px;
+      background: var(--input-bg);
+      border: 1px solid var(--input-border);
+      border-radius: var(--radius-sm);
+      color: var(--text-primary);
+      font-size: var(--fs-125);
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      height: 32px;
+      padding: 0 var(--sp-12);
+      border-radius: var(--radius-sm);
+      border: 1px solid transparent;
+      font-size: var(--fs-13);
+      font-weight: 500;
+      white-space: nowrap;
+      flex-shrink: 0;
+      transition: background-color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+    }
+    .btn-sm { height: 28px; padding: 0 10px; font-size: var(--fs-12); }
+    .btn-xs { height: 24px; padding: 0 8px; font-size: var(--fs-11); }
+
+    .btn-primary {
+      background: var(--accent-primary);
+      color: var(--text-on-accent);
+      border-color: var(--accent-primary);
+    }
+    .btn-primary:hover:not(:disabled) {
+      background: var(--accent-primary-hover);
+      border-color: var(--accent-primary-hover);
+    }
+    .btn-outline {
+      background: var(--bg-elevated);
+      color: var(--text-secondary);
+      border-color: var(--border);
+    }
+    .btn-outline:hover:not(:disabled) {
+      background: var(--bg-hover);
+      border-color: var(--border-default);
+      color: var(--text-primary);
+    }
+    .btn-warning-outline {
+      background: var(--status-warning-bg);
+      color: var(--status-warning-text);
+      border-color: var(--status-warning-border);
+      font-weight: 600;
+    }
+    .btn-warning-outline:hover:not(:disabled) {
+      background: var(--status-warning-hover);
+      border-color: var(--status-warning);
+    }
+    .btn-danger-outline {
+      background: var(--status-danger-bg);
+      color: var(--status-danger-text);
+      border-color: var(--status-danger-border);
+      font-weight: 600;
+    }
+    .btn-danger-outline:hover:not(:disabled) {
+      background: var(--status-danger-hover);
+      border-color: var(--status-danger);
+    }
+    .btn-ghost { background: transparent; color: var(--text-secondary); }
+    .btn-ghost:hover:not(:disabled) { background: var(--bg-hover); color: var(--text-primary); }
+    .btn:disabled { opacity: 0.48; cursor: not-allowed; }
+
+    .icon-btn {
+      width: 28px;
+      height: 28px;
+      border-radius: var(--radius-sm);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--text-secondary);
+      flex-shrink: 0;
+      transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+    }
+    .icon-btn:hover { background: var(--bg-hover); color: var(--text-primary); }
+
+    .status-badge {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: var(--sp-4);
+      height: 22px;
+      padding: 0 var(--sp-8);
+      border-radius: var(--radius-pill);
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-surface);
+      color: var(--text-secondary);
+      font-size: var(--fs-11);
+      font-weight: 500;
+      line-height: 1;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .status-badge.running { background: var(--status-running-bg); color: var(--status-running-text); border-color: var(--status-running-border); }
+    .status-badge.idle { background: var(--status-success-bg); color: var(--status-success-text); border-color: var(--status-success-border); }
+    .status-badge.warning { background: var(--status-warning-bg); color: var(--status-warning-text); border-color: var(--status-warning-border); }
+    .status-badge.error { background: var(--status-danger-bg); color: var(--status-danger-text); border-color: var(--status-danger-border); }
+    .status-badge.closed { background: var(--status-closed-bg); color: var(--status-closed); border-color: var(--status-closed-border); }
+
+    /* Fixed minimum width on MCP status badge prevents horizontal jitter across all 4 states */
+    .mcp-state-badge { min-width: 78px; }
+
+    .origin-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: var(--sp-4);
+      height: 22px;
+      padding: 0 7px;
+      border-radius: var(--radius-pill);
+      border: 1px solid var(--origin-human-border);
+      background: var(--origin-human-bg);
+      color: var(--origin-human-fg);
+      font-size: var(--fs-11);
+      font-weight: 500;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .origin-badge.mcp { background: var(--origin-mcp-bg); color: var(--origin-mcp-fg); border-color: var(--origin-mcp-border); }
+
+    .source-tag {
+      display: inline-flex;
+      align-items: center;
+      gap: var(--sp-4);
+      padding: 1px 6px;
+      border-radius: var(--radius-xs);
+      font-size: var(--fs-10);
+      font-weight: 600;
+      background: var(--bg-surface);
+      color: var(--text-secondary);
+      border: 1px solid var(--border-subtle);
+      flex-shrink: 0;
+      line-height: 1.4;
+    }
+    .source-tag.catalog-project_agy {
+      background: var(--accent-primary-bg);
+      color: var(--accent-primary-text);
+      border-color: var(--accent-primary-border);
+    }
+    .source-tag.catalog-project_mcp {
+      background: var(--origin-human-bg);
+      color: var(--text-primary);
+      border-color: var(--border-default);
+    }
+    .source-tag.source-custom {
+      background: var(--bg-elevated);
+      color: var(--text-secondary);
+      border-color: var(--border-default);
+    }
+    .source-tag.source-inherited {
+      background: var(--origin-cli-bg);
+      color: var(--origin-cli-fg);
+      border-color: var(--origin-cli-border);
+    }
+
+    .secret-key-tag {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 1px 5px;
+      border-radius: var(--radius-xs);
+      font-size: var(--fs-10);
+      background: var(--bg-elevated);
+      color: var(--text-secondary);
+      border: 1px dashed var(--border-default);
+      flex-shrink: 0;
+    }
+
+    .pulse-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: currentColor;
+      animation: pulseOpacity 1.4s ease-in-out infinite;
+      flex-shrink: 0;
+    }
+    @keyframes pulseOpacity {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.32; }
+    }
+    @keyframes spinIcon {
+      from { transform: rotate(0deg); }
+      to { transform: rotate(360deg); }
+    }
+    .spin svg { animation: spinIcon 0.9s linear infinite; }
+
+    .field-hint { font-size: var(--fs-11); color: var(--text-muted); font-weight: 400; }
+
+    .inline-error-box {
+      padding: var(--sp-8) 10px;
+      border-radius: var(--radius-sm);
+      background: var(--status-danger-bg);
+      border: 1px solid var(--status-danger-border);
+      color: var(--status-danger-text);
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: var(--sp-8);
+      flex-wrap: wrap;
+    }
+    .inline-error-text {
+      display: flex;
+      align-items: flex-start;
+      gap: var(--sp-6);
+      font-size: var(--fs-12);
+      min-width: 0;
+      flex: 1 1 200px;
+      line-height: var(--lh-snug);
+    }
+    .error-icon-wrap { margin-top: 2px; flex-shrink: 0; }
+    .error-code-label { font-size: var(--fs-11); font-weight: 600; }
+
+    .empty-inline-box {
+      padding: var(--sp-16);
+      border-radius: var(--radius-sm);
+      border: 1px dashed var(--border);
+      background: var(--bg-secondary);
+      text-align: center;
+      font-size: var(--fs-12);
+      color: var(--text-muted);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: var(--sp-8);
+    }
+
+    .skel {
+      background: linear-gradient(90deg, var(--skel-bg) 25%, var(--skel-shine) 50%, var(--skel-bg) 75%);
+      background-size: 200% 100%;
+      animation: skelShimmer 1.4s ease-in-out infinite;
+      border-radius: var(--radius-sm);
+    }
+    @keyframes skelShimmer {
+      0% { background-position: 200% 0; }
+      100% { background-position: -200% 0; }
+    }
+    .skel-mcp-row { height: 64px; width: 100%; }
+
+    /* ==========================================================================
+       Right Workspace (MYAI Breadcrumb + Meta Row with Light MCP Trigger + Stream)
+       ========================================================================== */
+    .workspace {
+      flex: 1 1 auto;
+      min-width: 0;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      background: var(--bg-elevated);
+      position: relative;
+    }
+
+    .ws-topbar {
+      border-bottom: 1px solid var(--border-subtle);
+      background: var(--bg-secondary);
+      padding: var(--sp-8) 18px;
+      display: flex;
+      flex-direction: column;
+      gap: var(--sp-6);
+      flex-shrink: 0;
+    }
+    .ws-topbar-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      min-width: 0;
+    }
+    .ws-topbar-left {
+      display: flex;
+      align-items: center;
+      gap: var(--sp-6);
+      min-width: 0;
+      flex: 1 1 auto;
+    }
+    .ws-topbar-right {
+      display: flex;
+      align-items: center;
+      gap: var(--sp-6);
+      flex-shrink: 0;
+    }
+    .mobile-menu-btn { display: none; }
+
+    .mx-crumbs { display: flex; align-items: center; gap: 3px; min-width: 0; flex: 0 1 auto; font-size: var(--fs-13); }
+    .mx-crumb {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      min-width: 0;
+      height: 26px;
+      padding: 0 7px;
+      border-radius: var(--radius-sm);
+      border: 1px solid transparent;
+      color: var(--text-secondary);
+      font-size: var(--fs-13);
+    }
+    .mx-crumb.is-session {
+      background: var(--bg-elevated);
+      border-color: var(--border);
+      color: var(--text-primary);
+      font-weight: 600;
+    }
+    .mx-crumb-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 180px; }
+    .mx-crumb-sep { color: var(--text-disabled); flex-shrink: 0; }
+    .mx-crumb-ava {
+      width: 17px;
+      height: 17px;
+      border-radius: 50%;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      background: var(--accent-primary-bg);
+      border: 1px solid var(--accent-primary-border);
+      color: var(--accent-primary-text);
+      font-size: var(--fs-10);
+      font-weight: 600;
+      flex-shrink: 0;
+    }
+
+    .ws-meta-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--sp-12);
+      font-size: var(--fs-12);
+      color: var(--text-muted);
+      min-width: 0;
+      min-height: 24px;
+    }
+    .ws-meta-facts { display: flex; align-items: center; gap: var(--sp-8); min-width: 0; overflow: hidden; }
+    .meta-chip { display: inline-flex; align-items: center; gap: var(--sp-4); min-width: 0; max-width: 220px; }
+    .meta-sep { color: var(--border-default); flex-shrink: 0; }
+
+    /* v5 Template A: Light deep-link trigger in meta row -> opens Inspector MCP section */
+    .meta-mcp-link {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      height: 22px;
+      min-width: 102px;
+      padding: 0 7px;
+      border-radius: var(--radius-xs);
+      border: 1px solid var(--border);
+      background: var(--bg-elevated);
+      color: var(--text-secondary);
+      font-size: var(--fs-11);
+      font-weight: 500;
+      white-space: nowrap;
+      flex-shrink: 0;
+      transition: background-color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+    }
+    .meta-mcp-link:hover {
+      background: var(--bg-hover);
+      border-color: var(--border-default);
+      color: var(--text-primary);
+    }
+    .meta-mcp-link.is-reconnecting {
+      background: var(--status-running-bg);
+      border-color: var(--status-running-border);
+      color: var(--status-running-text);
+    }
+    .meta-mcp-link.is-error {
+      background: var(--status-danger-bg);
+      border-color: var(--status-danger-border);
+      color: var(--status-danger-text);
+    }
+
+    .ws-meta-tools { display: flex; align-items: center; gap: var(--sp-8); flex-shrink: 0; }
+    .token-meter { display: inline-flex; align-items: center; gap: var(--sp-6); font-size: var(--fs-11); color: var(--text-secondary); }
+    .meter-track { width: 56px; height: 5px; background: var(--bg-surface); border-radius: var(--radius-pill); overflow: hidden; flex-shrink: 0; }
+    .meter-fill { height: 100%; background: var(--accent-primary); border-radius: var(--radius-pill); }
+
+    .wait-copy-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 24px;
+      max-width: 210px;
+      padding: 0 var(--sp-8);
+      border-radius: var(--radius-xs);
+      border: 1px solid var(--border);
+      background: var(--bg-elevated);
+      color: var(--text-secondary);
+      font-size: var(--fs-11);
+    }
+
+    .closed-banner {
+      padding: 10px var(--sp-24);
+      background: var(--status-closed-bg);
+      border-top: 1px solid var(--border-subtle);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--sp-12);
+      flex-wrap: wrap;
+      flex-shrink: 0;
+    }
+    .closed-banner-text { display: inline-flex; align-items: center; gap: var(--sp-8); font-size: var(--fs-12); color: var(--status-closed); }
+
+    .stream-scroll {
+      flex: 1 1 auto;
+      min-height: 0;
+      overflow-y: auto;
+      padding: var(--sp-20) var(--sp-24) 28px;
+      background: var(--bg-elevated);
+    }
+    .stream-inner { width: 100%; max-width: var(--stream-max); margin: 0 auto; display: flex; flex-direction: column; gap: var(--sp-20); }
+    .turn-block { display: flex; flex-direction: column; gap: var(--sp-12); }
+    .user-msg-wrap { display: flex; flex-direction: column; align-items: flex-end; gap: var(--sp-4); }
+    .user-msg-meta { display: inline-flex; align-items: center; gap: var(--sp-6); font-size: var(--fs-11); color: var(--text-muted); }
+    .user-bubble {
+      max-width: 84%;
+      padding: 10px 14px;
+      border-radius: var(--radius-lg);
+      background: var(--user-bg);
+      border: 1px solid var(--user-border);
+      color: var(--user-text);
+      font-size: var(--fs-14);
+      line-height: var(--lh-body);
+    }
+    .assistant-msg { display: flex; flex-direction: column; gap: 10px; padding-left: 2px; }
+    .assistant-head { display: flex; align-items: center; gap: var(--sp-8); font-size: var(--fs-12); color: var(--text-muted); }
+    .assistant-name { font-weight: 600; color: var(--text-primary); }
+    .assistant-prose { color: var(--text-primary); font-size: var(--fs-14); line-height: var(--lh-body); }
+    .assistant-prose p { margin: 0 0 8px; }
+    .assistant-prose p:last-child { margin-bottom: 0; }
+    .assistant-prose code {
+      font-family: var(--font-mono);
+      font-size: var(--fs-125);
+      background: var(--code-bg);
+      color: var(--md-code-color);
+      padding: 1px 5px;
+      border-radius: var(--radius-xs);
+    }
+
+    .composer-wrap {
+      border-top: 1px solid var(--border-subtle);
+      padding: var(--sp-12) var(--sp-24) var(--sp-16);
+      background: var(--bg-elevated);
+      flex-shrink: 0;
+    }
+    .composer-inner { max-width: var(--stream-max); margin: 0 auto; }
+    .composer-box {
+      border: 1px solid var(--input-border);
+      border-radius: var(--radius-base);
+      background: var(--input-bg);
+      display: flex;
+      flex-direction: column;
+    }
+    .composer-box.is-running { background: var(--bg-secondary); border-color: var(--status-running-border); }
+    .composer-box.is-closed { background: var(--bg-readonly); border-color: var(--border); }
+    .composer-textarea {
+      width: 100%;
+      border: none;
+      resize: none;
+      min-height: 54px;
+      padding: 10px var(--sp-12) var(--sp-6);
+      font-size: var(--fs-14);
+      background: transparent;
+      color: var(--text-primary);
+    }
+    .composer-textarea:focus { outline: none; }
+    .composer-textarea:disabled { color: var(--text-muted); cursor: not-allowed; }
+    .composer-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: var(--sp-6) 10px var(--sp-8);
+    }
+    .composer-foot-left,
+    .composer-foot-right { display: flex; align-items: center; gap: var(--sp-8); min-width: 0; }
+    .composer-ctl-btn,
+    .composer-model-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 28px;
+      padding: 0 var(--sp-8);
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--bg-secondary);
+      color: var(--text-secondary);
+      font-size: var(--fs-12);
+      font-weight: 500;
+      white-space: nowrap;
+    }
+    .composer-model-btn { font-size: var(--fs-11); max-width: 210px; }
+
+    /* ==========================================================================
+       Slide-Over Drawer — Template A
+       Supports BOTH upgraded Inspector & upgraded Runtime/Quota drawers
+       ========================================================================== */
+    .drawer-backdrop {
+      position: absolute;
+      inset: 0;
+      background: var(--backdrop-scrim);
+      z-index: var(--z-drawer);
+      display: none;
+      justify-content: flex-end;
+    }
+    .drawer-backdrop.open { display: flex; }
+
+    .drawer-panel {
+      width: min(520px, 100vw);
+      height: 100%;
+      background: var(--bg-elevated);
+      border-left: 1px solid var(--border);
+      box-shadow: var(--shadow-drawer);
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+    }
+
+    .drawer-header {
+      padding: 14px 18px;
+      border-bottom: 1px solid var(--border-subtle);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--sp-12);
+      flex-shrink: 0;
+    }
+    .drawer-header-text { min-width: 0; flex: 1 1 auto; }
+    .drawer-title { margin: 0; font-size: var(--fs-16); font-weight: 600; color: var(--text-primary); }
+    .drawer-subtitle { margin-top: 2px; font-size: var(--fs-12); color: var(--text-muted); }
+
+    .drawer-body {
+      flex: 1 1 auto;
+      min-height: 0;
+      overflow-y: auto;
+      padding: var(--sp-16) 18px var(--sp-20);
+      display: flex;
+      flex-direction: column;
+      gap: var(--sp-20);
+    }
+
+    .drawer-footer {
+      padding: var(--sp-12) 18px;
+      border-top: 1px solid var(--border-subtle);
+      background: var(--bg-secondary);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--sp-12);
+      flex-shrink: 0;
+    }
+
+    .drawer-section { display: flex; flex-direction: column; gap: var(--sp-8); }
+    .drawer-section-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--sp-8);
+      flex-wrap: wrap;
+    }
+    .drawer-section-title-col { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 auto; }
+    .drawer-section-title { margin: 0; font-size: var(--fs-125); font-weight: 600; color: var(--text-primary); }
+
+    .row-actions { display: flex; align-items: center; gap: var(--sp-8); flex-wrap: wrap; }
+    .stack-col-sm { display: flex; flex-direction: column; gap: var(--sp-8); }
+
+    /* Inspector KV layout (exact theme.css primitives) */
+    .kv-list { display: flex; flex-direction: column; gap: var(--sp-16); }
+    .kv-row { display: flex; flex-direction: column; gap: var(--sp-4); }
+    .kv-key { font-size: var(--fs-12); color: var(--text-muted); }
+    .kv-val { font-size: var(--fs-13); color: var(--text-primary); overflow-wrap: anywhere; }
+    .kv-title-row { display: flex; align-items: center; gap: var(--sp-8); flex-wrap: wrap; }
+    .kv-name { font-size: var(--fs-16); font-weight: 600; color: var(--text-primary); }
+    .kv-origin-pair { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-12); margin-top: var(--sp-4); }
+    .kv-origin-item { display: inline-flex; align-items: center; gap: var(--sp-6); }
+    .tags-wrap { display: flex; flex-wrap: wrap; gap: var(--sp-6); margin-top: var(--sp-4); }
+
+    .trace-body {
+      padding: var(--sp-8) 10px;
+      border: 1px solid var(--code-block-border);
+      border-radius: var(--radius-sm);
+      background: var(--code-block-bg);
+      font-family: var(--font-mono);
+      font-size: var(--fs-11);
+      color: var(--text-secondary);
+      overflow-x: auto;
+    }
+    .trace-body pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.5; }
+    .trace-body-compact { max-height: 88px; overflow-y: auto; }
+
+    /* ==========================================================================
+       v5 MCP Control List Primitives (Single-Agent & Batch-by-Name)
+       Zero nested cards: single bordered .list-box with clean flat rows
+       ========================================================================== */
+    .list-box {
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      overflow: hidden;
+      background: var(--bg-elevated);
+    }
+
+    .mcp-ctrl-row {
+      display: flex;
+      flex-direction: column;
+      gap: var(--sp-6);
+      padding: 10px var(--sp-12);
+      border-bottom: 1px solid var(--border-subtle);
+      background: var(--bg-elevated);
+      transition: background-color var(--dur-fast) var(--ease-out);
+    }
+    .mcp-ctrl-row:last-child { border-bottom: none; }
+    .mcp-ctrl-row:hover { background: var(--bg-secondary); }
+    .mcp-ctrl-row.is-stopped { background: var(--bg-secondary); }
+    .mcp-ctrl-row.is-error-row { background: var(--bg-elevated); }
+
+    .mcp-ctrl-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--sp-8);
+      min-width: 0;
+    }
+
+    .mcp-ctrl-id {
+      display: flex;
+      align-items: center;
+      gap: var(--sp-6);
+      min-width: 0;
+      flex: 1 1 auto;
+    }
+
+    .mcp-ctrl-name {
+      font-size: var(--fs-13);
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+    .mcp-ctrl-row.is-stopped .mcp-ctrl-name { color: var(--text-secondary); }
+
+    .mcp-ctrl-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--sp-8);
+      min-width: 0;
+      min-height: 24px;
+    }
+
+    .mcp-ctrl-meta {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+      flex: 1 1 auto;
+    }
+
+    .mcp-ctrl-cmd {
+      font-size: var(--fs-11);
+      color: var(--text-muted);
+    }
+
+    .mcp-ctrl-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: var(--sp-6);
+      flex-shrink: 0;
+    }
+
+    /* Fixed minimum button widths prevent horizontal jitter across toggle/pending states */
+    .btn-mcp-toggle { min-width: 58px; }
+    .btn-mcp-reconn { min-width: 70px; }
+
+    .mcp-keys-row { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-4); }
+
+    /* Guard / Running Protection / Closed / Notice Strips (Reuses v4 proc-batch-bar style) */
+    .mcp-guard-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--sp-8);
+      flex-wrap: wrap;
+      padding: var(--sp-8) 10px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--status-warning-border);
+      background: var(--status-warning-bg);
+      color: var(--status-warning-text);
+      font-size: var(--fs-12);
+    }
+    .mcp-guard-bar.is-closed {
+      border-color: var(--status-closed-border);
+      background: var(--status-closed-bg);
+      color: var(--status-closed);
+    }
+    .mcp-guard-bar.is-running-progress {
+      border-color: var(--status-running-border);
+      background: var(--status-running-bg);
+      color: var(--status-running-text);
+    }
+    .mcp-guard-text {
+      display: inline-flex;
+      align-items: flex-start;
+      gap: var(--sp-6);
+      font-weight: 500;
+      min-width: 0;
+      flex: 1 1 220px;
+      line-height: var(--lh-snug);
+    }
+    .mcp-guard-text svg { margin-top: 2px; flex-shrink: 0; }
+
+    .proc-notice-line {
+      font-size: var(--fs-11);
+      color: var(--accent-primary-text);
+      padding: 6px 10px;
+      border-radius: var(--radius-sm);
+      background: var(--accent-primary-bg);
+      border: 1px solid var(--accent-primary-border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--sp-8);
+    }
+    .proc-notice-line.is-warn {
+      color: var(--status-warning-text);
+      background: var(--status-warning-bg);
+      border-color: var(--status-warning-border);
+    }
+
+    /* OP Snippet Compact Pill Switcher */
+    .snippet-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--sp-8);
+      flex-wrap: wrap;
+    }
+    .snippet-tabs {
+      display: inline-flex;
+      align-items: center;
+      gap: var(--sp-4);
+    }
+    .snippet-tab {
+      height: 22px;
+      padding: 0 7px;
+      border-radius: var(--radius-xs);
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-secondary);
+      color: var(--text-muted);
+      font-size: var(--fs-11);
+      font-weight: 500;
+    }
+    .snippet-tab:hover { background: var(--bg-hover); color: var(--text-primary); }
+    .snippet-tab.active {
+      background: var(--accent-primary-bg);
+      border-color: var(--accent-primary-border);
+      color: var(--accent-primary-text);
+      font-weight: 600;
+    }
+
+    /* Batch-by-MCP-Name Agents Chip Strip */
+    .batch-agent-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: var(--sp-4);
+      min-width: 0;
+    }
+    .batch-agent-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      max-width: 100%;
+      height: 20px;
+      padding: 0 6px;
+      border-radius: var(--radius-xs);
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-secondary);
+      color: var(--text-secondary);
+      font-size: var(--fs-11);
+      min-width: 0;
+    }
+    .batch-agent-chip.is-running {
+      border-color: var(--status-running-border);
+      background: var(--status-running-bg);
+      color: var(--status-running-text);
+    }
+    .batch-agent-chip.is-error {
+      border-color: var(--status-danger-border);
+      background: var(--status-danger-bg);
+      color: var(--status-danger-text);
+    }
+    .batch-agent-chip.is-closed {
+      border-color: var(--status-closed-border);
+      background: var(--status-closed-bg);
+      color: var(--status-closed);
+    }
+    .chip-dot {
+      width: 5px;
+      height: 5px;
+      border-radius: 50%;
+      background: currentColor;
+      flex-shrink: 0;
+    }
+
+    /* v4 Runtime & Quota Primitives (exact reuse from drawer_quota.js) */
+    .runtime-card {
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: var(--sp-12);
+      background: var(--bg-secondary);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .runtime-card-head { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-8); flex-wrap: wrap; }
+    .runtime-ver-group { display: inline-flex; align-items: center; gap: var(--sp-8); flex-wrap: wrap; }
+    .runtime-ver-value { font-size: var(--fs-16); font-weight: 600; color: var(--text-primary); }
+    .runtime-meta-list { display: flex; flex-direction: column; gap: var(--sp-4); padding-top: var(--sp-6); border-top: 1px solid var(--border-subtle); }
+    .runtime-meta-row { display: flex; align-items: baseline; justify-content: space-between; gap: var(--sp-12); font-size: var(--fs-12); min-width: 0; }
+    .runtime-meta-key { color: var(--text-muted); flex-shrink: 0; }
+    .runtime-meta-val { color: var(--text-secondary); text-align: right; min-width: 0; }
+
+    .list-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      width: 100%;
+      padding: 9px var(--sp-12);
+      border-bottom: 1px solid var(--border-subtle);
+      text-align: left;
+    }
+    .list-row:last-child { border-bottom: none; }
+    .list-row-main { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1 1 auto; }
+    .list-row-title-line { display: flex; align-items: center; gap: var(--sp-6); min-width: 0; flex-wrap: wrap; }
+    .list-row-title { font-size: var(--fs-13); font-weight: 600; color: var(--text-primary); }
+    .list-row-sub { font-size: var(--fs-11); color: var(--text-muted); }
+    .ver-diff-tag {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 6px;
+      border-radius: var(--radius-xs);
+      font-size: var(--fs-10);
+      font-weight: 600;
+      background: var(--status-success-bg);
+      border: 1px solid var(--status-success-border);
+      color: var(--status-success-text);
+    }
+    .proc-ok-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-size: var(--fs-11);
+      color: var(--status-success-text);
+      font-weight: 500;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .quota-card {
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: var(--sp-12);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      background: var(--bg-secondary);
+    }
+    .quota-card-head { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-8); }
+    .quota-row { display: flex; flex-direction: column; gap: 5px; }
+    .quota-row-head { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-8); font-size: var(--fs-12); color: var(--text-secondary); }
+    .quota-pct { font-weight: 600; color: var(--text-primary); }
+
+    .runtime-progress-track {
+      height: 4px;
+      width: 100%;
+      border-radius: var(--radius-pill);
+      background: var(--bg-elevated);
+      overflow: hidden;
+    }
+    .runtime-progress-bar {
+      width: 42%;
+      height: 100%;
+      border-radius: var(--radius-pill);
+      background: var(--status-running);
+      animation: indeterminateBar 1.3s ease-in-out infinite;
+    }
+    @keyframes indeterminateBar {
+      0% { transform: translateX(-100%); }
+      100% { transform: translateX(260%); }
+    }
+
+    /* Responsive 375px safe */
+    @media (max-width: 900px) {
+      .rail {
+        position: absolute;
+        top: 0;
+        left: 0;
+        bottom: 0;
+        z-index: var(--z-rail-mobile);
+        transform: translateX(-100%);
+        transition: transform var(--dur-slow) var(--ease-out);
+        box-shadow: var(--shadow-popover);
+      }
+      .rail.mobile-open { transform: translateX(0); }
+      .mobile-menu-btn { display: inline-flex; }
+      .ws-topbar { padding: var(--sp-8) var(--sp-12); }
+      .stream-scroll { padding: var(--sp-16) var(--sp-12) var(--sp-20); }
+      .composer-wrap { padding: 10px var(--sp-12) var(--sp-12); }
+      .mx-crumb-label { max-width: 96px; }
+      .ws-meta-row { flex-wrap: wrap; gap: var(--sp-6); }
+      .wait-copy-btn { max-width: 150px; }
+    }
+
+    @media (max-width: 560px) {
+      .mx-crumb:not(.is-session),
+      .mx-crumb-sep,
+      .ws-topbar-right .origin-badge { display: none; }
+      .drawer-header,
+      .drawer-body,
+      .drawer-footer { padding-left: var(--sp-12); padding-right: var(--sp-12); }
+      .mcp-ctrl-foot { flex-wrap: wrap; }
+      .mcp-ctrl-actions { width: 100%; justify-content: flex-end; }
+      .list-row { flex-wrap: wrap; align-items: flex-start; }
+    }
+  </style>
+</head>
+<body>
+  <div class="page-frame">
+    <!-- Preview-Only State Switcher Toolbar (Not part of production UI) -->
+    <div class="template-preview-bar" role="region" aria-label="仅预览状态切换工具条">
+      <div class="preview-brand">
+        <span class="preview-badge">方案 A · 最简基准</span>
+        <span>v5 现有抽屉升维版</span>
+        <span class="preview-only-tag">仅预览工具条 · 非正式 UI</span>
+      </div>
+      <div class="preview-controls">
+        <div id="previewDrawerTabs" class="preview-tabs" role="tablist" aria-label="抽屉视图切换"></div>
+        <span class="preview-sep" aria-hidden="true"></span>
+        <div id="previewStateTabs" class="preview-tabs" role="tablist" aria-label="四态与保护态演示切换"></div>
+      </div>
+    </div>
+
+    <div class="app-shell">
+      <div id="railBackdrop" class="rail-backdrop" aria-hidden="true"></div>
+
+      <!-- Left Rail (MYAI .mx-tree + Single Runtime/Quota/Batch-MCP Entry) -->
+      <aside id="rail" class="rail" aria-label="项目与 Agent 树">
+        <div class="rail-header">
+          <div class="brand-row">
+            <div class="brand-id">
+              <span class="brand-mark" aria-hidden="true">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+              </span>
+              <span class="brand-title truncate">Antigravity Hub</span>
+            </div>
+            <div class="brand-actions">
+              <span class="hub-pill mono"><span class="hub-dot"></span><span>4319</span></span>
+              <button class="btn btn-ghost btn-xs" type="button">帮助</button>
+              <button class="btn btn-outline btn-xs" type="button">预设</button>
+            </div>
+          </div>
+
+          <div class="search-box">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+            <input class="input-control" type="search" placeholder="搜索项目、Agent 或模型…" aria-label="搜索项目或 Agent" readonly />
+          </div>
+
+          <div class="origin-filter-row" role="group" aria-label="按来源筛选">
+            <button class="filter-pill active" type="button">全部</button>
+            <button class="filter-pill" type="button">MCP调用</button>
+            <button class="filter-pill" type="button">人工</button>
+            <button class="filter-pill" type="button">CLI</button>
+          </div>
+        </div>
+
+        <div class="rail-scroll">
+          <div class="project-dropzone" role="button" tabindex="0">
+            <span class="dropzone-left truncate">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/><line x1="12" y1="11" x2="12" y2="17"/><line x1="9" y1="14" x2="15" y2="14"/></svg>
+              <span class="truncate">拖入目录或点击添加项目</span>
+            </span>
+            <span class="dropzone-tag">+ 添加项目</span>
+          </div>
+
+          <div id="projectTree" class="mx-tree" role="tree" aria-label="项目与 Agent 目录树"></div>
+        </div>
+
+        <!-- Existing Left-Rail Footer Trigger (Single entry into「运行环境与额度」drawer incl. Batch MCP) -->
+        <div id="railFooter" class="rail-footer"></div>
+      </aside>
+
+      <!-- Right Workspace -->
+      <main class="workspace">
+        <header id="wsTopbar" class="ws-topbar"></header>
+
+        <section class="stream-scroll" aria-label="实时对话流">
+          <div class="stream-inner">
+            <div class="turn-block">
+              <div class="user-msg-wrap">
+                <div class="user-msg-meta">
+                  <span class="mono">14:32:08</span>
+                  <span class="origin-badge">人工</span>
+                </div>
+                <div class="user-bubble">刚刚更新了本地 <code>ppwiki</code> MCP 的代码，帮我重连加载最新工具列表，同时保留当前会话上下文。</div>
+              </div>
+              <div class="assistant-msg">
+                <div class="assistant-head">
+                  <span class="assistant-name">架构助手</span>
+                  <span class="mono">gemini-4-neon-xhigh · 1.8s</span>
+                </div>
+                <div class="assistant-prose">
+                  <p>可以直接点击顶栏 Meta 区的 <code>MCP</code> 入口或右上角「配置」，在右侧抽屉里单独重连 <code>ppwiki</code> 或一键重连全部已启用 MCP；重连会自动重读磁盘配置、回收旧 <code>agy acp</code> 并立刻预热拉起新进程，保留当前 <code>conversation_id</code> 历史。</p>
+                  <p>如果希望把 <code>ppwiki</code> 的更新一次性同步给所有挂载它的常驻 Agent，打开左下角「运行环境与额度」抽屉，在「按 MCP 名称批量重连」中点 <code>重连空闲</code> 即可（运行中的 Agent 默认受 409 保护，不误杀）。</p>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <div id="closedBannerSlot"></div>
+        <footer id="composerSlot" class="composer-wrap"></footer>
+      </main>
+
+      <!-- Existing Right Slide-Over Drawer (Serves Inspector OR Runtime & Quota) -->
+      <div id="drawerBackdrop" class="drawer-backdrop open" aria-hidden="false">
+        <section class="drawer-panel" role="dialog" aria-modal="true" aria-labelledby="drawerTitle">
+          <header class="drawer-header">
+            <div class="drawer-header-text">
+              <h2 id="drawerTitle" class="drawer-title truncate"></h2>
+              <div id="drawerSubtitle" class="drawer-subtitle truncate"></div>
+            </div>
+            <button id="btnCloseDrawer" class="icon-btn" type="button" aria-label="关闭抽屉">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+            </button>
+          </header>
+          <div id="drawerBody" class="drawer-body"></div>
+          <footer id="drawerFooter" class="drawer-footer"></footer>
+        </section>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      'use strict';
+
+      const ICONS = {
+        folder: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>',
+        folderOpen: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2v1H3"/><path d="M3 10h19l-2 9H4z"/></svg>',
+        chevronDown: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>',
+        terminal: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>',
+        barChart: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>',
+        refresh: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>',
+        check: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>',
+        alert: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>',
+        power: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/></svg>',
+        fastForward: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 19 22 12 13 5 13 19"/><polygon points="2 19 11 12 2 5 2 19"/></svg>',
+        plug: '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8z"/></svg>',
+        sliders: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>',
+        copy: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>',
+        lock: '<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>',
+        clone: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>',
+        trash: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>',
+        stop: '<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>',
+        send: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>',
+        plus: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>',
+        menu: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="18" x2="21" y2="18"/></svg>',
+      };
+
+      const DRAWER_TABS = [
+        { id: 'inspector', label: '抽屉：Agent 配置 (单 Agent MCP)' },
+        { id: 'quota', label: '抽屉：运行环境与额度 (按 MCP 批量)' },
+        { id: 'closed', label: '收起抽屉' },
+      ];
+
+      const STATE_TABS = [
+        { id: 'normal', label: '正常空闲' },
+        { id: 'loading', label: '重连中 / 加载' },
+        { id: 'running', label: '运行中保护' },
+        { id: 'error', label: '重连失败' },
+        { id: 'empty', label: '无 MCP 空态' },
+        { id: 'agent_closed', label: 'Agent 已关闭' },
+      ];
+
+      function esc(str) {
+        return String(str ?? '')
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;');
+      }
+
+      function nowShort() {
+        const d = new Date();
+        return [d.getHours(), d.getMinutes(), d.getSeconds()].map((n) => String(n).padStart(2, '0')).join(':');
+      }
+
+      function buildScenario(scenarioId) {
+        const baseMcps = [
+          {
+            name: 'ppwiki',
+            source_kind: 'catalog',
+            catalog_source: 'project_agy',
+            source_path: '.gemini/settings.json',
+            transport: 'stdio',
+            command_summary: 'uvx --from /home/spp/ppwiki ppwiki-mcp',
+            env_keys: [],
+            header_keys: [],
+            enabled: true,
+            connection_state: 'enabled',
+            connected_at: '14:26:12',
+            last_error: null,
+            can_toggle: true,
+          },
+          {
+            name: 'codegraph',
+            source_kind: 'catalog',
+            catalog_source: 'global',
+            source_path: '~/.gemini/config/mcp_config.json',
+            transport: 'stdio',
+            command_summary: 'node /opt/mcp/codegraph/dist/index.js --watch',
+            env_keys: [],
+            header_keys: [],
+            enabled: true,
+            connection_state: 'enabled',
+            connected_at: '14:26:12',
+            last_error: null,
+            can_toggle: true,
+          },
+          {
+            name: 'enterprise-knowledge-graph-indexer-mcp',
+            source_kind: 'custom',
+            transport: 'http',
+            command_summary: 'https://mcp.internal.local/v2/knowledge-graph/sse',
+            env_keys: [],
+            header_keys: ['Authorization'],
+            enabled: false,
+            connection_state: 'stopped',
+            connected_at: null,
+            last_error: null,
+            can_toggle: true,
+          },
+          {
+            name: 'filesystem-local',
+            source_kind: 'inherited',
+            transport: 'stdio',
+            command_summary: 'npx -y @modelcontextprotocol/server-filesystem /home/spp/桌面/antigravity-mcp',
+            env_keys: ['FS_ALLOW_ROOT'],
+            header_keys: [],
+            enabled: true,
+            connection_state: 'enabled',
+            connected_at: '14:26:12',
+            last_error: null,
+            can_toggle: true,
+          },
+        ];
+
+        const baseBatch = [
+          {
+            name: 'ppwiki',
+            source_kind: 'catalog',
+            catalog_source: 'project_agy',
+            transport: 'stdio',
+            command_summary: 'uvx --from /home/spp/ppwiki ppwiki-mcp',
+            agents: [
+              { agent_id: 'agt_arch01', agent_name: '架构助手', project_name: 'antigravity-mcp', status: 'idle', enabled: true, connection_state: 'enabled' },
+              { agent_id: 'agt_rev03', agent_name: '代码审查员', project_name: 'antigravity-mcp', status: 'idle', enabled: true, connection_state: 'enabled' },
+              { agent_id: 'agt_code02', agent_name: '前端与门禁联调测试执行器', project_name: 'antigravity-mcp', status: 'running', enabled: true, connection_state: 'enabled' },
+            ],
+            last_batch_result: null,
+          },
+          {
+            name: 'codegraph',
+            source_kind: 'catalog',
+            catalog_source: 'global',
+            transport: 'stdio',
+            command_summary: 'node /opt/mcp/codegraph/dist/index.js --watch',
+            agents: [
+              { agent_id: 'agt_arch01', agent_name: '架构助手', project_name: 'antigravity-mcp', status: 'idle', enabled: true, connection_state: 'enabled' },
+              { agent_id: 'agt_etl04', agent_name: '数据管道巡检', project_name: 'analytics-worker', status: 'idle', enabled: true, connection_state: 'enabled' },
+            ],
+            last_batch_result: null,
+          },
+          {
+            name: 'enterprise-knowledge-graph-indexer-mcp',
+            source_kind: 'custom',
+            transport: 'http',
+            command_summary: 'https://mcp.internal.local/v2/knowledge-graph/sse',
+            agents: [
+              { agent_id: 'agt_code02', agent_name: '前端与门禁联调测试执行器', project_name: 'antigravity-mcp', status: 'running', enabled: true, connection_state: 'enabled' },
+            ],
+            last_batch_result: null,
+          },
+        ];
+
+        if (scenarioId === 'loading') {
+          baseMcps[0].connection_state = 'reconnecting';
+          return {
+            agentStatus: 'idle',
+            acpPid: 51042,
+            inheritMcp: true,
+            mcps: baseMcps,
+            batchGroups: baseBatch,
+            initialLoading: false,
+            pendingSingleNames: new Set(['ppwiki']),
+            pendingWholeAgent: false,
+            pendingBatchKey: 'ppwiki::idle',
+            singleNotice: '正在回收旧 agy acp (PID 51042) 并重读磁盘配置预热新进程…',
+            batchNotice: '正在重连挂载 ppwiki 的 2 个空闲 Agent，请等待后端返回真值…',
+          };
+        }
+
+        if (scenarioId === 'running') {
+          baseBatch[0].agents[0].status = 'running';
+          baseBatch[0].last_batch_result = {
+            reconnected_ids: ['agt_rev03'],
+            skipped_running_ids: ['agt_arch01', 'agt_code02'],
+            failed: [],
+          };
+          return {
+            agentStatus: 'running',
+            acpPid: 51042,
+            inheritMcp: true,
+            mcps: baseMcps,
+            batchGroups: baseBatch,
+            initialLoading: false,
+            pendingSingleNames: new Set(),
+            pendingWholeAgent: false,
+            pendingBatchKey: null,
+            singleNotice: '',
+            batchNotice: '',
+          };
+        }
+
+        if (scenarioId === 'error') {
+          baseMcps[0].connection_state = 'error';
+          baseMcps[0].last_error = {
+            code: 'MCP_RECONNECT_FAILED',
+            message: '重读 .gemini/settings.json 后拉起 ppwiki 握手超时 (10s)：exit code 1（ModuleNotFoundError）。已保留原对话 conv_8a2f。',
+          };
+          baseBatch[0].agents[1].connection_state = 'error';
+          baseBatch[0].last_batch_result = {
+            reconnected_ids: ['agt_arch01'],
+            skipped_running_ids: ['agt_code02'],
+            failed: [
+              {
+                agent_id: 'agt_rev03',
+                agent_name: '代码审查员',
+                code: 'MCP_RECONNECT_FAILED',
+                message: '启动 ppwiki 子进程握手超时 (10s)，请检查本地脚本后重试。',
+              },
+            ],
+          };
+          return {
+            agentStatus: 'idle',
+            acpPid: 51042,
+            inheritMcp: true,
+            mcps: baseMcps,
+            batchGroups: baseBatch,
+            initialLoading: false,
+            pendingSingleNames: new Set(),
+            pendingWholeAgent: false,
+            pendingBatchKey: null,
+            singleNotice: '',
+            batchNotice: '',
+          };
+        }
+
+        if (scenarioId === 'empty') {
+          return {
+            agentStatus: 'idle',
+            acpPid: 51042,
+            inheritMcp: false,
+            mcps: [],
+            batchGroups: [],
+            initialLoading: false,
+            pendingSingleNames: new Set(),
+            pendingWholeAgent: false,
+            pendingBatchKey: null,
+            singleNotice: '',
+            batchNotice: '',
+          };
+        }
+
+        if (scenarioId === 'agent_closed') {
+          baseBatch[0].agents[0].status = 'closed';
+          return {
+            agentStatus: 'closed',
+            acpPid: null,
+            inheritMcp: true,
+            mcps: baseMcps,
+            batchGroups: baseBatch,
+            initialLoading: false,
+            pendingSingleNames: new Set(),
+            pendingWholeAgent: false,
+            pendingBatchKey: null,
+            singleNotice: '',
+            batchNotice: '',
+          };
+        }
+
+        return {
+          agentStatus: 'idle',
+          acpPid: 51042,
+          inheritMcp: true,
+          mcps: baseMcps,
+          batchGroups: baseBatch,
+          initialLoading: false,
+          pendingSingleNames: new Set(),
+          pendingWholeAgent: false,
+          pendingBatchKey: null,
+          singleNotice: '',
+          batchNotice: '',
+        };
+      }
+
+      const state = {
+        drawerView: 'inspector', // 'inspector' | 'quota' | 'closed'
+        scenarioId: 'normal',
+        snippetTab: 'send', // 'send' | 'reconnect'
+        copiedSnippet: false,
+        ...buildScenario('normal'),
+      };
+
+      const SOURCE_LABELS = {
+        project_agy: { cls: 'catalog-project_agy', text: '项目(AGY)' },
+        project_mcp: { cls: 'catalog-project_mcp', text: '项目(.mcp)' },
+        global: { cls: '', text: '全局' },
+      };
+
+      function renderSourceTag(item) {
+        if (item.source_kind === 'catalog') {
+          const meta = SOURCE_LABELS[item.catalog_source] || { cls: '', text: item.catalog_source || '目录' };
+          return `<span class="source-tag ${meta.cls}">${esc(meta.text)}</span>`;
+        }
+        if (item.source_kind === 'custom') {
+          return '<span class="source-tag source-custom">自定义</span>';
+        }
+        return '<span class="source-tag source-inherited">继承</span>';
+      }
+
+      function renderAgentStatusBadge(status) {
+        if (status === 'running') {
+          return '<span class="status-badge running"><span class="pulse-dot"></span><span>运行中</span></span>';
+        }
+        if (status === 'closed') {
+          return `<span class="status-badge closed">${ICONS.power}<span>已关闭</span></span>`;
+        }
+        return `<span class="status-badge idle">${ICONS.check}<span>空闲</span></span>`;
+      }
+
+      function renderMcpStateBadge(mcp, isPending) {
+        if (isPending || mcp.connection_state === 'reconnecting') {
+          return '<span class="status-badge running mcp-state-badge"><span class="pulse-dot"></span><span>重连中…</span></span>';
+        }
+        if (mcp.connection_state === 'error') {
+          return `<span class="status-badge error mcp-state-badge">${ICONS.alert}<span>连接失败</span></span>`;
+        }
+        if (!mcp.enabled || mcp.connection_state === 'stopped') {
+          return `<span class="status-badge closed mcp-state-badge">${ICONS.power}<span>已停用</span></span>`;
+        }
+        return `<span class="status-badge idle mcp-state-badge">${ICONS.check}<span>已启用</span></span>`;
+      }
+
+      function renderPreviewBar() {
+        document.getElementById('previewDrawerTabs').innerHTML = DRAWER_TABS.map(
+          (t) => `<button class="preview-tab ${state.drawerView === t.id ? 'active' : ''}" type="button" role="tab" aria-selected="${state.drawerView === t.id}" data-set-drawer="${t.id}">${esc(t.label)}</button>`,
+        ).join('');
+
+        document.getElementById('previewStateTabs').innerHTML = STATE_TABS.map(
+          (t) => `<button class="preview-tab ${state.scenarioId === t.id ? 'active' : ''}" type="button" role="tab" aria-selected="${state.scenarioId === t.id}" data-set-scenario="${t.id}">${esc(t.label)}</button>`,
+        ).join('');
+      }
+
+      function renderProjectTree() {
+        const projects = [
+          {
+            name: 'antigravity-mcp',
+            current: true,
+            agents: [
+              { id: 'agt_arch01', name: '架构助手', origin: 'mcp', status: state.agentStatus, time: state.agentStatus === 'running' ? '00:42' : state.agentStatus === 'closed' ? '关闭' : '2m', active: true },
+              { id: 'agt_code02', name: '前端与门禁联调测试执行器', origin: 'human', status: 'running', time: '01:14', active: false },
+              { id: 'agt_rev03', name: '代码审查员', origin: 'mcp', status: 'idle', time: '8m', active: false },
+            ],
+          },
+          {
+            name: 'analytics-worker',
+            current: false,
+            agents: [
+              { id: 'agt_etl04', name: '数据管道巡检', origin: 'cli', status: 'idle', time: '31m', active: false },
+            ],
+          },
+        ];
+
+        document.getElementById('projectTree').innerHTML = projects
+          .map((proj) => {
+            const runCount = proj.agents.filter((a) => a.status === 'running').length;
+            return `
+              <div class="tree-project-node">
+                <div class="tree-project-row ${proj.current ? 'is-current-project' : ''}">
+                  <span class="tree-twisty">${ICONS.chevronDown}</span>
+                  <span class="tree-project-toggle">
+                    <span class="tree-folder-ico">${proj.current ? ICONS.folderOpen : ICONS.folder}</span>
+                    <span class="truncate">${esc(proj.name)}</span>
+                  </span>
+                  <span class="proj-trail mono">${runCount > 0 ? `<span class="proj-trail-run">${runCount} 在跑</span>` : proj.agents.length}</span>
+                </div>
+                <div class="tree-children">
+                  ${proj.agents
+                    .map(
+                      (a) => `
+                        <div class="tree-agent-row ${a.active ? 'active' : ''} ${a.status === 'running' ? 'is-running' : ''}">
+                          <span class="tree-agent-ava">${esc(a.name.slice(0, 1))}</span>
+                          <span class="tree-agent-name truncate">${esc(a.name)}</span>
+                          <span class="tree-agent-origin ${a.origin === 'mcp' ? 'mcp' : ''}">${a.origin === 'mcp' ? 'MCP' : a.origin === 'cli' ? 'CLI' : '人工'}</span>
+                          <span class="tree-agent-time mono ${a.status === 'running' ? 'is-run' : ''}">${esc(a.time)}</span>
+                        </div>
+                      `,
+                    )
+                    .join('')}
+                </div>
+              </div>
+            `;
+          })
+          .join('');
+      }
+
+      function renderRailFooter() {
+        const hasBatchErr = state.batchGroups.some((g) => (g.last_batch_result?.failed || []).length > 0);
+        const hasBatchBusy = Boolean(state.pendingBatchKey);
+        const badgeCls = hasBatchBusy ? 'is-updating' : hasBatchErr ? 'is-error' : '';
+        const badgeIcon = hasBatchBusy ? '<span class="pulse-dot"></span>' : hasBatchErr ? ICONS.alert : ICONS.check;
+        const badgeText = hasBatchBusy ? 'MCP 重连中' : hasBatchErr ? 'MCP 异常' : '已最新';
+
+        document.getElementById('railFooter').innerHTML = `
+          <button class="quota-trigger ${hasBatchErr ? 'has-error' : ''}" data-open-drawer="quota" type="button" aria-label="打开运行环境与额度抽屉（含按 MCP 名称批量重连）">
+            <div class="quota-trigger-top">
+              <span class="quota-trigger-title truncate">${ICONS.barChart}<span class="truncate">运行环境与额度</span></span>
+              <span class="quota-trigger-count mono">${state.batchGroups.length} MCP · 27 模型 ›</span>
+            </div>
+            <div class="rail-cli-row">
+              <span class="rail-cli-ver mono truncate">${ICONS.terminal}<span class="truncate">agy v1.5.17</span></span>
+              <span class="rail-cli-badge ${badgeCls}">${badgeIcon}<span>${esc(badgeText)}</span></span>
+            </div>
+            <div class="quota-mini-bars">
+              <div class="quota-mini-item">
+                <div class="quota-mini-label"><span class="truncate">Gemini 5h</span><span class="mono">84%</span></div>
+                <div class="quota-track"><div class="quota-fill" style="width:84%"></div></div>
+              </div>
+              <div class="quota-mini-item">
+                <div class="quota-mini-label"><span class="truncate">Claude 5h</span><span class="mono">32%</span></div>
+                <div class="quota-track"><div class="quota-fill is-warn" style="width:32%"></div></div>
+              </div>
+            </div>
+          </button>
+        `;
+      }
+
+      function renderTopbar() {
+        const total = state.mcps.length;
+        const enabledCount = state.mcps.filter((m) => m.enabled).length;
+        const errCount = state.mcps.filter((m) => m.connection_state === 'error').length;
+        const busy = state.pendingWholeAgent || state.pendingSingleNames.size > 0 || state.mcps.some((m) => m.connection_state === 'reconnecting');
+
+        let mcpLinkCls = '';
+        let mcpLinkIcon = ICONS.plug;
+        let mcpLinkLabel = total === 0 ? '0 MCP' : `MCP ${enabledCount}/${total}`;
+        if (busy) {
+          mcpLinkCls = 'is-reconnecting';
+          mcpLinkIcon = '<span class="pulse-dot"></span>';
+          mcpLinkLabel = 'MCP 重连中…';
+        } else if (errCount > 0) {
+          mcpLinkCls = 'is-error';
+          mcpLinkIcon = ICONS.alert;
+          mcpLinkLabel = `MCP ${errCount} 异常`;
+        }
+
+        document.getElementById('wsTopbar').innerHTML = `
+          <div class="ws-topbar-row">
+            <div class="ws-topbar-left">
+              <button class="icon-btn mobile-menu-btn" data-action="toggle-rail" type="button" aria-label="展开项目树">${ICONS.menu}</button>
+              <nav class="mx-crumbs" aria-label="当前位置">
+                <span class="mx-crumb">
+                  <span class="tree-folder-ico" aria-hidden="true">${ICONS.folder}</span>
+                  <span class="mx-crumb-label">antigravity-mcp</span>
+                </span>
+                <span class="mx-crumb-sep" aria-hidden="true">›</span>
+                <button class="mx-crumb" type="button" data-open-drawer="inspector" title="查看 Agent 配置与 MCP">
+                  <span class="mx-crumb-ava" aria-hidden="true">架</span>
+                  <span class="mx-crumb-label">架构助手</span>
+                </button>
+                <span class="mx-crumb-sep" aria-hidden="true">›</span>
+                <span class="mx-crumb is-session">
+                  <span class="mx-crumb-label">MCP 启停重连与 OP 模式重构</span>
+                  ${ICONS.chevronDown}
+                </span>
+              </nav>
+              <button class="btn btn-outline btn-xs" type="button" ${state.agentStatus === 'running' || state.agentStatus === 'closed' ? 'disabled' : ''}>
+                ${ICONS.plus}<span>新对话</span>
+              </button>
+            </div>
+            <div class="ws-topbar-right">
+              ${renderAgentStatusBadge(state.agentStatus)}
+              <span class="origin-badge mcp">${ICONS.plug}<span>MCP调用</span></span>
+              <button class="btn btn-outline btn-xs" data-open-drawer="inspector" type="button" title="打开 Agent 配置与 MCP 控制">
+                ${ICONS.sliders}<span>配置</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="ws-meta-row">
+            <div class="ws-meta-facts">
+              <span class="meta-chip mono truncate">gemini-4-neon-xhigh</span>
+              <span class="meta-sep" aria-hidden="true">·</span>
+              <span class="meta-chip mono truncate">/home/spp/桌面/antigravity-mcp</span>
+              <span class="meta-sep" aria-hidden="true">·</span>
+              <span class="meta-chip truncate">6 内置工具</span>
+              <span class="meta-sep" aria-hidden="true">·</span>
+              <button class="meta-mcp-link mono ${mcpLinkCls}" data-open-drawer="inspector" type="button" title="直达当前 Agent 的 MCP 启停与重连控制">
+                ${mcpLinkIcon}
+                <span>${esc(mcpLinkLabel)}</span>
+              </button>
+            </div>
+            <div class="ws-meta-tools">
+              <div class="token-meter mono" title="当前上下文用量：64.2k / 1.0M">
+                <div class="meter-track"><div class="meter-fill" style="width: 6.4%"></div></div>
+                <span>64.2k / 1.0M</span>
+              </div>
+              <button class="wait-copy-btn mono" type="button" title="复制阻塞等待命令">
+                ${ICONS.copy}<span class="truncate">agy-agent wait agt_arch01</span>
+              </button>
+            </div>
+          </div>
+        `;
+      }
+
+      function renderClosedAndComposer() {
+        const isRunning = state.agentStatus === 'running';
+        const isClosed = state.agentStatus === 'closed';
+
+        document.getElementById('closedBannerSlot').innerHTML = isClosed
+          ? `
+            <div class="closed-banner" role="status">
+              <span class="closed-banner-text">${ICONS.power}<span>该 Agent 已关闭（直接发送消息或操作 MCP 会返回 409 AGENT_CLOSED）。重新激活后可继续操作。</span></span>
+              <button class="btn btn-outline btn-sm" data-action="reopen-agent" type="button">${ICONS.refresh}<span>重新激活 Agent</span></button>
+            </div>
+          `
+          : '';
+
+        document.getElementById('composerSlot').innerHTML = `
+          <div class="composer-inner">
+            <div class="composer-box ${isRunning ? 'is-running' : isClosed ? 'is-closed' : ''}">
+              <textarea
+                class="composer-textarea"
+                rows="2"
+                ${isRunning || isClosed ? 'disabled' : ''}
+                placeholder="${isRunning ? '当前 Agent 正在执行，请先点击右侧「停止」后再发送下一条消息…' : isClosed ? '当前 Agent 已关闭，请先点击上方「重新激活 Agent」…' : '向 架构助手 发送指令，或以 / 开头唤起斜杠命令…'}"
+              ></textarea>
+              <div class="composer-foot">
+                <div class="composer-foot-left">
+                  <button class="composer-ctl-btn" type="button" ${isRunning || isClosed ? 'disabled' : ''}>附件</button>
+                  <button class="composer-ctl-btn" type="button">/ 命令</button>
+                </div>
+                <div class="composer-foot-right">
+                  <button class="composer-model-btn mono" type="button"><span class="truncate">gemini-4-neon-xhigh</span></button>
+                  ${
+                    isRunning
+                      ? `<button class="btn btn-danger-outline btn-sm" data-action="stop-agent-turn" type="button">${ICONS.stop}<span>停止</span></button>`
+                      : `<button class="btn btn-primary btn-sm" type="button" ${isClosed ? 'disabled' : ''}>${ICONS.send}<span>发送</span></button>`
+                  }
+                </div>
+              </div>
+            </div>
+          </div>
+        `;
+      }
+
+      function getOpSnippetText() {
+        if (state.snippetTab === 'reconnect') {
+          return JSON.stringify(
+            {
+              tool: 'mcp',
+              arguments: {
+                op: 'reconnect',
+                params: {
+                  agent_id: 'agt_arch01',
+                  name: 'ppwiki',
+                  interrupt: false,
+                },
+              },
+            },
+            null,
+            2,
+          );
+        }
+        return JSON.stringify(
+          {
+            tool: 'agent',
+            arguments: {
+              op: 'send',
+              params: {
+                agent_id: 'agt_arch01',
+                prompt: '继续当前任务并回报进展',
+                wait: false,
+              },
+            },
+          },
+          null,
+          2,
+        );
+      }
+
+      function renderInspectorMcpSection() {
+        const isRunning = state.agentStatus === 'running';
+        const isClosed = state.agentStatus === 'closed';
+        const total = state.mcps.length;
+        const enabledCount = state.mcps.filter((m) => m.enabled).length;
+        const stoppedCount = total - enabledCount;
+        const anyBusy = state.pendingWholeAgent || state.pendingSingleNames.size > 0;
+
+        let headerActionHtml = '';
+        if (total > 0) {
+          if (isRunning) {
+            headerActionHtml = `
+              <button
+                class="btn btn-warning-outline btn-xs ${state.pendingWholeAgent ? 'spin' : ''}"
+                data-action="single-interrupt-all"
+                type="button"
+                title="打断当前执行回合，重读磁盘 MCP 配置并预热拉起新 agy acp 续跑"
+                ${anyBusy ? 'disabled' : ''}
+              >
+                ${ICONS.fastForward}
+                <span>${state.pendingWholeAgent ? '打断重连中…' : '打断并重连续跑'}</span>
+              </button>
+            `;
+          } else {
+            headerActionHtml = `
+              <button
+                class="btn btn-outline btn-xs ${state.pendingWholeAgent ? 'spin' : ''}"
+                data-action="single-reconnect-all"
+                type="button"
+                title="重读磁盘最新 MCP 定义，回收旧 agy acp 并立刻预热拉起新进程（保留对话历史）"
+                ${isClosed || anyBusy || enabledCount === 0 ? 'disabled' : ''}
+              >
+                ${ICONS.refresh}
+                <span>${state.pendingWholeAgent ? '全部重连中…' : '一键重连全部'}</span>
+              </button>
+            `;
+          }
+        }
+
+        let guardBarHtml = '';
+        let transientNoticeHtml = '';
+        if (isRunning) {
+          guardBarHtml = `
+            <div class="mcp-guard-bar" role="status">
+              <span class="mcp-guard-text">
+                ${ICONS.alert}
+                <span>Agent 运行中：普通启停与重连默认拒(409)防误杀。点击「打断并重连续跑」或单行「打断重连」将显式打断当前回合并沿原会话续跑。</span>
+              </span>
+            </div>
+          `;
+        } else if (isClosed) {
+          guardBarHtml = `
+            <div class="mcp-guard-bar is-closed" role="status">
+              <span class="mcp-guard-text">
+                ${ICONS.power}
+                <span>Agent 已关闭：需先点击底部「重新激活」后方可启停或重连 MCP。</span>
+              </span>
+              <button class="btn btn-outline btn-xs" data-action="reopen-agent" type="button">重新激活</button>
+            </div>
+          `;
+        }
+
+        if (anyBusy) {
+          transientNoticeHtml = `
+            <div class="mcp-guard-bar is-running-progress" role="status">
+              <span class="mcp-guard-text">
+                <span class="pulse-dot" style="margin-top:5px;"></span>
+                <span>${esc(state.singleNotice || '正在重读磁盘配置并预热新 agy acp 进程（保留 conversation_id）…')}</span>
+              </span>
+              <div class="runtime-progress-track"><div class="runtime-progress-bar"></div></div>
+            </div>
+          `;
+        } else if (state.singleNotice) {
+          transientNoticeHtml = `
+            <div class="proc-notice-line" role="status">
+              <span>${esc(state.singleNotice)}</span>
+              <button class="btn btn-ghost btn-xs" data-action="dismiss-single-notice" type="button">知道了</button>
+            </div>
+          `;
+        }
+
+        let listHtml = '';
+        if (state.initialLoading) {
+          listHtml = `
+            <div class="stack-col-sm">
+              <div class="skel skel-mcp-row"></div>
+              <div class="skel skel-mcp-row"></div>
+            </div>
+          `;
+        } else if (total === 0) {
+          listHtml = `
+            <div class="empty-inline-box">
+              <span>当前 Agent 未挂载目录或自定义 MCP（inherit_mcp: false）。</span>
+              <button class="btn btn-outline btn-xs" type="button">${ICONS.plus}<span>编辑配置添加 MCP</span></button>
+            </div>
+          `;
+        } else {
+          listHtml = `
+            <div class="list-box">
+              ${state.mcps
+                .map((mcp) => {
+                  const isRowPending = state.pendingWholeAgent || state.pendingSingleNames.has(mcp.name);
+                  const toggleDisabled = isClosed || isRunning || anyBusy || !mcp.can_toggle;
+                  const reconnDisabled = isClosed || anyBusy || !mcp.enabled;
+                  const canInterruptRow = isRunning && mcp.enabled;
+                  const toggleLabel = isRowPending ? '处理中…' : mcp.enabled ? '停止' : '启动';
+                  const reconnLabel = isRowPending ? '重连中…' : canInterruptRow ? '打断重连' : '重连';
+                  const toggleTitle = isRunning
+                    ? 'Agent 运行中，启停默认拒绝 (409)，请先停止当前回合'
+                    : isClosed
+                      ? '请先重新激活 Agent'
+                      : mcp.enabled
+                        ? `停用 ${mcp.name}（保留配置不删记录，立即重连 ACP 生效）`
+                        : `启动 ${mcp.name}（重读磁盘配置并预热新 ACP）`;
+                  const reconnTitle = !mcp.enabled
+                    ? '已停用：点击「启动」后将自动加载并连接'
+                    : isRunning
+                      ? `显式打断当前回合、重读 ${mcp.name} 最新配置并续跑`
+                      : `重读 ${mcp.name} 最新配置并立刻预热新 ACP（保留对话历史）`;
+
+                  const metaLine = mcp.enabled
+                    ? mcp.connected_at
+                      ? `${mcp.command_summary} · ACP PID ${state.acpPid || '—'} · 连接于 ${mcp.connected_at}`
+                      : mcp.command_summary
+                    : `${mcp.command_summary} · 配置已保留，未加载至当前 ACP`;
+
+                  const secretTags = [
+                    ...(mcp.env_keys || []).map((k) => `<span class="secret-key-tag mono">${ICONS.lock}<span>ENV:${esc(k)}</span></span>`),
+                    ...(mcp.header_keys || []).map((k) => `<span class="secret-key-tag mono">${ICONS.lock}<span>HDR:${esc(k)}</span></span>`),
+                  ];
+
+                  return `
+                    <div class="mcp-ctrl-row ${!mcp.enabled ? 'is-stopped' : ''} ${mcp.connection_state === 'error' ? 'is-error-row' : ''}">
+                      <div class="mcp-ctrl-top">
+                        <div class="mcp-ctrl-id">
+                          <span class="mcp-ctrl-name mono truncate" title="${esc(mcp.name)}">${esc(mcp.name)}</span>
+                          ${renderSourceTag(mcp)}
+                          <span class="source-tag">${esc(mcp.transport)}</span>
+                        </div>
+                        ${renderMcpStateBadge(mcp, isRowPending)}
+                      </div>
+
+                      <div class="mcp-ctrl-foot">
+                        <div class="mcp-ctrl-meta">
+                          <span class="mcp-ctrl-cmd mono truncate" title="${esc(metaLine)}">${esc(metaLine)}</span>
+                        </div>
+                        <div class="mcp-ctrl-actions">
+                          <button
+                            class="btn btn-outline btn-xs btn-mcp-toggle"
+                            data-mcp-toggle="${esc(mcp.name)}"
+                            type="button"
+                            title="${esc(toggleTitle)}"
+                            ${toggleDisabled ? 'disabled' : ''}
+                          >${esc(toggleLabel)}</button>
+                          <button
+                            class="btn ${canInterruptRow ? 'btn-warning-outline' : 'btn-outline'} btn-xs btn-mcp-reconn ${isRowPending ? 'spin' : ''}"
+                            data-mcp-reconnect="${esc(mcp.name)}"
+                            data-interrupt="${canInterruptRow ? 'true' : 'false'}"
+                            type="button"
+                            title="${esc(reconnTitle)}"
+                            ${reconnDisabled ? 'disabled' : ''}
+                          >${canInterruptRow ? ICONS.fastForward : ICONS.refresh}<span>${esc(reconnLabel)}</span></button>
+                        </div>
+                      </div>
+
+                      ${secretTags.length ? `<div class="mcp-keys-row">${secretTags.join('')}</div>` : ''}
+
+                      ${
+                        mcp.last_error
+                          ? `
+                            <div class="inline-error-box" role="alert">
+                              <div class="inline-error-text">
+                                <span class="error-icon-wrap">${ICONS.alert}</span>
+                                <div>
+                                  <span class="mono error-code-label">${esc(mcp.last_error.code)}</span>
+                                  <span>${esc(mcp.last_error.message)}</span>
+                                </div>
+                              </div>
+                              <button class="btn btn-outline btn-xs" data-mcp-reconnect="${esc(mcp.name)}" data-interrupt="false" type="button" ${anyBusy || isClosed ? 'disabled' : ''}>
+                                ${ICONS.refresh}<span>重试</span>
+                              </button>
+                            </div>
+                          `
+                          : ''
+                      }
+                    </div>
+                  `;
+                })
+                .join('')}
+            </div>
+          `;
+        }
+
+        return `
+          <section class="drawer-section" aria-label="已挂载 MCP 服务与连接控制">
+            <div class="drawer-section-head">
+              <div class="drawer-section-title-col">
+                <h3 class="drawer-section-title">已挂载 MCP 服务与连接控制</h3>
+                <span class="field-hint mono">共 ${total} 项 · ${enabledCount} 启用 / ${stoppedCount} 停用 · inherit_mcp: ${state.inheritMcp ? 'true' : 'false'}</span>
+              </div>
+              ${headerActionHtml}
+            </div>
+            ${guardBarHtml}
+            ${listHtml}
+            ${transientNoticeHtml}
+          </section>
+        `;
+      }
+
+      function renderInspectorDrawer() {
+        document.getElementById('drawerTitle').textContent = 'Agent 配置与控制';
+        document.getElementById('drawerSubtitle').textContent = 'agt_arch01 · gemini-4-neon-xhigh';
+
+        const snippet = getOpSnippetText();
+        const isClosed = state.agentStatus === 'closed';
+
+        document.getElementById('drawerBody').innerHTML = `
+          <div class="kv-list">
+            <div class="kv-row">
+              <span class="kv-key">名称、状态与来源</span>
+              <div class="kv-title-row">
+                <strong class="kv-name">架构助手</strong>
+                ${renderAgentStatusBadge(state.agentStatus)}
+              </div>
+              <div class="kv-origin-pair">
+                <span class="kv-origin-item"><span class="field-hint">创建来源</span><span class="origin-badge mcp">${ICONS.plug}<span>MCP调用</span></span></span>
+                <span class="kv-origin-item"><span class="field-hint">最近调用方</span><span class="origin-badge">人工</span></span>
+              </div>
+            </div>
+
+            <div class="kv-row">
+              <span class="kv-key">当前模型、会话 ID 与工作目录</span>
+              <span class="kv-val mono">gemini-4-neon-xhigh · 架构师预设</span>
+              <span class="field-hint mono">session: conv_8a2f91c4 · cwd: /home/spp/桌面/antigravity-mcp</span>
+            </div>
+          </div>
+
+          ${renderInspectorMcpSection()}
+
+          <div class="kv-list">
+            <div class="kv-row">
+              <div class="snippet-head">
+                <span class="kv-key">MCP 调用片段（OP 指令模式 · 4 工具）</span>
+                <div class="snippet-tabs" role="tablist" aria-label="OP 片段示例切换">
+                  <button class="snippet-tab mono ${state.snippetTab === 'send' ? 'active' : ''}" data-snippet-tab="send" type="button">agent · send</button>
+                  <button class="snippet-tab mono ${state.snippetTab === 'reconnect' ? 'active' : ''}" data-snippet-tab="reconnect" type="button">mcp · reconnect</button>
+                </div>
+              </div>
+              <div class="trace-body"><pre>${esc(snippet)}</pre></div>
+              <div style="margin-top: 6px; display: flex; align-items: center; gap: 8px;">
+                <button class="btn btn-outline btn-xs" data-action="copy-snippet" type="button">
+                  ${state.copiedSnippet ? ICONS.check : ICONS.copy}
+                  <span>${state.copiedSnippet ? '已复制 OP 调用片段' : '复制 OP 调用片段'}</span>
+                </button>
+                <span class="field-hint">兼容 agent / session / mcp / hub 四个领域 OP 工具（均含 op="help"）</span>
+              </div>
+            </div>
+
+            <div class="kv-row">
+              <span class="kv-key">内置工具白名单 (6)</span>
+              <div class="tags-wrap">
+                <span class="source-tag mono">read_file</span>
+                <span class="source-tag mono">edit_file</span>
+                <span class="source-tag mono">write_file</span>
+                <span class="source-tag mono">run_command</span>
+                <span class="source-tag mono">grep_search</span>
+                <span class="source-tag mono">find_by_name</span>
+              </div>
+            </div>
+
+            <div class="kv-row">
+              <span class="kv-key">系统提示词 (已排除默认脚手架)</span>
+              <div class="trace-body trace-body-compact"><pre>你是 antigravity-mcp 仓库的架构助手，负责方案核对、模块边界审查与协议演进。保持简洁直白，修改前先核查所有调用方。</pre></div>
+            </div>
+          </div>
+        `;
+
+        document.getElementById('drawerFooter').innerHTML = `
+          <div class="row-actions">
+            <button class="btn btn-outline btn-sm" type="button">${ICONS.clone}<span>克隆</span></button>
+            <button class="btn btn-outline btn-sm" data-action="${isClosed ? 'reopen-agent' : 'close-agent'}" type="button">${ICONS.power}<span>${isClosed ? '重新激活' : '关闭'}</span></button>
+            <button class="btn btn-danger-outline btn-sm" type="button">${ICONS.trash}<span>删除</span></button>
+          </div>
+          <button class="btn btn-primary btn-sm" type="button" ${isClosed ? 'disabled' : ''}>编辑配置</button>
+        `;
+      }
+
+      function renderBatchMcpSection() {
+        const groups = state.batchGroups;
+        const anyBusy = Boolean(state.pendingBatchKey);
+
+        const noticeHtml = state.batchNotice
+          ? `
+            <div class="proc-notice-line" role="status">
+              <span>${esc(state.batchNotice)}</span>
+              <button class="btn btn-ghost btn-xs" data-action="dismiss-batch-notice" type="button">知道了</button>
+            </div>
+          `
+          : '';
+
+        const bodyHtml =
+          groups.length === 0
+            ? `
+              <div class="empty-inline-box">
+                <span>当前所有常驻 Agent 均未挂载外部 MCP Server；在任意 Agent 的配置中勾选目录或自定义 MCP 后，可在此按名称批量重连。</span>
+              </div>
+            `
+            : `
+              <div class="list-box">
+                ${groups
+                  .map((g) => {
+                    const idleAgents = g.agents.filter((a) => a.status === 'idle' || a.status === 'interrupted' || a.status === 'error');
+                    const runningAgents = g.agents.filter((a) => a.status === 'running');
+                    const closedAgents = g.agents.filter((a) => a.status === 'closed');
+                    const errAgents = g.agents.filter((a) => a.connection_state === 'error');
+                    const busyIdle = state.pendingBatchKey === `${g.name}::idle`;
+                    const busyRun = state.pendingBatchKey === `${g.name}::interrupt`;
+                    const isGroupBusy = busyIdle || busyRun;
+
+                    let summaryBadge = `<span class="status-badge idle">${ICONS.check}<span>${idleAgents.length} 空闲</span></span>`;
+                    if (isGroupBusy) {
+                      summaryBadge = '<span class="status-badge running"><span class="pulse-dot"></span><span>批量重连中…</span></span>';
+                    } else if (errAgents.length > 0 || (g.last_batch_result?.failed || []).length > 0) {
+                      summaryBadge = `<span class="status-badge error">${ICONS.alert}<span>${Math.max(errAgents.length, (g.last_batch_result?.failed || []).length)} 失败</span></span>`;
+                    } else if (runningAgents.length > 0) {
+                      summaryBadge = `<span class="status-badge warning">${ICONS.alert}<span>${idleAgents.length} 空闲 / ${runningAgents.length} 运行中</span></span>`;
+                    } else if (idleAgents.length === 0 && closedAgents.length > 0) {
+                      summaryBadge = `<span class="status-badge closed">${ICONS.power}<span>${closedAgents.length} 已关闭</span></span>`;
+                    }
+
+                    const skippedCount = (g.last_batch_result?.skipped_running_ids || []).length;
+                    const reconnectedCount = (g.last_batch_result?.reconnected_ids || []).length;
+                    const failedList = g.last_batch_result?.failed || [];
+
+                    const skipNoticeHtml =
+                      skippedCount > 0 && !isGroupBusy
+                        ? `
+                          <div class="proc-notice-line is-warn" role="status">
+                            <span>已重连 ${reconnectedCount} 个空闲 Agent；${skippedCount} 个运行中 Agent 已按保护策略跳过 (409 AGENT_RUNNING)，如需刷新请点「打断续跑 (${runningAgents.length})」。</span>
+                          </div>
+                        `
+                        : '';
+
+                    const failHtml = failedList
+                      .map(
+                        (f) => `
+                          <div class="inline-error-box" role="alert">
+                            <div class="inline-error-text">
+                              <span class="error-icon-wrap">${ICONS.alert}</span>
+                              <div>
+                                <span class="mono error-code-label">${esc(f.code)}</span>
+                                <span><strong>${esc(f.agent_name)}</strong>：${esc(f.message)}</span>
+                              </div>
+                            </div>
+                            <button class="btn btn-outline btn-xs" data-batch-idle="${esc(g.name)}" type="button" ${anyBusy ? 'disabled' : ''}>
+                              ${ICONS.refresh}<span>重试</span>
+                            </button>
+                          </div>
+                        `,
+                      )
+                      .join('');
+
+                    return `
+                      <div class="mcp-ctrl-row">
+                        <div class="mcp-ctrl-top">
+                          <div class="mcp-ctrl-id">
+                            <span class="mcp-ctrl-name mono truncate" title="${esc(g.name)}">${esc(g.name)}</span>
+                            ${renderSourceTag(g)}
+                            <span class="source-tag">${esc(g.transport)}</span>
+                          </div>
+                          ${summaryBadge}
+                        </div>
+
+                        <span class="mcp-ctrl-cmd mono truncate" title="${esc(g.command_summary)}">${esc(g.command_summary)}</span>
+
+                        <div class="batch-agent-chips">
+                          ${g.agents
+                            .map((a) => {
+                              const chipCls = a.connection_state === 'error' ? 'is-error' : a.status === 'running' ? 'is-running' : a.status === 'closed' ? 'is-closed' : '';
+                              const statusWord = a.connection_state === 'error' ? '失败' : a.status === 'running' ? '运行中' : a.status === 'closed' ? '已关闭' : '空闲';
+                              return `<span class="batch-agent-chip ${chipCls}" title="${esc(a.project_name)} / ${esc(a.agent_name)} (${statusWord})"><span class="chip-dot"></span><span class="truncate">${esc(a.agent_name)}</span><span class="field-hint">· ${statusWord}</span></span>`;
+                            })
+                            .join('')}
+                        </div>
+
+                        <div class="mcp-ctrl-foot">
+                          <span class="field-hint truncate">${runningAgents.length > 0 ? '重连空闲默认跳过运行中 Agent (409)' : '重读磁盘配置并立刻预热新 ACP，保留历史'}</span>
+                          <div class="mcp-ctrl-actions">
+                            <button
+                              class="btn btn-outline btn-xs ${busyIdle ? 'spin' : ''}"
+                              data-batch-idle="${esc(g.name)}"
+                              type="button"
+                              title="重连所有挂载 ${esc(g.name)} 的空闲 Agent（跳过运行中）"
+                              ${anyBusy || idleAgents.length === 0 ? 'disabled' : ''}
+                            >${ICONS.refresh}<span>${busyIdle ? '重连中…' : `重连空闲 (${idleAgents.length})`}</span></button>
+                            ${
+                              runningAgents.length > 0
+                                ? `
+                                  <button
+                                    class="btn btn-warning-outline btn-xs ${busyRun ? 'spin' : ''}"
+                                    data-batch-interrupt="${esc(g.name)}"
+                                    type="button"
+                                    title="显式打断挂载 ${esc(g.name)} 的运行中 Agent，重读配置拉起新 ACP 并续跑"
+                                    ${anyBusy ? 'disabled' : ''}
+                                  >${ICONS.fastForward}<span>${busyRun ? '打断续跑中…' : `打断续跑 (${runningAgents.length})`}</span></button>
+                                `
+                                : ''
+                            }
+                          </div>
+                        </div>
+
+                        ${skipNoticeHtml}
+                        ${failHtml}
+                      </div>
+                    `;
+                  })
+                  .join('')}
+              </div>
+            `;
+
+        return `
+          <section class="drawer-section" aria-label="按 MCP 名称批量重连">
+            <div class="drawer-section-head">
+              <div class="drawer-section-title-col">
+                <h3 class="drawer-section-title">按 MCP 名称批量重连</h3>
+                <span class="field-hint">更新公共 MCP 代码后按名称一键刷新所有受影响常驻 Agent（共 ${groups.length} 个 MCP）</span>
+              </div>
+              <button class="btn btn-ghost btn-xs" data-action="refresh-batch" type="button" ${anyBusy ? 'disabled' : ''}>
+                ${ICONS.refresh}<span>刷新</span>
+              </button>
+            </div>
+            ${bodyHtml}
+            ${noticeHtml}
+          </section>
+        `;
+      }
+
+      function renderQuotaDrawer() {
+        document.getElementById('drawerTitle').textContent = '运行环境与额度';
+        document.getElementById('drawerSubtitle').textContent = 'agy CLI 版本、活跃 ACP 进程、按 MCP 批量重连、账号额度与模型目录';
+
+        document.getElementById('drawerBody').innerHTML = `
+          <section class="drawer-section" aria-label="agy CLI 版本与更新">
+            <div class="drawer-section-head">
+              <div class="drawer-section-title-col">
+                <h3 class="drawer-section-title">agy CLI 版本与更新</h3>
+                <span class="field-hint">默认仅读本地版本，可随时手动触发检查并更新</span>
+              </div>
+            </div>
+            <div class="runtime-card">
+              <div class="runtime-card-head">
+                <div class="runtime-ver-group">
+                  <span class="runtime-ver-value mono">v1.5.17</span>
+                  <span class="status-badge idle">${ICONS.check}<span>已是最新 1.5.17</span></span>
+                </div>
+                <button class="btn btn-primary btn-xs" type="button">${ICONS.refresh}<span>检查并更新 (agy update)</span></button>
+              </div>
+              <div class="runtime-meta-list">
+                <div class="runtime-meta-row">
+                  <span class="runtime-meta-key">磁盘路径</span>
+                  <span class="runtime-meta-val mono truncate">/home/spp/.local/bin/agy</span>
+                </div>
+                <div class="runtime-meta-row">
+                  <span class="runtime-meta-key">最近检查</span>
+                  <span class="runtime-meta-val mono truncate">14:28:40 · 手动检查</span>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section class="drawer-section" aria-label="活跃 agy acp 进程">
+            <div class="drawer-section-head">
+              <div class="drawer-section-title-col">
+                <h3 class="drawer-section-title">活跃 agy acp 进程</h3>
+                <span class="field-hint mono">共 3 个活跃 · 全部与磁盘 v1.5.17 一致</span>
+              </div>
+            </div>
+            <div class="list-box">
+              <div class="list-row">
+                <div class="list-row-main">
+                  <div class="list-row-title-line">
+                    <span class="list-row-title truncate">架构助手</span>
+                    ${renderAgentStatusBadge(state.agentStatus)}
+                    <span class="ver-diff-tag mono">v1.5.17 · 最新</span>
+                  </div>
+                  <span class="list-row-sub mono truncate">antigravity-mcp · PID 51042 · 空闲 2m</span>
+                </div>
+                <span class="proc-ok-label">${ICONS.check}<span>已同步</span></span>
+              </div>
+              <div class="list-row">
+                <div class="list-row-main">
+                  <div class="list-row-title-line">
+                    <span class="list-row-title truncate">前端与门禁联调测试执行器</span>
+                    <span class="status-badge running"><span class="pulse-dot"></span><span>运行中</span></span>
+                    <span class="ver-diff-tag mono">v1.5.17 · 最新</span>
+                  </div>
+                  <span class="list-row-sub mono truncate">antigravity-mcp · PID 51108 · 执行中 01:14</span>
+                </div>
+                <span class="proc-ok-label">${ICONS.check}<span>已同步</span></span>
+              </div>
+            </div>
+          </section>
+
+          ${renderBatchMcpSection()}
+
+          <section class="drawer-section" aria-label="账号实时额度">
+            <div class="drawer-section-head">
+              <div class="drawer-section-title-col">
+                <h3 class="drawer-section-title">账号实时额度 (agy -p /usage)</h3>
+                <span class="field-hint mono">刷新于 14:28:10 · 缓存</span>
+              </div>
+              <button class="btn btn-outline btn-xs" type="button">${ICONS.refresh}<span>刷新</span></button>
+            </div>
+            <div class="quota-card">
+              <div class="quota-card-head">
+                <strong style="font-size: var(--fs-13);">Gemini 4 系列额度桶</strong>
+                <span class="status-badge idle">${ICONS.check}<span>可用</span></span>
+              </div>
+              <div class="quota-row">
+                <div class="quota-row-head"><span>5 小时窗口（重置：18:00）</span><span class="mono quota-pct">84%</span></div>
+                <div class="quota-bar-lg"><div class="quota-fill" style="width:84%"></div></div>
+              </div>
+            </div>
+          </section>
+        `;
+
+        document.getElementById('drawerFooter').innerHTML = `
+          <span class="field-hint mono truncate">agy v1.5.17 · 默认模型：gemini-4-neon-xhigh</span>
+          <button class="btn btn-outline btn-sm" data-open-drawer="closed" type="button">关闭</button>
+        `;
+      }
+
+      function renderDrawer() {
+        const backdrop = document.getElementById('drawerBackdrop');
+        const isOpen = state.drawerView !== 'closed';
+        backdrop.classList.toggle('open', isOpen);
+        backdrop.setAttribute('aria-hidden', String(!isOpen));
+        if (!isOpen) return;
+        if (state.drawerView === 'quota') {
+          renderQuotaDrawer();
+        } else {
+          renderInspectorDrawer();
+        }
+      }
+
+      function renderAll() {
+        renderPreviewBar();
+        renderProjectTree();
+        renderRailFooter();
+        renderTopbar();
+        renderClosedAndComposer();
+        renderDrawer();
+      }
+
+      // Non-optimistic async simulation helpers (waits before applying backend truth)
+      function simulateSingleToggle(name) {
+        const target = state.mcps.find((m) => m.name === name);
+        if (!target) return;
+        const willEnable = !target.enabled;
+        state.pendingSingleNames.add(name);
+        state.singleNotice = willEnable
+          ? `正在启用 ${name}，重读磁盘配置并预热新 agy acp…`
+          : `正在停用 ${name}（保留配置），回收并预热新 agy acp…`;
+        renderAll();
+
+        setTimeout(() => {
+          state.pendingSingleNames.delete(name);
+          target.enabled = willEnable;
+          target.connection_state = willEnable ? 'enabled' : 'stopped';
+          target.connected_at = willEnable ? nowShort() : null;
+          target.last_error = null;
+          state.acpPid = (state.acpPid || 51042) + 1;
+          state.singleNotice = willEnable
+            ? `已启用 ${name} 并完成新 agy acp (PID ${state.acpPid}) 预热，对话历史已保留。`
+            : `已停用 ${name}（配置仍保留），新 agy acp (PID ${state.acpPid}) 已就绪。`;
+          renderAll();
+        }, 650);
+      }
+
+      function simulateSingleReconnect(name, interrupt) {
+        if (name) {
+          state.pendingSingleNames.add(name);
+        } else {
+          state.pendingWholeAgent = true;
+        }
+        state.singleNotice = interrupt
+          ? `正在打断当前回合、重读${name ? ` ${name} ` : '全部 MCP '}配置并拉起新 agy acp 续跑…`
+          : `正在重读${name ? ` ${name} ` : '全部启用 MCP '}配置并立刻预热新 agy acp…`;
+        renderAll();
+
+        setTimeout(() => {
+          if (name) {
+            state.pendingSingleNames.delete(name);
+            const t = state.mcps.find((m) => m.name === name);
+            if (t) {
+              t.connection_state = 'enabled';
+              t.connected_at = nowShort();
+              t.last_error = null;
+            }
+          } else {
+            state.pendingWholeAgent = false;
+            state.mcps.forEach((m) => {
+              if (m.enabled) {
+                m.connection_state = 'enabled';
+                m.connected_at = nowShort();
+                m.last_error = null;
+              }
+            });
+          }
+          state.acpPid = (state.acpPid || 51042) + 2;
+          state.singleNotice = interrupt
+            ? `已打断并完成重连（新 ACP PID ${state.acpPid}），沿原会话 conv_8a2f 续跑中。`
+            : `已完成重连与 ACP 预热（新 PID ${state.acpPid}），对话历史已保留。`;
+          renderAll();
+        }, 700);
+      }
+
+      function simulateBatchReconnect(mcpName, interrupt) {
+        const group = state.batchGroups.find((g) => g.name === mcpName);
+        if (!group) return;
+        state.pendingBatchKey = `${mcpName}::${interrupt ? 'interrupt' : 'idle'}`;
+        state.batchNotice = interrupt
+          ? `正在打断挂载 ${mcpName} 的运行中 Agent 并重读配置续跑…`
+          : `正在重连挂载 ${mcpName} 的空闲 Agent（运行中默认跳过）…`;
+        renderAll();
+
+        setTimeout(() => {
+          state.pendingBatchKey = null;
+          if (interrupt) {
+            const resumed = [];
+            group.agents.forEach((a) => {
+              if (a.status === 'running') {
+                a.connection_state = 'enabled';
+                resumed.push(a.agent_id);
+              }
+            });
+            group.last_batch_result = { reconnected_ids: resumed, skipped_running_ids: [], failed: [] };
+            state.batchNotice = `已对 ${mcpName} 完成 ${resumed.length} 个运行中 Agent 的打断重连与续跑。`;
+          } else {
+            const reconnected = [];
+            const skipped = [];
+            group.agents.forEach((a) => {
+              if (a.status === 'running') {
+                skipped.push(a.agent_id);
+              } else if (a.status !== 'closed') {
+                a.connection_state = 'enabled';
+                reconnected.push(a.agent_id);
+              }
+            });
+            group.last_batch_result = { reconnected_ids: reconnected, skipped_running_ids: skipped, failed: [] };
+            state.batchNotice =
+              skipped.length > 0
+                ? `已重连 ${mcpName} 下的 ${reconnected.length} 个空闲 Agent；${skipped.length} 个运行中已按 409 保护跳过。`
+                : `已全部重连 ${mcpName} 下的 ${reconnected.length} 个空闲 Agent 并完成 ACP 预热。`;
+          }
+          renderAll();
+        }, 700);
+      }
+
+      document.addEventListener('click', (e) => {
+        const btn = e.target.closest('button');
+        if (!btn) {
+          if (e.target.id === 'drawerBackdrop') {
+            state.drawerView = 'closed';
+            renderAll();
+          }
+          if (e.target.id === 'railBackdrop') {
+            document.getElementById('rail').classList.remove('mobile-open');
+            document.getElementById('railBackdrop').classList.remove('open');
+          }
+          return;
+        }
+
+        if (btn.id === 'btnCloseDrawer') {
+          state.drawerView = 'closed';
+          renderAll();
+          return;
+        }
+        if (btn.dataset.setDrawer) {
+          state.drawerView = btn.dataset.setDrawer;
+          renderAll();
+          return;
+        }
+        if (btn.dataset.openDrawer) {
+          state.drawerView = btn.dataset.openDrawer;
+          renderAll();
+          return;
+        }
+        if (btn.dataset.setScenario) {
+          state.scenarioId = btn.dataset.setScenario;
+          Object.assign(state, buildScenario(state.scenarioId));
+          renderAll();
+          return;
+        }
+        if (btn.dataset.snippetTab) {
+          state.snippetTab = btn.dataset.snippetTab;
+          state.copiedSnippet = false;
+          renderDrawer();
+          return;
+        }
+        if (btn.dataset.action === 'copy-snippet') {
+          state.copiedSnippet = true;
+          renderDrawer();
+          setTimeout(() => {
+            state.copiedSnippet = false;
+            renderDrawer();
+          }, 1600);
+          return;
+        }
+        if (btn.dataset.action === 'toggle-rail') {
+          document.getElementById('rail').classList.toggle('mobile-open');
+          document.getElementById('railBackdrop').classList.toggle('open');
+          return;
+        }
+        if (btn.dataset.mcpToggle) {
+          simulateSingleToggle(btn.dataset.mcpToggle);
+          return;
+        }
+        if (btn.dataset.mcpReconnect) {
+          simulateSingleReconnect(btn.dataset.mcpReconnect, btn.dataset.interrupt === 'true');
+          return;
+        }
+        if (btn.dataset.action === 'single-reconnect-all') {
+          simulateSingleReconnect(null, false);
+          return;
+        }
+        if (btn.dataset.action === 'single-interrupt-all') {
+          simulateSingleReconnect(null, true);
+          return;
+        }
+        if (btn.dataset.batchIdle) {
+          simulateBatchReconnect(btn.dataset.batchIdle, false);
+          return;
+        }
+        if (btn.dataset.batchInterrupt) {
+          simulateBatchReconnect(btn.dataset.batchInterrupt, true);
+          return;
+        }
+        if (btn.dataset.action === 'dismiss-single-notice') {
+          state.singleNotice = '';
+          renderAll();
+          return;
+        }
+        if (btn.dataset.action === 'dismiss-batch-notice') {
+          state.batchNotice = '';
+          renderAll();
+          return;
+        }
+        if (btn.dataset.action === 'reopen-agent') {
+          state.agentStatus = 'idle';
+          state.acpPid = 51090;
+          state.singleNotice = '已重新激活 Agent，现在可操作 MCP 启停与重连。';
+          renderAll();
+          return;
+        }
+        if (btn.dataset.action === 'close-agent') {
+          state.agentStatus = 'closed';
+          state.acpPid = null;
+          renderAll();
+          return;
+        }
+        if (btn.dataset.action === 'stop-agent-turn') {
+          state.agentStatus = 'idle';
+          state.singleNotice = '当前回合已停止，可安全启停或重连 MCP。';
+          renderAll();
+          return;
+        }
+      });
+
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && state.drawerView !== 'closed') {
+          state.drawerView = 'closed';
+          renderAll();
+        }
+      });
+
+      renderAll();
+    })();
+  </script>
+</body>
+</html>

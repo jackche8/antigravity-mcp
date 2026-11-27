@@ -14,6 +14,7 @@ import json
 import os
 import sys
 import uuid
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +37,45 @@ class FakeAcpServer:
         self._permission_futures: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self._next_server_req_id = 10000
         self._tasks: set[asyncio.Task[None]] = set()
+        self._loaded_mcps: dict[str, dict[str, Any]] = {}
+
+    def _read_profile_mcps(self) -> dict[str, dict[str, Any]]:
+        """Read enabled MCP server entries from isolated `<gemini_dir>/config/mcp_config.json`."""
+        cfg_path = self._gemini_dir / "config" / "mcp_config.json"
+        if not cfg_path.is_file():
+            return {}
+        try:
+            raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {}
+        servers = raw.get("mcpServers") if isinstance(raw, dict) else None
+        if not isinstance(servers, dict):
+            return {}
+        enabled_mcps: dict[str, dict[str, Any]] = {}
+        for name, cfg in servers.items():
+            if not isinstance(cfg, dict):
+                continue
+            if bool(cfg.get("disabled", False)):
+                continue
+            enabled_mcps[str(name)] = cfg
+        return enabled_mcps
+
+    async def _hold_if_requested(self, cfg: dict[str, Any]) -> None:
+        """Deterministic TCP-gated hold for __HOLD_MCP__ tests (zero sleeps)."""
+        args = cfg.get("args")
+        port_raw = args[0] if isinstance(args, list) and args else None
+        if port_raw is None:
+            return
+        port = int(str(port_raw))
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        try:
+            writer.write(f"{os.getpid()}\n".encode())
+            await writer.drain()
+            await reader.read(1)
+        finally:
+            writer.close()
+            with suppress(Exception):
+                await writer.wait_closed()
 
     @staticmethod
     def _read_boot_version(version_file: Path | None) -> str:
@@ -105,6 +145,19 @@ class FakeAcpServer:
             return
 
         if method == "initialize":
+            self._loaded_mcps = self._read_profile_mcps()
+            for mcp_name, mcp_cfg in self._loaded_mcps.items():
+                cmd_val = str(mcp_cfg.get("command") or "").strip()
+                url_val = str(mcp_cfg.get("url") or "").strip()
+                if cmd_val == "__HOLD_MCP__":
+                    await self._hold_if_requested(mcp_cfg)
+                if cmd_val == "__FAIL_MCP__" or url_val == "http://fail-mcp.invalid":
+                    self._reply_error(
+                        req_id,
+                        -32010,
+                        f"Failed to initialize MCP server '{mcp_name}': simulated startup failure",
+                    )
+                    return
             self._reply(
                 req_id,
                 {
@@ -314,6 +367,9 @@ class FakeAcpServer:
                 )
 
             reply_text = f"[{model}|turn={turn_no}] echo: {prompt_text}"
+            if "[LIST_MCPS]" in prompt_text:
+                mcps_json = json.dumps(self._loaded_mcps, sort_keys=True, ensure_ascii=False)
+                reply_text += f"\n[MCPS pid={os.getpid()} loaded={mcps_json}]"
             if "[TOOL]" in prompt_text:
                 reply_text += (
                     "\n\n| Module | Status | Notes |\n"

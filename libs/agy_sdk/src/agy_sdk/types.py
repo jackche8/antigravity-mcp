@@ -48,6 +48,7 @@ class ModelOption:
 class McpCatalogRef:
     name: str
     source: McpCatalogSource
+    enabled: bool = True
 
 
 @dataclass(frozen=True)
@@ -202,6 +203,7 @@ class AgyAgentConfig:
     inherit_mcp: bool = False
     catalog_refs: tuple[McpCatalogRef, ...] = ()
     mcp_servers: tuple[McpServerConfig, ...] = ()
+    disabled_inherited_mcps: tuple[str, ...] = ()
     profiles_dir: Path | str | None = None
     global_gemini_dir: Path | str | None = None
     agy_bin: str = "agy"

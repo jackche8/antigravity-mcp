@@ -9,8 +9,11 @@ import httpx
 from agy_hub.logic.models import (
     AgentDetail,
     AgentListResponse,
+    AgentMcpActionResponse,
+    AgentMcpListResponse,
     AgentSummary,
     CancelAgentResponse,
+    CompactSessionResponse,
     DeleteAgentResponse,
     DeletePresetResponse,
     DeleteProjectResponse,
@@ -19,7 +22,9 @@ from agy_hub.logic.models import (
     HealthResponse,
     HelpResponse,
     HubError,
+    McpBatchReconnectResponse,
     McpCatalogResponse,
+    McpRuntimeResponse,
     MessagesResponse,
     MetaResponse,
     ModelsResponse,
@@ -445,5 +450,133 @@ class HubClient:
             await self._request_json(
                 "DELETE",
                 f"/api/agents/{agent_id}/sessions/{session_id}",
+            )
+        )
+
+    async def compact_session(
+        self,
+        agent_id: str,
+        *,
+        focus: str | None = None,
+        wait: bool = False,
+        timeout_sec: float = 120.0,
+    ) -> CompactSessionResponse:
+        body: dict[str, Any] = {
+            "wait": wait,
+            "timeout_sec": timeout_sec,
+        }
+        if focus is not None:
+            body["focus"] = focus
+        read_timeout = (timeout_sec + 30.0) if wait else self._default_timeout_sec
+        return CompactSessionResponse.model_validate(
+            await self._request_json(
+                "POST",
+                f"/api/agents/{agent_id}/compact",
+                json_body=body,
+                read_timeout_sec=read_timeout,
+            )
+        )
+
+    # ------------------------------------------------------------------
+    # Per-Agent MCP Lifecycle Controls & Batch Reconnect Runtime
+    # ------------------------------------------------------------------
+
+    async def get_agent_mcps(self, agent_id: str) -> AgentMcpListResponse:
+        return AgentMcpListResponse.model_validate(
+            await self._request_json("GET", f"/api/agents/{agent_id}/mcps")
+        )
+
+    async def start_agent_mcp(
+        self,
+        agent_id: str,
+        *,
+        name: str,
+        interrupt: bool = False,
+        source: str = "cli",
+    ) -> AgentMcpActionResponse:
+        return AgentMcpActionResponse.model_validate(
+            await self._request_json(
+                "POST",
+                f"/api/agents/{agent_id}/mcps/start",
+                json_body={"name": name, "interrupt": interrupt, "source": source},
+                read_timeout_sec=60.0,
+            )
+        )
+
+    async def stop_agent_mcp(
+        self,
+        agent_id: str,
+        *,
+        name: str,
+        interrupt: bool = False,
+        source: str = "cli",
+    ) -> AgentMcpActionResponse:
+        return AgentMcpActionResponse.model_validate(
+            await self._request_json(
+                "POST",
+                f"/api/agents/{agent_id}/mcps/stop",
+                json_body={"name": name, "interrupt": interrupt, "source": source},
+                read_timeout_sec=60.0,
+            )
+        )
+
+    async def reconnect_agent_mcp(
+        self,
+        agent_id: str,
+        *,
+        name: str | None = None,
+        interrupt: bool = False,
+        source: str = "cli",
+    ) -> AgentMcpActionResponse:
+        return AgentMcpActionResponse.model_validate(
+            await self._request_json(
+                "POST",
+                f"/api/agents/{agent_id}/mcps/reconnect",
+                json_body={"name": name, "interrupt": interrupt, "source": source},
+                read_timeout_sec=60.0,
+            )
+        )
+
+    async def get_mcps_runtime(
+        self,
+        *,
+        project_id: str | None = None,
+        cwd: str | None = None,
+        name: str | None = None,
+    ) -> McpRuntimeResponse:
+        return McpRuntimeResponse.model_validate(
+            await self._request_json(
+                "GET",
+                "/api/mcps/runtime",
+                params={"project_id": project_id, "cwd": cwd, "name": name},
+            )
+        )
+
+    async def batch_reconnect_mcp(
+        self,
+        *,
+        name: str,
+        interrupt: bool = False,
+        only_running: bool = False,
+        project_id: str | None = None,
+        cwd: str | None = None,
+        source: str = "cli",
+    ) -> McpBatchReconnectResponse:
+        body: dict[str, Any] = {
+            "name": name,
+            "interrupt": interrupt,
+            "only_running": only_running,
+            "source": source,
+        }
+        if project_id is not None:
+            body["project_id"] = project_id
+        if cwd is not None:
+            body["cwd"] = cwd
+        return McpBatchReconnectResponse.model_validate(
+            await self._request_json(
+                "POST",
+                "/api/mcps/reconnect",
+                json_body=body,
+                read_timeout_sec=180.0,
             )
         )

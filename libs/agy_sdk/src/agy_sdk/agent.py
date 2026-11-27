@@ -133,6 +133,7 @@ class AgyAgent:
                 inherit_mcp=self._config.inherit_mcp,
                 catalog_refs=self._config.catalog_refs,
                 mcp_servers=self._config.mcp_servers,
+                disabled_inherited_mcps=self._config.disabled_inherited_mcps,
             )
             self._profile_built = True
             return prof_dir

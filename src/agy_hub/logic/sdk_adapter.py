@@ -122,11 +122,19 @@ def sdk_catalog_result_to_hub(result: SdkMcpCatalogResult) -> McpCatalogResponse
 
 
 def hub_catalog_ref_to_sdk(ref: McpCatalogRef) -> SdkMcpCatalogRef:
-    return SdkMcpCatalogRef(name=ref.name, source=SdkMcpCatalogSource(ref.source.value))
+    return SdkMcpCatalogRef(
+        name=ref.name,
+        source=SdkMcpCatalogSource(ref.source.value),
+        enabled=ref.enabled,
+    )
 
 
 def sdk_catalog_ref_to_hub(ref: SdkMcpCatalogRef) -> McpCatalogRef:
-    return McpCatalogRef(name=ref.name, source=McpCatalogSource(ref.source.value))
+    return McpCatalogRef(
+        name=ref.name,
+        source=McpCatalogSource(ref.source.value),
+        enabled=ref.enabled,
+    )
 
 
 def hub_mcp_server_to_sdk(server: McpServerStored) -> SdkMcpServerConfig:

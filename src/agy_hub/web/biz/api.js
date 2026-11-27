@@ -159,6 +159,85 @@ export const api = Object.freeze({
     });
   },
 
+  // Per-Agent MCP lifecycle & batch reconnect by MCP name
+  getAgentMcps(agentId, options) {
+    return requestJson(`/api/agents/${encodeURIComponent(agentId)}/mcps`, options);
+  },
+
+  startAgentMcp(agentId, { name, interrupt = false, source = 'human' } = {}, options) {
+    const body = {
+      name: String(name || '').trim(),
+      interrupt: Boolean(interrupt),
+      source: String(source || 'human'),
+    };
+    return requestJson(`/api/agents/${encodeURIComponent(agentId)}/mcps/start`, {
+      ...options,
+      method: 'POST',
+      body,
+    });
+  },
+
+  stopAgentMcp(agentId, { name, interrupt = false, source = 'human' } = {}, options) {
+    const body = {
+      name: String(name || '').trim(),
+      interrupt: Boolean(interrupt),
+      source: String(source || 'human'),
+    };
+    return requestJson(`/api/agents/${encodeURIComponent(agentId)}/mcps/stop`, {
+      ...options,
+      method: 'POST',
+      body,
+    });
+  },
+
+  reconnectAgentMcp(
+    agentId,
+    { name = null, interrupt = false, source = 'human' } = {},
+    options,
+  ) {
+    const cleanedName = name == null ? null : String(name).trim() || null;
+    const body = {
+      name: cleanedName,
+      interrupt: Boolean(interrupt),
+      source: String(source || 'human'),
+    };
+    return requestJson(`/api/agents/${encodeURIComponent(agentId)}/mcps/reconnect`, {
+      ...options,
+      method: 'POST',
+      body,
+    });
+  },
+
+  getMcpsRuntime({ project_id, cwd, name } = {}, options) {
+    const query = buildQuery({
+      project_id: project_id ? String(project_id).trim() : undefined,
+      cwd: cwd ? String(cwd).trim() : undefined,
+      name: name ? String(name).trim() : undefined,
+    });
+    return requestJson(`/api/mcps/runtime${query}`, options);
+  },
+
+  batchReconnectMcp(
+    { name, interrupt = false, only_running = false, project_id, cwd, source = 'human' } = {},
+    options,
+  ) {
+    const body = {
+      name: String(name || '').trim(),
+      interrupt: Boolean(interrupt),
+      only_running: Boolean(only_running),
+      source: String(source || 'human'),
+    };
+    const cleanedProj = project_id ? String(project_id).trim() : '';
+    const cleanedCwd = cwd ? String(cwd).trim() : '';
+    if (cleanedProj) body.project_id = cleanedProj;
+    if (cleanedCwd) body.cwd = cleanedCwd;
+    return requestJson('/api/mcps/reconnect', {
+      ...options,
+      method: 'POST',
+      body,
+    });
+  },
+
   // Projects & Local Directory Browser
   listProjects(options) {
     return requestJson('/api/projects', options);

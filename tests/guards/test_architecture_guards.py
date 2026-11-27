@@ -13,6 +13,8 @@ from fastapi import Request, Response, UploadFile
 from fastapi.routing import APIRoute
 
 from agy_hub.api.app import create_app
+from agy_hub.logic.mcp_ops import MCP_TOOL_NAMES
+from agy_hub.mcp_bridge.server import build_mcp_server
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SRC_ROOT = REPO_ROOT / "src" / "agy_hub"
@@ -177,22 +179,28 @@ def test_no_duplicate_sdk_modules_in_hub() -> None:
 
 def test_all_router_modules_mounted_with_concrete_signatures() -> None:
     router_files = sorted((SRC_ROOT / "api").glob("routes_*.py"))
-    assert len(router_files) >= 6
+    assert len(router_files) >= 7
 
     app = create_app()
     mounted = _iter_mounted_api_routes(app.routes)
-    assert len(mounted) >= 43
+    assert len(mounted) >= 49
     mounted_paths = {full_path for full_path, _ in mounted}
     assert {
         "/api/help",
         "/help",
         "/api/agents/{agent_id}/compact",
+        "/api/agents/{agent_id}/mcps",
+        "/api/agents/{agent_id}/mcps/start",
+        "/api/agents/{agent_id}/mcps/stop",
+        "/api/agents/{agent_id}/mcps/reconnect",
+        "/api/mcps/runtime",
+        "/api/mcps/reconnect",
         "/api/runtime",
         "/api/runtime/update",
         "/api/runtime/processes/recycle",
         "/api/runtime/processes/interrupt-resume",
     } <= mounted_paths, (
-        f"Missing required /help, /compact, or /api/runtime* routes; "
+        f"Missing required /help, /compact, /mcps, or /api/runtime* routes; "
         f"mounted={sorted(mounted_paths)}"
     )
 
@@ -214,6 +222,51 @@ def test_all_router_modules_mounted_with_concrete_signatures() -> None:
     assert upload_routes_checked >= 1
 
 
+async def test_mcp_bridge_exposes_exact_four_domain_op_tools() -> None:
+    """Single-source OP contract: agy-mcp exposes ONLY agent/session/mcp/hub with zero legacy."""
+    server = build_mcp_server("http://127.0.0.1:4319")
+    tools = await server.list_tools()
+    exposed_names = {t.name for t in tools}
+    assert exposed_names == set(MCP_TOOL_NAMES) == {"agent", "session", "mcp", "hub"}, (
+        f"Expected exact 4 domain OP tools, got: {sorted(exposed_names)}"
+    )
+
+    legacy_18 = {
+        "help",
+        "mcp_list_available",
+        "preset_list",
+        "preset_create",
+        "agent_create",
+        "agent_list",
+        "agent_update",
+        "agent_send",
+        "agent_get_messages",
+        "agent_cancel",
+        "agent_close",
+        "agent_reopen",
+        "agent_delete",
+        "usage_get",
+        "models_list",
+        "agent_session_list",
+        "agent_session_create",
+        "agent_session_switch",
+    }
+    assert exposed_names.isdisjoint(legacy_18)
+
+    # AST check: no legacy 18 flat tool handlers remain in server.py, and mcp_ops.py stays SDK-free
+    server_tree = ast.parse((SRC_ROOT / "mcp_bridge" / "server.py").read_text(encoding="utf-8"))
+    defined_funcs = {
+        node.name
+        for node in ast.walk(server_tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    leftovers = defined_funcs & legacy_18
+    assert not leftovers, f"Legacy flat MCP tool handlers still in server.py: {sorted(leftovers)}"
+
+    ops_imports = _imported_modules(SRC_ROOT / "logic" / "mcp_ops.py")
+    assert not _matches_forbidden(ops_imports, ("agy_sdk",))
+
+
 def _strip_js_comments(source: str) -> str:
     no_block = re.sub(r"/\*.*?\*/", "", source, flags=re.DOTALL)
     return re.sub(r"//.*", "", no_block)
@@ -224,11 +277,11 @@ def test_frontend_pure_ui_isolation() -> None:
     assert ui_dir.is_dir(), "web/ui/ directory must exist"
 
     js_files = sorted(ui_dir.glob("*.js"))
-    assert len(js_files) >= 11, (
-        f"Expected >=11 pure UI JS modules under {ui_dir}, got {len(js_files)}"
+    assert len(js_files) >= 12, (
+        f"Expected >=12 pure UI JS modules under {ui_dir}, got {len(js_files)}"
     )
     names = {f.name for f in js_files}
-    assert {"composer_popovers.js", "stream_renderer.js"} <= names, (
+    assert {"composer_popovers.js", "stream_renderer.js", "drawer_mcps.js"} <= names, (
         f"Missing required pure UI modules; got {sorted(names)}"
     )
     for js_file in js_files:

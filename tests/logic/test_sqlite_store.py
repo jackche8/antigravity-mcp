@@ -12,6 +12,8 @@ from agy_hub.logic.models import (
     AgentStatus,
     HubError,
     HubEvent,
+    McpCatalogRef,
+    McpCatalogSource,
     McpServerStored,
     McpTransport,
     Origin,
@@ -327,3 +329,107 @@ def test_sqlite_store_last_called_by_projection(tmp_path: Path) -> None:
         assert refreshed.last_called_by == src
         listed = store.list_agents(cwd=str(tmp_path))
         assert listed[0].last_called_by == src
+
+
+def test_sqlite_store_mcp_state_persistence_and_legacy_catalog_refs(tmp_path: Path) -> None:
+    """update_agent_mcp_state persists all 3 mount layers across restart & reads legacy refs."""
+    db_path = tmp_path / "mcp_state.db"
+    store = SQLiteStore(db_path)
+
+    created = store.create_agent(
+        agent_id="agt_mcp_state",
+        name="MCP Persistence",
+        cwd=str(tmp_path),
+        model=DEFAULT_MODEL,
+        preset_id=None,
+        preset_name="自定义",
+        exclude_default_components=True,
+        system_prompt="",
+        tools=["read_file"],
+        inherit_mcp=True,
+        catalog_refs=[
+            McpCatalogRef(name="codegraph", source=McpCatalogSource.GLOBAL, enabled=True)
+        ],
+        mcp_servers=[
+            McpServerStored(
+                name="custom_api",
+                transport=McpTransport.HTTP,
+                url="https://api.example/mcp",
+                headers={"Authorization": "Bearer secret"},
+                enabled=True,
+            )
+        ],
+        created_by=Origin.HUMAN,
+        active_step="Ready",
+        disabled_inherited_mcps=["ppwiki", "ppwiki", "  "],
+    )
+    assert created.disabled_inherited_mcps == ["ppwiki"]
+
+    # update_agent_config preserves disabled_inherited_mcps when omitted (None)
+    renamed = store.update_agent_config(
+        "agt_mcp_state",
+        name="MCP Persistence Renamed",
+        model=DEFAULT_MODEL,
+        exclude_default_components=True,
+        system_prompt="",
+        tools=["read_file"],
+        inherit_mcp=True,
+        catalog_refs=created.catalog_refs,
+        mcp_servers=[
+            McpServerStored(
+                name="custom_api",
+                transport=McpTransport.HTTP,
+                url="https://api.example/mcp",
+                headers={"Authorization": "Bearer secret"},
+                enabled=True,
+            )
+        ],
+    )
+    assert renamed is not None
+    assert renamed.disabled_inherited_mcps == ["ppwiki"]
+
+    # update_agent_mcp_state persists stopped catalog, stopped custom, and disabled inherited
+    updated = store.update_agent_mcp_state(
+        "agt_mcp_state",
+        catalog_refs=[
+            McpCatalogRef(name="codegraph", source=McpCatalogSource.GLOBAL, enabled=False)
+        ],
+        mcp_servers=[
+            McpServerStored(
+                name="custom_api",
+                transport=McpTransport.HTTP,
+                url="https://api.example/mcp",
+                headers={"Authorization": "Bearer secret"},
+                enabled=False,
+            )
+        ],
+        disabled_inherited_mcps=["ppwiki", "legacy_ws"],
+    )
+    assert updated is not None
+    assert updated.catalog_refs[0].enabled is False
+    assert updated.mcp_servers[0].enabled is False
+    assert updated.disabled_inherited_mcps == ["ppwiki", "legacy_ws"]
+
+    # Reopen store from disk -> state survives restart and secrets remain intact
+    reopened = SQLiteStore(db_path)
+    rec = reopened.get_agent_with_secrets("agt_mcp_state")
+    assert rec is not None
+    assert rec.summary.catalog_refs[0].enabled is False
+    assert rec.summary.mcp_servers[0].enabled is False
+    assert rec.stored_mcp_servers[0].headers == {"Authorization": "Bearer secret"}
+    assert rec.summary.disabled_inherited_mcps == ["ppwiki", "legacy_ws"]
+
+    # Legacy catalog_refs_json without "enabled" field deserializes to enabled=True
+    with reopened._tx() as conn:
+        conn.execute(
+            "UPDATE agents SET catalog_refs_json = ? WHERE agent_id = ?",
+            ('[{"name":"codegraph","source":"global"}]', "agt_mcp_state"),
+        )
+    legacy_read = reopened.get_agent("agt_mcp_state")
+    assert legacy_read is not None
+    assert legacy_read.catalog_refs == [
+        McpCatalogRef(name="codegraph", source=McpCatalogSource.GLOBAL, enabled=True)
+    ]
+    assert reopened.update_agent_mcp_state(
+        "agt_missing", catalog_refs=[], mcp_servers=[], disabled_inherited_mcps=[]
+    ) is None

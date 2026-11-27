@@ -170,8 +170,15 @@ class AgentService:
         self._turn_waiters: dict[str, set[asyncio.Event]] = {}
         self._agent_waiters: dict[str, set[asyncio.Event]] = {}
         self._deleted_agents: set[str] = set()
-        self._on_pool_changed: Callable[[], None] | None = None
+        self._busy_operations: dict[str, tuple[str, str]] = {}
+        self._inflight_prewarms: dict[str, set[asyncio.Task[AcpClient]]] = {}
+        self._on_pool_changed_callbacks: list[Callable[[], None]] = []
+        self._on_agent_cleanup_callbacks: list[Callable[[str], None]] = []
         self._shutting_down = False
+
+    @property
+    def is_shutting_down(self) -> bool:
+        return self._shutting_down
 
     @property
     def active_session_count(self) -> int:
@@ -192,12 +199,60 @@ class AgentService:
         """Return the shared per-agent short-hold lock owned by AgentService."""
         return self._lock_for(agent_id)
 
+    def is_busy_operation_locked(self, agent_id: str) -> bool:
+        """Return True when an exclusive non-turn operation (e.g. MCP prewarm) holds the slot."""
+        return agent_id in self._busy_operations
+
+    def assert_no_busy_operation_locked(self, agent_id: str) -> None:
+        """Raise 409 AGENT_BUSY if an exclusive operation (e.g. MCP prewarm) is in flight."""
+        busy = self._busy_operations.get(agent_id)
+        if busy is not None:
+            _token, label = busy
+            raise HubError(
+                "AGENT_BUSY",
+                f"Agent '{agent_id}' is busy with '{label}'; wait for it to finish.",
+                status_code=409,
+                details={"agent_id": agent_id, "operation": label},
+            )
+
+    def begin_busy_operation_locked(self, agent_id: str, label: str) -> str:
+        """Reserve exclusive non-turn operation slot under `agent_lock`; returns release token."""
+        self.assert_no_busy_operation_locked(agent_id)
+        token = new_id("op")
+        self._busy_operations[agent_id] = (token, label)
+        return token
+
+    def end_busy_operation_locked(self, agent_id: str, token: str) -> None:
+        """Release exclusive operation slot under `agent_lock` if token still matches."""
+        cur = self._busy_operations.get(agent_id)
+        if cur is not None and cur[0] == token:
+            self._busy_operations.pop(agent_id, None)
+
+    async def end_busy_operation(self, agent_id: str, token: str) -> None:
+        """Acquire `agent_lock` (if still present) and release exclusive operation slot cleanly."""
+        lock = self._agent_locks.get(agent_id)
+        if lock is None:
+            self.end_busy_operation_locked(agent_id, token)
+            return
+        async with lock:
+            self.end_busy_operation_locked(agent_id, token)
+
+    def has_live_task_locked(self, agent_id: str) -> bool:
+        """Return True if a turn or active operation task is still running for `agent_id`."""
+        task = self._active_tasks.get(agent_id)
+        return task is not None and not task.done()
+
+    def get_active_turn_id_locked(self, agent_id: str) -> str | None:
+        """Return active turn_id if a turn task is running (None if idle or compacting)."""
+        if not self.has_live_task_locked(agent_id):
+            return None
+        return self._active_turn_ids.get(agent_id)
+
     def assert_not_running_locked(self, agent_id: str) -> AgentSummary:
-        """Verify agent exists (not deleted) and is not running; call under agent_lock."""
+        """Verify agent exists (not deleted) and is not running/busy; call under agent_lock."""
         cur = self._require_record(agent_id).summary
-        has_live_task = (
-            agent_id in self._active_tasks and not self._active_tasks[agent_id].done()
-        )
+        self.assert_no_busy_operation_locked(agent_id)
+        has_live_task = self.has_live_task_locked(agent_id)
         if cur.status == AgentStatus.RUNNING or has_live_task:
             busy_op = (
                 f"turn '{cur.active_turn_id}'" if cur.active_turn_id else "an active operation"
@@ -211,7 +266,7 @@ class AgentService:
         return cur
 
     def assert_idle_and_open_locked(self, agent_id: str) -> AgentSummary:
-        """Verify agent exists, is not CLOSED, and is not RUNNING; call under agent_lock."""
+        """Verify agent exists, is not CLOSED, and is not RUNNING/busy; call under agent_lock."""
         cur = self._require_record(agent_id).summary
         if cur.status == AgentStatus.CLOSED:
             raise HubError(
@@ -220,9 +275,8 @@ class AgentService:
                 status_code=409,
                 details={"agent_id": agent_id},
             )
-        has_live_task = (
-            agent_id in self._active_tasks and not self._active_tasks[agent_id].done()
-        )
+        self.assert_no_busy_operation_locked(agent_id)
+        has_live_task = self.has_live_task_locked(agent_id)
         if cur.status == AgentStatus.RUNNING or has_live_task:
             busy_op = (
                 f"turn '{cur.active_turn_id}'" if cur.active_turn_id else "an active operation"
@@ -235,15 +289,27 @@ class AgentService:
             )
         return cur
 
-    def set_on_pool_changed(self, callback: Callable[[], None] | None) -> None:
+    def add_on_pool_changed(self, callback: Callable[[], None]) -> None:
         """Register an observer notified whenever live ACP pool or active-task state changes."""
-        self._on_pool_changed = callback
+        if callback not in self._on_pool_changed_callbacks:
+            self._on_pool_changed_callbacks.append(callback)
+
+    def add_on_agent_cleanup(self, callback: Callable[[str], None]) -> None:
+        """Register an observer notified when an Agent is closed or deleted to purge memory."""
+        if callback not in self._on_agent_cleanup_callbacks:
+            self._on_agent_cleanup_callbacks.append(callback)
 
     def _notify_pool_changed(self) -> None:
-        if self._shutting_down or self._on_pool_changed is None:
+        if self._shutting_down:
             return
-        with suppress(Exception):
-            self._on_pool_changed()
+        for cb in list(self._on_pool_changed_callbacks):
+            with suppress(Exception):
+                cb()
+
+    def _notify_agent_cleanup(self, agent_id: str) -> None:
+        for cb in list(self._on_agent_cleanup_callbacks):
+            with suppress(Exception):
+                cb(agent_id)
 
     def _put_pool_client(self, agent_id: str, client: AcpClient) -> None:
         self._acp_pool[agent_id] = client
@@ -269,6 +335,94 @@ class AgentService:
     ) -> AcpClient | None:
         """Evict live ACP client from pool under lock; caller MUST close() outside lock."""
         return self._evict_pool_client(agent_id, expected=expected)
+
+    def install_live_client_locked(self, agent_id: str, client: AcpClient) -> bool:
+        """Install a prewarmed live client into pool under lock if still open and not shutting down.
+
+        Returns False if shutting down, deleted, closed, or client died; caller MUST close outside
+        lock when False is returned.
+        """
+        if self._shutting_down or agent_id in self._deleted_agents or not client.is_alive:
+            return False
+        cur = self._store.get_agent(agent_id)
+        if cur is None or cur.status == AgentStatus.CLOSED:
+            return False
+        self._put_pool_client(agent_id, client)
+        return True
+
+    def rebuild_profile_for_agent(self, rec: AgentRecordWithSecrets) -> Path:
+        """Rebuild isolated `--gemini-dir` profile for `rec` including `disabled_inherited_mcps`."""
+        agent = rec.summary
+        return self._build_profile_for(
+            agent_id=agent.agent_id,
+            name=agent.name,
+            cwd=Path(agent.cwd),
+            system_prompt=agent.system_prompt,
+            exclude_default_components=agent.exclude_default_components,
+            tools=agent.tools,
+            inherit_mcp=agent.inherit_mcp,
+            catalog_refs=agent.catalog_refs,
+            mcp_servers=rec.stored_mcp_servers,
+            disabled_inherited_mcps=agent.disabled_inherited_mcps,
+        )
+
+    async def spawn_and_prewarm_acp(
+        self, agent_id: str, rec: AgentRecordWithSecrets
+    ) -> AcpClient:
+        """Spawn and immediately prewarm fresh `agy acp` preserving `conversation_id` history.
+
+        Tracked in `_inflight_prewarms` so `close_agent` / `delete_agent` / `shutdown_all_sessions`
+        can cancel & reap the subprocess cleanly with zero orphans. NEVER falls back to
+        `session_new` on `session_resume` error so historical `conversation_id` is never lost.
+        """
+        agent = rec.summary
+        profile_dir = self._profile_store.profile_dir(agent_id)
+
+        async def _do_prewarm() -> AcpClient:
+            client = AcpClient(
+                agy_bin=self._agy_bin,
+                profile_dir=profile_dir,
+                agent_id=agent_id,
+                control_rpc_timeout_sec=self._control_rpc_timeout_sec,
+                terminate_grace_sec=self._terminate_grace_sec,
+                command_override=self._acp_command_override,
+            )
+            try:
+                await client.start()
+                await client.initialize()
+                if agent.conversation_id:
+                    await client.session_resume(
+                        session_id=agent.conversation_id, cwd=agent.cwd, mcp_servers=[]
+                    )
+                    await client.session_set_model(
+                        session_id=agent.conversation_id, model_id=agent.model
+                    )
+                return client
+            except BaseException:
+                close_task = asyncio.create_task(client.close(force=True))
+                with suppress(BaseException):
+                    await asyncio.shield(close_task)
+                raise
+
+        task = asyncio.create_task(_do_prewarm(), name=f"prewarm-{agent_id}")
+        bucket = self._inflight_prewarms.setdefault(agent_id, set())
+        bucket.add(task)
+        try:
+            return await task
+        finally:
+            bucket.discard(task)
+            if not bucket:
+                self._inflight_prewarms.pop(agent_id, None)
+
+    async def cancel_inflight_prewarm_unlocked(self, agent_id: str) -> None:
+        """Cancel and await any in-flight ACP prewarm tasks for `agent_id` (zero orphans)."""
+        tasks = list(self._inflight_prewarms.get(agent_id, ()))
+        if not tasks:
+            return
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     def list_live_acp_entries(self) -> list[LiveAcpProcessEntry]:
         """Return read-only snapshots of all alive pooled ACP subprocesses (filters dead)."""
@@ -359,6 +513,7 @@ class AgentService:
             inherit_mcp=agent.inherit_mcp,
             catalog_refs=agent.catalog_refs,
             mcp_servers=rec.stored_mcp_servers,
+            disabled_inherited_mcps=agent.disabled_inherited_mcps,
         )
         client = AcpClient(
             agy_bin=self._agy_bin,
@@ -436,6 +591,7 @@ class AgentService:
         inherit_mcp: bool,
         catalog_refs: Sequence[McpCatalogRef],
         mcp_servers: Sequence[McpServerStored],
+        disabled_inherited_mcps: Sequence[str] = (),
     ) -> Path:
         return self._profile_store.build_profile(
             agent_id=agent_id,
@@ -447,6 +603,7 @@ class AgentService:
             inherit_mcp=inherit_mcp,
             catalog_refs=[hub_catalog_ref_to_sdk(r) for r in catalog_refs],
             mcp_servers=[hub_mcp_server_to_sdk(s) for s in mcp_servers],
+            disabled_inherited_mcps=disabled_inherited_mcps,
         )
 
     def snapshot_cancel_target_locked(
@@ -498,6 +655,9 @@ class AgentService:
             ev.set()
 
         tasks = list(self._active_tasks.values())
+        prewarm_tasks = [
+            pt for bucket in list(self._inflight_prewarms.values()) for pt in list(bucket)
+        ]
         clients = list(self._acp_pool.values())
         seen_ids = {id(c) for c in clients}
         for op_client, _sid in list(self._active_operation_acp.values()):
@@ -506,6 +666,12 @@ class AgentService:
                 clients.append(op_client)
         self._acp_pool.clear()
         self._active_started_mono.clear()
+
+        for pt in prewarm_tasks:
+            if not pt.done():
+                pt.cancel()
+        if prewarm_tasks:
+            await asyncio.gather(*prewarm_tasks, return_exceptions=True)
 
         for client in clients:
             with suppress(Exception):
@@ -855,6 +1021,7 @@ class AgentService:
             inherit_mcp=inherit_mcp,
             catalog_refs=catalog_refs,
             mcp_servers=stored_mcps,
+            disabled_inherited_mcps=(),
         )
         proj_created_obj = None
         try:
@@ -991,6 +1158,7 @@ class AgentService:
                     inherit_mcp=inherit_mcp,
                     catalog_refs=catalog_refs,
                     mcp_servers=stored_mcps,
+                    disabled_inherited_mcps=cur.disabled_inherited_mcps,
                 )
 
             updated = self._store.update_agent_config(
@@ -1053,6 +1221,7 @@ class AgentService:
             inherit_mcp=src.inherit_mcp,
             catalog_refs=src.catalog_refs,
             mcp_servers=rec.stored_mcp_servers,
+            disabled_inherited_mcps=src.disabled_inherited_mcps,
         )
         proj_created_obj = None
         try:
@@ -1073,6 +1242,7 @@ class AgentService:
                 inherit_mcp=src.inherit_mcp,
                 catalog_refs=list(src.catalog_refs),
                 mcp_servers=list(rec.stored_mcp_servers),
+                disabled_inherited_mcps=list(src.disabled_inherited_mcps),
                 created_by=req.created_by,
                 active_step="克隆就绪，等待指令",
             )
@@ -1103,12 +1273,15 @@ class AgentService:
         lock = self._lock_for(agent_id)
         live_client: AcpClient | None = None
         while True:
+            await self.cancel_inflight_prewarm_unlocked(agent_id)
             async with lock:
                 cur = self._require_record(agent_id).summary
                 target = self.snapshot_cancel_target_locked(
                     agent_id, cur, "关闭会话前自动中止"
                 )
                 if target is None:
+                    if self._inflight_prewarms.get(agent_id):
+                        continue
                     live_client = self._evict_pool_client(agent_id)
                     if cur.status == AgentStatus.CLOSED:
                         updated = cur
@@ -1135,6 +1308,7 @@ class AgentService:
             after = self._store.get_agent(agent_id)
             if after is not None and after.status == AgentStatus.CLOSED:
                 self._profile_store.remove_profile(agent_id)
+                self._notify_agent_cleanup(agent_id)
         self._notify_agent_waiters(agent_id)
         return updated
 
@@ -1156,6 +1330,7 @@ class AgentService:
                 inherit_mcp=cur.inherit_mcp,
                 catalog_refs=cur.catalog_refs,
                 mcp_servers=rec.stored_mcp_servers,
+                disabled_inherited_mcps=cur.disabled_inherited_mcps,
             )
             updated = self._store.update_agent_runtime(
                 agent_id,
@@ -1181,6 +1356,7 @@ class AgentService:
 
         if target is not None:
             await self.cancel_and_settle_unlocked(agent_id, target)
+        await self.cancel_inflight_prewarm_unlocked(agent_id)
 
         async with lock:
             live_client = self._evict_pool_client(agent_id)
@@ -1189,6 +1365,7 @@ class AgentService:
             self._store.delete_agent(agent_id)
             if self._upload_store is not None:
                 self._upload_store.cleanup_agent_uploads(agent_id)
+            self._notify_agent_cleanup(agent_id)
             self._event_bus.publish_durable(
                 HubEvent(
                     type="agent.deleted",
@@ -1244,10 +1421,10 @@ class AgentService:
                         status_code=409,
                         details={"agent_id": agent_id},
                     )
+                # Reject send (even with interrupt=True) while an exclusive MCP prewarm holds slot
+                self.assert_no_busy_operation_locked(agent_id)
 
-                has_live_task = (
-                    agent_id in self._active_tasks and not self._active_tasks[agent_id].done()
-                )
+                has_live_task = self.has_live_task_locked(agent_id)
                 if cur.status == AgentStatus.RUNNING and has_live_task:
                     if not req.interrupt:
                         busy_op = (
@@ -1577,10 +1754,24 @@ class AgentService:
     ) -> tuple[AcpClient, str]:
         agent = rec.summary
         existing = self._acp_pool.get(agent.agent_id)
-        if existing is not None and existing.is_alive and agent.conversation_id:
-            return existing, agent.conversation_id
-
-        if existing is not None:
+        if existing is not None and existing.is_alive:
+            if agent.conversation_id:
+                return existing, agent.conversation_id
+            # Reuse prewarmed alive client that has not opened an ACP session yet
+            try:
+                sid = await existing.session_new(cwd=agent.cwd, mcp_servers=[])
+                await existing.session_set_model(session_id=sid, model_id=agent.model)
+                updated = self._store.update_agent_runtime(
+                    agent.agent_id, conversation_id=sid, set_conversation_id=True
+                )
+                if updated is not None:
+                    self._publish_agent_updated(updated)
+                return existing, sid
+            except AcpError:
+                self._evict_pool_client(agent.agent_id, expected=existing)
+                with suppress(Exception):
+                    await existing.close()
+        elif existing is not None:
             self._evict_pool_client(agent.agent_id, expected=existing)
             with suppress(Exception):
                 await existing.close()
@@ -1596,6 +1787,7 @@ class AgentService:
             inherit_mcp=agent.inherit_mcp,
             catalog_refs=agent.catalog_refs,
             mcp_servers=rec.stored_mcp_servers,
+            disabled_inherited_mcps=agent.disabled_inherited_mcps,
         )
         client = AcpClient(
             agy_bin=self._agy_bin,

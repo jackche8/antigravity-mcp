@@ -14,7 +14,7 @@ import uvicorn
 from agy_hub.api.app import create_app
 from agy_hub.config import HubConfig
 from agy_hub.logic.hub_client import HubClient
-from agy_hub.logic.models import HubError, Origin, TurnStatus
+from agy_hub.logic.models import CompactStatus, HubError, Origin, TurnStatus
 from agy_hub.mcp_bridge.server import main as mcp_main
 
 EXIT_COMPLETED = 0
@@ -263,6 +263,9 @@ async def _cmd_sessions(
     q: str | None = None,
     title: str | None = None,
     session_id: str | None = None,
+    focus: str | None = None,
+    wait: bool = False,
+    timeout_sec: float = 120.0,
     as_json: bool,
 ) -> int:
     try:
@@ -292,6 +295,30 @@ async def _cmd_sessions(
                     active_sid = detail.active_session_id or ""
                     sys.stdout.write(f"{detail.agent_id}\t{active_sid}\t{len(detail.turns)}\n")
                 return EXIT_COMPLETED
+            if action == "compact":
+                compacted = await client.compact_session(
+                    agent_id,
+                    focus=focus,
+                    wait=wait,
+                    timeout_sec=timeout_sec,
+                )
+                if as_json:
+                    sys.stdout.write(compacted.model_dump_json() + "\n")
+                else:
+                    sys.stdout.write(
+                        f"{compacted.compact_id}\t{compacted.status.value}\t"
+                        f"{compacted.session_id}\ttimed_out={compacted.timed_out}\n"
+                    )
+                if compacted.timed_out:
+                    sys.stderr.write(
+                        f"Session compaction '{compacted.compact_id}' timed out after "
+                        f"{timeout_sec}s.\n"
+                    )
+                    return EXIT_TIMEOUT
+                if compacted.status == CompactStatus.CANCELLED:
+                    sys.stderr.write(f"Session compaction '{compacted.compact_id}' cancelled.\n")
+                    return EXIT_CANCELLED
+                return EXIT_COMPLETED
             if action == "delete":
                 assert session_id is not None
                 deleted = await client.delete_session(agent_id, session_id)
@@ -299,6 +326,157 @@ async def _cmd_sessions(
                     sys.stdout.write(deleted.model_dump_json() + "\n")
                 else:
                     sys.stdout.write(f"deleted\t{deleted.session_id}\n")
+                return EXIT_COMPLETED
+    except HubError as exc:
+        return _print_error(exc, as_json=as_json)
+    return EXIT_ERROR
+
+
+async def _cmd_mcps(
+    hub_url: str,
+    *,
+    action: str,
+    agent_id: str | None = None,
+    name: str | None = None,
+    project_id: str | None = None,
+    cwd: str | None = None,
+    interrupt: bool = False,
+    only_running: bool = False,
+    as_json: bool,
+) -> int:
+    try:
+        async with HubClient(hub_url) as client:
+            if action == "catalog":
+                cat = await client.list_mcp_catalog(cwd=cwd)
+                if as_json:
+                    sys.stdout.write(cat.model_dump_json() + "\n")
+                else:
+                    for item in cat.items:
+                        blocked = f"\tblocked={item.blocked_reason}" if item.blocked_reason else ""
+                        sys.stdout.write(
+                            f"{item.name}\t{item.source.value}\t{item.transport.value}"
+                            f"\tenabled={item.enabled}{blocked}\n"
+                        )
+                return EXIT_COMPLETED
+
+            if action == "status":
+                if agent_id is not None:
+                    view = await client.get_agent_mcps(agent_id)
+                    if name is not None:
+                        matched = next((m for m in view.mcps if m.name == name), None)
+                        if matched is None:
+                            raise HubError(
+                                "MCP_NOT_MOUNTED",
+                                f"MCP server '{name}' is not mounted on agent '{agent_id}'.",
+                                status_code=404,
+                                details={"agent_id": agent_id, "name": name},
+                            )
+                        if as_json:
+                            payload = {
+                                "agent_id": view.agent_id,
+                                "agent_status": view.agent_status.value,
+                                "acp_pid": view.acp_pid,
+                                "conversation_id": view.conversation_id,
+                                "mcp": matched.model_dump(mode="json"),
+                            }
+                            sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+                        else:
+                            sys.stdout.write(
+                                f"{matched.name}\t{matched.source_kind.value}\t"
+                                f"{matched.connection_state.value}\tenabled={matched.enabled}\n"
+                            )
+                        return EXIT_COMPLETED
+                    if as_json:
+                        sys.stdout.write(view.model_dump_json() + "\n")
+                    else:
+                        sys.stdout.write(
+                            f"{view.agent_id}\tstatus={view.agent_status.value}\t"
+                            f"pid={view.acp_pid or '-'}\tmcps={len(view.mcps)}\n"
+                        )
+                        for m in view.mcps:
+                            sys.stdout.write(
+                                f"  {m.name}\t{m.source_kind.value}\t"
+                                f"{m.connection_state.value}\tenabled={m.enabled}\n"
+                            )
+                    return EXIT_COMPLETED
+
+                runtime = await client.get_mcps_runtime(
+                    project_id=project_id, cwd=cwd, name=name
+                )
+                if as_json:
+                    sys.stdout.write(runtime.model_dump_json() + "\n")
+                else:
+                    for grp in runtime.items:
+                        sys.stdout.write(
+                            f"{grp.name}\ttotal={grp.total_agents}\tidle={grp.idle_count}\t"
+                            f"running={grp.running_count}\tstopped={grp.stopped_count}\t"
+                            f"closed={grp.closed_count}\terror={grp.error_count}\n"
+                        )
+                return EXIT_COMPLETED
+
+            if action == "start":
+                assert agent_id is not None and name is not None
+                started = await client.start_agent_mcp(
+                    agent_id, name=name, interrupt=interrupt, source=Origin.CLI.value
+                )
+                if as_json:
+                    sys.stdout.write(started.model_dump_json() + "\n")
+                else:
+                    sys.stdout.write(
+                        f"started\t{started.agent_id}\t{started.mcp_name}\t"
+                        f"pid={started.acp_pid or '-'}\tresumed={started.resumed_turn_id or '-'}\n"
+                    )
+                return EXIT_COMPLETED
+
+            if action == "stop":
+                assert agent_id is not None and name is not None
+                stopped = await client.stop_agent_mcp(
+                    agent_id, name=name, interrupt=interrupt, source=Origin.CLI.value
+                )
+                if as_json:
+                    sys.stdout.write(stopped.model_dump_json() + "\n")
+                else:
+                    sys.stdout.write(
+                        f"stopped\t{stopped.agent_id}\t{stopped.mcp_name}\t"
+                        f"pid={stopped.acp_pid or '-'}\tresumed={stopped.resumed_turn_id or '-'}\n"
+                    )
+                return EXIT_COMPLETED
+
+            if action == "reconnect":
+                if agent_id is not None:
+                    reconnected = await client.reconnect_agent_mcp(
+                        agent_id, name=name, interrupt=interrupt, source=Origin.CLI.value
+                    )
+                    if as_json:
+                        sys.stdout.write(reconnected.model_dump_json() + "\n")
+                    else:
+                        target_label = reconnected.mcp_name or "*"
+                        sys.stdout.write(
+                            f"reconnected\t{reconnected.agent_id}\t{target_label}\t"
+                            f"pid={reconnected.acp_pid or '-'}\t"
+                            f"resumed={reconnected.resumed_turn_id or '-'}\n"
+                        )
+                    return EXIT_COMPLETED
+
+                assert name is not None
+                batch = await client.batch_reconnect_mcp(
+                    name=name,
+                    interrupt=interrupt,
+                    only_running=only_running,
+                    project_id=project_id,
+                    cwd=cwd,
+                    source=Origin.CLI.value,
+                )
+                if as_json:
+                    sys.stdout.write(batch.model_dump_json() + "\n")
+                else:
+                    sys.stdout.write(
+                        f"{batch.name}\treconnected={len(batch.reconnected_ids)}\t"
+                        f"resumed={len(batch.resumed_ids)}\t"
+                        f"skipped_running={len(batch.skipped_running_ids)}\t"
+                        f"skipped_closed={len(batch.skipped_closed_ids)}\t"
+                        f"failed={len(batch.failed)}\n"
+                    )
                 return EXIT_COMPLETED
     except HubError as exc:
         return _print_error(exc, as_json=as_json)
@@ -471,10 +649,59 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ses_switch.add_argument("agent_id")
     p_ses_switch.add_argument("session_id")
     _add_leaf_hub_flags(p_ses_switch, inherit_json=True)
+    p_ses_compact = ses_sub.add_parser(
+        "compact", help="Compact an idle Agent's active session in-place"
+    )
+    p_ses_compact.add_argument("agent_id")
+    p_ses_compact.add_argument("--focus", default=None)
+    p_ses_compact.add_argument("--wait", action="store_true")
+    p_ses_compact.add_argument("--timeout", type=float, default=120.0)
+    _add_leaf_hub_flags(p_ses_compact, inherit_json=True)
     p_ses_del = ses_sub.add_parser("delete", help="Delete an inactive session")
     p_ses_del.add_argument("agent_id")
     p_ses_del.add_argument("session_id")
     _add_leaf_hub_flags(p_ses_del, inherit_json=True)
+
+    p_mcps = sub.add_parser(
+        "mcps", help="Inspect, start, stop, and hot-reconnect Agent-mounted MCP servers"
+    )
+    p_mcps.add_argument("--hub-url", default=argparse.SUPPRESS)
+    p_mcps.add_argument("--json", action="store_true", dest="as_json", default=False)
+    mcps_sub = p_mcps.add_subparsers(dest="mcps_cmd", required=True)
+
+    p_mcps_cat = mcps_sub.add_parser("catalog", help="Discover read-only 5-file MCP catalog")
+    p_mcps_cat.add_argument("--cwd", default=None)
+    _add_leaf_hub_flags(p_mcps_cat, inherit_json=True)
+
+    p_mcps_status = mcps_sub.add_parser("status", help="Inspect per-Agent or runtime MCP status")
+    p_mcps_status.add_argument("--agent", dest="agent_id", default=None)
+    p_mcps_status.add_argument("--project-id", dest="project_id", default=None)
+    p_mcps_status.add_argument("--cwd", default=None)
+    p_mcps_status.add_argument("--name", default=None)
+    _add_leaf_hub_flags(p_mcps_status, inherit_json=True)
+
+    p_mcps_start = mcps_sub.add_parser("start", help="Start a stopped mounted MCP on an Agent")
+    p_mcps_start.add_argument("agent_id")
+    p_mcps_start.add_argument("name")
+    p_mcps_start.add_argument("--interrupt", action="store_true")
+    _add_leaf_hub_flags(p_mcps_start, inherit_json=True)
+
+    p_mcps_stop = mcps_sub.add_parser("stop", help="Stop a mounted MCP on an Agent (keep config)")
+    p_mcps_stop.add_argument("agent_id")
+    p_mcps_stop.add_argument("name")
+    p_mcps_stop.add_argument("--interrupt", action="store_true")
+    _add_leaf_hub_flags(p_mcps_stop, inherit_json=True)
+
+    p_mcps_rec = mcps_sub.add_parser(
+        "reconnect", help="Reconnect MCPs on one Agent or batch-reconnect across Agents by name"
+    )
+    p_mcps_rec.add_argument("--agent", dest="agent_id", default=None)
+    p_mcps_rec.add_argument("--name", default=None)
+    p_mcps_rec.add_argument("--interrupt", action="store_true")
+    p_mcps_rec.add_argument("--only-running", action="store_true")
+    p_mcps_rec.add_argument("--project-id", dest="project_id", default=None)
+    p_mcps_rec.add_argument("--cwd", default=None)
+    _add_leaf_hub_flags(p_mcps_rec, inherit_json=True)
 
     p_runtime = sub.add_parser(
         "runtime", help="Inspect agy CLI version, run updates, and switch outdated ACP processes"
@@ -606,6 +833,38 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 q=getattr(args, "q", None),
                 title=getattr(args, "title", None),
                 session_id=getattr(args, "session_id", None),
+                focus=getattr(args, "focus", None),
+                wait=bool(getattr(args, "wait", False)),
+                timeout_sec=float(getattr(args, "timeout", 120.0)),
+                as_json=args.as_json,
+            )
+        )
+    if args.command == "mcps":
+        if args.mcps_cmd == "status":
+            if args.agent_id is not None and (args.project_id is not None or args.cwd is not None):
+                parser.error("mcps status: --agent cannot be combined with --project-id or --cwd")
+        elif args.mcps_cmd == "reconnect":
+            if args.agent_id is None and args.name is None:
+                parser.error("mcps reconnect: requires at least one of --agent or --name")
+            if args.agent_id is not None and (
+                args.project_id is not None or args.cwd is not None or args.only_running
+            ):
+                parser.error(
+                    "mcps reconnect: --agent cannot be combined with --project-id, --cwd, "
+                    "or --only-running"
+                )
+            if args.only_running and not args.interrupt:
+                parser.error("mcps reconnect: --only-running requires --interrupt")
+        return asyncio.run(
+            _cmd_mcps(
+                cfg.hub_url,
+                action=args.mcps_cmd,
+                agent_id=getattr(args, "agent_id", None),
+                name=getattr(args, "name", None),
+                project_id=getattr(args, "project_id", None),
+                cwd=getattr(args, "cwd", None),
+                interrupt=bool(getattr(args, "interrupt", False)),
+                only_running=bool(getattr(args, "only_running", False)),
                 as_json=args.as_json,
             )
         )

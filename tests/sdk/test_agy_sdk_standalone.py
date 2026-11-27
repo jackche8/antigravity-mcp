@@ -46,6 +46,7 @@ from agy_sdk import (
     parse_agy_version_output,
     parse_mcp_servers_json,
     read_updater_state,
+    resolve_agent_mcp_mounts,
     resolve_agy_executable,
     resolve_mcp_server_names,
 )
@@ -1081,3 +1082,156 @@ async def test_acp_client_server_version_and_runtime_client(tmp_path: Path) -> N
     finally:
         server.close()
         await server.wait_closed()
+
+
+def test_resolve_agent_mcp_mounts_three_layer_precedence_and_agent_passthrough(
+    tmp_path: Path,
+) -> None:
+    """Single-source 3-layer MCP resolution, disabled overrides, exemption & AgyAgent wiring."""
+    gemini = tmp_path / "gemini"
+    (gemini / "config").mkdir(parents=True)
+    (gemini / "config" / "mcp_config.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "global_keep": {"command": "g-keep", "args": ["--ok"]},
+                    "global_stop": {"command": "g-stop", "args": []},
+                    "shared_srv": {"command": "shared-global", "args": []},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    proj = tmp_path / "proj"
+    (proj / ".git").mkdir(parents=True)
+    (proj / ".agents").mkdir()
+    (proj / ".agents" / "mcp_config.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "ws_stop": {"command": "ws-stop-bin", "args": []},
+                    "shared_srv": {"command": "shared-proj-agy", "args": ["--ws"]},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. Precedence: custom > catalog > inherited; high-precedence disabled removes lower layer;
+    #    disabled_inherited_mcps filters ONLY inherited (does NOT override enabled catalog/custom).
+    plan = resolve_agent_mcp_mounts(
+        gemini,
+        proj,
+        inherit_mcp=True,
+        catalog_refs=(
+            # Duplicate-name multi-source converges by SOURCE_PRECEDENCE (project_agy > global)
+            McpCatalogRef(name="shared_srv", source=McpCatalogSource.GLOBAL, enabled=True),
+            McpCatalogRef(name="shared_srv", source=McpCatalogSource.PROJECT_AGY, enabled=True),
+            # Disabled catalog ref overrides inherited ws_stop AND is exempt from missing check
+            McpCatalogRef(name="ws_stop", source=McpCatalogSource.PROJECT_AGY, enabled=False),
+            McpCatalogRef(name="vanished_ref", source=McpCatalogSource.GLOBAL, enabled=False),
+        ),
+        mcp_servers=(
+            # High-precedence disabled custom overrides inherited global_keep
+            McpServerConfig(
+                name="global_keep",
+                transport=McpTransport.STDIO,
+                command="custom-disabled",
+                enabled=False,
+            ),
+            McpServerConfig(
+                name="custom_on",
+                transport=McpTransport.HTTP,
+                url="https://custom.local/mcp",
+                enabled=True,
+            ),
+        ),
+        # shared_srv listed in disabled_inherited_mcps MUST stay enabled via catalog layer!
+        disabled_inherited_mcps=("global_stop", "shared_srv"),
+        strict=True,
+    )
+    by_name = {m.name: m for m in plan.mounts}
+    assert by_name["shared_srv"].source_kind == "catalog"
+    assert by_name["shared_srv"].catalog_source == McpCatalogSource.PROJECT_AGY
+    assert by_name["shared_srv"].enabled is True
+    assert by_name["global_keep"].source_kind == "custom"
+    assert by_name["global_keep"].enabled is False
+    assert by_name["ws_stop"].source_kind == "catalog"
+    assert by_name["ws_stop"].enabled is False
+    assert by_name["global_stop"].source_kind == "inherited"
+    assert by_name["global_stop"].enabled is False
+    assert by_name["vanished_ref"].enabled is False
+    assert by_name["vanished_ref"].missing_reason is not None
+
+    assert set(plan.effective_servers.keys()) == {"shared_srv", "custom_on"}
+    assert plan.effective_servers["shared_srv"].command == "shared-proj-agy"
+    assert (
+        {"global_keep", "ws_stop", "global_stop", "vanished_ref"}
+        <= plan.explicitly_disabled_names
+    )
+    assert "shared_srv" not in plan.explicitly_disabled_names
+
+    # 2. strict=True rejects enabled missing catalog ref AND disabled self-hub catalog ref
+    with pytest.raises(AgyValidationError) as missing_err:
+        resolve_agent_mcp_mounts(
+            gemini,
+            proj,
+            inherit_mcp=False,
+            catalog_refs=(
+                McpCatalogRef(name="vanished_ref", source=McpCatalogSource.GLOBAL, enabled=True),
+            ),
+            mcp_servers=(),
+            strict=True,
+        )
+    assert missing_err.value.code == "MCP_CATALOG_MISSING"
+
+    with pytest.raises(AgyValidationError) as self_err:
+        resolve_agent_mcp_mounts(
+            gemini,
+            proj,
+            inherit_mcp=False,
+            catalog_refs=(
+                McpCatalogRef(name="agy-hub", source=McpCatalogSource.GLOBAL, enabled=False),
+            ),
+            mcp_servers=(),
+            strict=True,
+        )
+    assert self_err.value.code == "RECURSIVE_MCP_FORBIDDEN"
+
+    # 3. strict=False degrades deleted cwd & missing catalog ref cleanly without raising
+    degraded = resolve_agent_mcp_mounts(
+        gemini,
+        tmp_path / "deleted_cwd",
+        inherit_mcp=True,
+        catalog_refs=(
+            McpCatalogRef(name="vanished_ref", source=McpCatalogSource.GLOBAL, enabled=True),
+        ),
+        mcp_servers=(),
+        strict=False,
+    )
+    assert degraded.warnings
+    deg_map = {m.name: m for m in degraded.mounts}
+    assert deg_map["global_keep"].enabled is True
+    assert deg_map["vanished_ref"].server is None
+    assert deg_map["vanished_ref"].missing_reason is not None
+    assert "vanished_ref" not in degraded.effective_servers
+
+    # 4. AgyAgentConfig.disabled_inherited_mcps forwards through AgyAgent._ensure_profile_dir
+    cfg = AgyAgentConfig(
+        cwd=proj,
+        agent_id="sdk_disabled_inh",
+        inherit_mcp=True,
+        disabled_inherited_mcps=("ws_stop", "global_stop"),
+        profiles_dir=tmp_path / "profiles",
+        global_gemini_dir=gemini,
+    )
+    agent = AgyAgent(cfg)
+    prof_dir = agent._ensure_profile_dir()
+    mcp_data = json.loads((prof_dir / "config" / "mcp_config.json").read_text(encoding="utf-8"))[
+        "mcpServers"
+    ]
+    assert mcp_data["global_keep"]["command"] == "g-keep"
+    assert mcp_data["shared_srv"]["command"] == "shared-proj-agy"
+    assert mcp_data["ws_stop"] == {"command": "/bin/false", "disabled": True}
+    assert mcp_data["global_stop"] == {"command": "/bin/false", "disabled": True}

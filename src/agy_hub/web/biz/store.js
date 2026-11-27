@@ -143,6 +143,20 @@ function reconcileCompactingState(state, agentRecord) {
   }
 }
 
+function syncAgentMcpsStatus(state, agentId, status) {
+  if (!agentId || !status) return;
+  const entry = state.agentMcpsByAgent?.[agentId];
+  if (entry?.data && entry.data.agent_status !== status) {
+    state.agentMcpsByAgent = {
+      ...state.agentMcpsByAgent,
+      [agentId]: {
+        ...entry,
+        data: { ...entry.data, agent_status: status },
+      },
+    };
+  }
+}
+
 function updateAgentFields(state, agentId, patch) {
   let changed = false;
   const nextAgents = state.agents.map((agent) => {
@@ -156,6 +170,9 @@ function updateAgentFields(state, agentId, patch) {
   if (state.selectedAgentDetail && state.selectedAgentDetail.agent_id === agentId) {
     state.selectedAgentDetail = { ...state.selectedAgentDetail, ...patch };
     changed = true;
+  }
+  if (patch.status) {
+    syncAgentMcpsStatus(state, agentId, patch.status);
   }
   return changed;
 }
@@ -230,6 +247,18 @@ export function createStore() {
       pendingAgents: {},
       actionNotice: '',
       actionError: null,
+    },
+    agentMcpsByAgent: {},
+    mcpsRuntime: {
+      loading: false,
+      data: null,
+      error: null,
+      actionNotice: '',
+      actionError: null,
+    },
+    mcpPending: {
+      singleByAgent: {},
+      batchByKey: {},
     },
     recentModels: loadRecentModels(),
     popover: {
@@ -312,6 +341,18 @@ export function createStore() {
     return state.agents.find((a) => a.agent_id === state.selectedAgentId) || null;
   }
 
+  function ensureAgentMcpsEntry(agentId) {
+    const existing = state.agentMcpsByAgent[agentId];
+    if (existing) return existing;
+    return {
+      loading: false,
+      data: null,
+      error: null,
+      actionNotice: '',
+      actionError: null,
+    };
+  }
+
   return Object.freeze({
     getState() {
       return state;
@@ -335,6 +376,8 @@ export function createStore() {
         usage: state.usage,
         modelsCatalog: state.modelsCatalog,
         runtime: state.runtime,
+        mcpsRuntime: state.mcpsRuntime,
+        mcpPending: state.mcpPending,
         loading: state.loading,
         error: state.error,
         mobileOpen: state.mobileRailOpen,
@@ -355,6 +398,8 @@ export function createStore() {
         projects: state.projects,
         agents: state.agents,
         selectedAgent: activeDetail,
+        agentMcpsByAgent: state.agentMcpsByAgent,
+        mcpPending: state.mcpPending,
         modelsCatalog: state.modelsCatalog,
         recentModels: state.recentModels,
         pagination: state.pagination,
@@ -401,6 +446,9 @@ export function createStore() {
         usage: state.usage,
         modelsCatalog: state.modelsCatalog,
         runtime: state.runtime,
+        agentMcpsByAgent: state.agentMcpsByAgent,
+        mcpsRuntime: state.mcpsRuntime,
+        mcpPending: state.mcpPending,
         history: state.history,
         fsBrowser: state.fsBrowser,
         agent,
@@ -444,6 +492,7 @@ export function createStore() {
         state.agents = sortAgentsByActivity(agentList.items || []);
         for (const ag of state.agents) {
           reconcileCompactingState(state, ag);
+          syncAgentMcpsStatus(state, ag.agent_id, ag.status);
         }
       }
       if (presetList) {
@@ -556,6 +605,7 @@ export function createStore() {
       const { turns, compacts, ...summary } = detail;
       state.agents = upsertAgentSummary(state.agents, summary);
       reconcileCompactingState(state, detail);
+      syncAgentMcpsStatus(state, detail.agent_id, detail.status);
       if (state.selectedAgentId === detail.agent_id) {
         const prev = state.selectedAgentDetail;
         const switchedSession =
@@ -592,6 +642,7 @@ export function createStore() {
       } = detail;
       state.agents = upsertAgentSummary(state.agents, summary);
       reconcileCompactingState(state, summary);
+      syncAgentMcpsStatus(state, detail.agent_id, summary.status);
       if (state.selectedAgentDetail && state.selectedAgentDetail.agent_id === detail.agent_id) {
         state.selectedAgentDetail = {
           ...state.selectedAgentDetail,
@@ -1039,6 +1090,71 @@ export function createStore() {
       emit('runtime-ui');
     },
 
+    setAgentMcps(agentId, patch, { reason = 'agent-mcps' } = {}) {
+      if (!agentId) return;
+      const prev = ensureAgentMcpsEntry(agentId);
+      state.agentMcpsByAgent = {
+        ...state.agentMcpsByAgent,
+        [agentId]: { ...prev, ...patch },
+      };
+      emit(reason, { agentId });
+    },
+
+    setMcpsRuntime(patch, { reason = 'mcps-runtime' } = {}) {
+      state.mcpsRuntime = { ...state.mcpsRuntime, ...patch };
+      emit(reason);
+    },
+
+    setSingleMcpPending(agentId, { wholeAgent = false, name = null, active = false } = {}) {
+      if (!agentId) return;
+      const prevEntry = state.mcpPending.singleByAgent[agentId] || {
+        wholeAgent: false,
+        names: [],
+      };
+      const namesSet = new Set(Array.isArray(prevEntry.names) ? prevEntry.names : []);
+      let nextWhole = Boolean(prevEntry.wholeAgent);
+      if (wholeAgent) {
+        nextWhole = Boolean(active);
+      }
+      if (name) {
+        if (active) {
+          namesSet.add(String(name));
+        } else {
+          namesSet.delete(String(name));
+        }
+      }
+      const nextSingle = { ...state.mcpPending.singleByAgent };
+      if (!nextWhole && namesSet.size === 0) {
+        delete nextSingle[agentId];
+      } else {
+        nextSingle[agentId] = {
+          wholeAgent: nextWhole,
+          names: Array.from(namesSet),
+        };
+      }
+      state.mcpPending = {
+        ...state.mcpPending,
+        singleByAgent: nextSingle,
+      };
+      emit('mcp-pending', { agentId });
+    },
+
+    setBatchMcpPending(mcpName, mode, active) {
+      if (!mcpName || !mode) return;
+      const key = `${mcpName}::${mode}`;
+      const nextBatch = { ...state.mcpPending.batchByKey };
+      if (active) {
+        nextBatch[key] = true;
+      } else {
+        delete nextBatch[key];
+      }
+      state.mcpPending = {
+        ...state.mcpPending,
+        batchByKey: nextBatch,
+      };
+      emit('mcp-pending');
+    },
+
     setHistory(patch) {
       state.history = { ...state.history, ...patch };
       emit('history');
@@ -1158,6 +1274,7 @@ export function createStore() {
           if (!updated) return { needsResync: false };
           state.agents = upsertAgentSummary(state.agents, updated);
           reconcileCompactingState(state, updated);
+          syncAgentMcpsStatus(state, updated.agent_id, updated.status);
           if (state.selectedAgentDetail && state.selectedAgentDetail.agent_id === updated.agent_id) {
             state.selectedAgentDetail = {
               ...state.selectedAgentDetail,
@@ -1171,7 +1288,7 @@ export function createStore() {
             };
           }
           emit('sse:agent.updated');
-          return { needsResync: false };
+          return { needsResync: false, updatedAgentId: updated.agent_id };
         }
 
         case 'agent.deleted': {
@@ -1184,6 +1301,16 @@ export function createStore() {
           delete state.switchingModelByAgent[deletedId];
           delete state.latestWaitByAgent[deletedId];
           delete state.compactingByAgent[deletedId];
+          if (Object.prototype.hasOwnProperty.call(state.agentMcpsByAgent, deletedId)) {
+            const nextMcps = { ...state.agentMcpsByAgent };
+            delete nextMcps[deletedId];
+            state.agentMcpsByAgent = nextMcps;
+          }
+          if (Object.prototype.hasOwnProperty.call(state.mcpPending.singleByAgent, deletedId)) {
+            const nextSingle = { ...state.mcpPending.singleByAgent };
+            delete nextSingle[deletedId];
+            state.mcpPending = { ...state.mcpPending, singleByAgent: nextSingle };
+          }
           let nextSelectedId = null;
           let selectionChanged = false;
           if (state.selectedAgentId === deletedId) {
@@ -1763,6 +1890,41 @@ export function createStore() {
             );
             emit('sse:runtime.updated');
             return { needsResync: false, runtimeVersionChanged };
+          }
+          return { needsResync: false };
+        }
+
+        case 'mcp.updated': {
+          const view = payload.agent_mcps;
+          const targetId = view?.agent_id || agentId;
+          if (targetId && view && typeof view === 'object') {
+            const prev = ensureAgentMcpsEntry(targetId);
+            state.agentMcpsByAgent = {
+              ...state.agentMcpsByAgent,
+              [targetId]: {
+                ...prev,
+                loading: false,
+                data: view,
+                error: null,
+              },
+            };
+            emit('sse:mcp.updated', { agentId: targetId });
+            return { needsResync: false, mcpUpdatedAgentId: targetId };
+          }
+          return { needsResync: false };
+        }
+
+        case 'mcp.runtime_updated': {
+          const snap = payload.runtime;
+          if (snap && typeof snap === 'object') {
+            state.mcpsRuntime = {
+              ...state.mcpsRuntime,
+              loading: false,
+              data: snap,
+              error: null,
+            };
+            emit('sse:mcp.runtime_updated');
+            return { needsResync: false, mcpsRuntimeUpdated: true };
           }
           return { needsResync: false };
         }

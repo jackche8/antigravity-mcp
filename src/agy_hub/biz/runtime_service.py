@@ -601,6 +601,18 @@ class RuntimeService:
 
             agent_name = cur.name
             active_session_id_before = cur.active_session_id
+            if self._agent_service.is_busy_operation_locked(aid):
+                if is_single:
+                    self._agent_service.assert_no_busy_operation_locked(aid)
+                live_busy = self._agent_service.get_live_client_locked(aid)
+                return ProcessSwitchItem(
+                    agent_id=aid,
+                    agent_name=agent_name,
+                    outcome=ProcessSwitchOutcome.SKIPPED,
+                    reason="agent_busy_operation",
+                    previous_version=live_busy.server_version if live_busy is not None else None,
+                    previous_pid=live_busy.pid if live_busy is not None else None,
+                )
             live_client = self._agent_service.get_live_client_locked(aid)
             if live_client is None:
                 return ProcessSwitchItem(
