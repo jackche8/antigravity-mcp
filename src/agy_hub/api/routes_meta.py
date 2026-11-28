@@ -32,14 +32,10 @@ from agy_hub.logic.models import (
     UsageResponse,
     UsageWindowModel,
 )
-from agy_hub.logic.sdk_adapter import (
-    sdk_builtin_tool_to_hub,
-    sdk_catalog_result_to_hub,
-    sdk_model_to_hub,
-    sdk_tool_profile_to_hub,
-)
-from agy_sdk.catalog import BUILTIN_TOOLS, DEFAULT_MODEL, TOOL_PROFILES
+from agy_hub.logic.sdk_adapter import sdk_catalog_result_to_hub, sdk_model_to_hub
+from agy_sdk.catalog import DEFAULT_MODEL
 from agy_sdk.mcp_catalog import discover_mcp_catalog
+from agy_sdk.profile_store import MAX_SYSTEM_PROMPT_BYTES
 from agy_sdk.types import UsageReport, UsageWindow
 
 if TYPE_CHECKING:
@@ -52,17 +48,6 @@ page_router = APIRouter(tags=["help"])
 def _state(request: Request) -> HubAppState:
     state: HubAppState = request.app.state.hub
     return state
-
-
-def _guide_args(
-    st: HubAppState,
-) -> tuple[str, str, dict[str, tuple[str, tuple[str, ...]]], list[tuple[str, str]]]:
-    return (
-        st.config.hub_url,
-        DEFAULT_MODEL,
-        {k: (v.label, v.tools) for k, v in TOOL_PROFILES.items()},
-        [(t.id, t.desc) for t in BUILTIN_TOOLS],
-    )
 
 
 def _format_sse(event: HubEvent) -> str:
@@ -98,8 +83,6 @@ async def get_meta(request: Request) -> MetaResponse:
         default_model=DEFAULT_MODEL,
         models=[sdk_model_to_hub(m) for m in models],
         models_error=models_error,
-        builtin_tools=[sdk_builtin_tool_to_hub(t) for t in BUILTIN_TOOLS],
-        tool_profiles={k: sdk_tool_profile_to_hub(v) for k, v in TOOL_PROFILES.items()},
         origins=[o.value for o in Origin],
         agent_statuses=[s.value for s in AgentStatus],
         turn_statuses=[s.value for s in TurnStatus],
@@ -174,12 +157,11 @@ async def get_models(
 @router.get("/help", response_model=HelpResponse)
 async def get_help_api(request: Request) -> HelpResponse:
     st = _state(request)
-    hub_url, default_model, profiles, tools = _guide_args(st)
+    hub_url = st.config.hub_url
     markdown = build_help_markdown(
         hub_url=hub_url,
-        default_model=default_model,
-        tool_profiles=profiles,
-        builtin_tools=tools,
+        default_model=DEFAULT_MODEL,
+        max_system_prompt_bytes=MAX_SYSTEM_PROMPT_BYTES,
     )
     return HelpResponse(
         title=HELP_TITLE,
@@ -195,25 +177,23 @@ async def get_help_page(
     format: Annotated[str | None, Query()] = None,
 ) -> Response:
     st = _state(request)
-    hub_url, default_model, profiles, tools = _guide_args(st)
+    hub_url = st.config.hub_url
     fmt = (format or "").strip().lower()
     accept = (request.headers.get("accept") or "").lower()
     if fmt in ("md", "markdown") or "text/markdown" in accept:
         return PlainTextResponse(
             build_help_markdown(
                 hub_url=hub_url,
-                default_model=default_model,
-                tool_profiles=profiles,
-                builtin_tools=tools,
+                default_model=DEFAULT_MODEL,
+                max_system_prompt_bytes=MAX_SYSTEM_PROMPT_BYTES,
             ),
             media_type="text/markdown; charset=utf-8",
         )
     return HTMLResponse(
         render_help_html(
             hub_url=hub_url,
-            default_model=default_model,
-            tool_profiles=profiles,
-            builtin_tools=tools,
+            default_model=DEFAULT_MODEL,
+            max_system_prompt_bytes=MAX_SYSTEM_PROMPT_BYTES,
         )
     )
 

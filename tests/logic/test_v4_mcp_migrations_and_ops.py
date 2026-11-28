@@ -32,6 +32,7 @@ from agy_hub.logic.migrations import (
     migrate_to_v2,
     migrate_to_v3,
     migrate_to_v4,
+    migrate_to_v5,
 )
 from agy_hub.logic.models import (
     AgentMcpReconnectRequest,
@@ -105,7 +106,7 @@ def test_v3_to_v4_migration_lossless_idempotent_and_no_downgrade(tmp_path: Path)
 
     chk = sqlite3.connect(str(db_path))
     chk.execute("PRAGMA foreign_keys = ON;")
-    assert chk.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 4
+    assert chk.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 5
     assert chk.execute("PRAGMA foreign_key_check").fetchall() == []
     v4_cols = {r[1] for r in chk.execute("PRAGMA table_info(agents)").fetchall()}
     assert "disabled_inherited_mcps_json" in v4_cols
@@ -121,14 +122,16 @@ def test_v3_to_v4_migration_lossless_idempotent_and_no_downgrade(tmp_path: Path)
     assert agt.token_usage == TokenUsage(input=500, output=200, thinking=10, limit=200000)
     assert store.get_pending_compact_summary("ses_v3") == "carry-over"
 
-    # Non-downgrade guard: calling migrate_to_v2 / migrate_to_v3 on v4 DB keeps user_version == 4
+    # Non-downgrade guard: calling older migrations on a v5 DB keeps user_version == 5
     with store._tx() as conn:
         migrate_to_v2(conn)
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
         migrate_to_v3(conn)
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
         migrate_to_v4(conn)
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+        migrate_to_v5(conn)
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
 
 
 def test_mcp_ops_registry_validation_bool_rejection_and_help_rendering() -> None:

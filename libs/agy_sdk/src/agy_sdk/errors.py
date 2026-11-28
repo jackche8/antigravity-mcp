@@ -22,7 +22,7 @@ class AgySdkError(Exception):
 
 
 class AgyValidationError(AgySdkError):
-    """Raised when caller inputs, tools, cwd, or MCP catalog refs fail validation."""
+    """Raised when caller inputs, system prompts, cwd, or MCP catalog refs fail validation."""
 
 
 class AcpError(AgySdkError):

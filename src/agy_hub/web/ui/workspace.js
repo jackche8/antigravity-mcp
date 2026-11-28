@@ -652,7 +652,6 @@ function resolveTopbarMcpDisplay(agent, state) {
 
 function renderTopbarHtml(agent, state) {
   const proj = resolveProjectForAgent(agent, state.projects);
-  const tools = Array.isArray(agent.tools) ? agent.tools : [];
   const mcpDisplay = resolveTopbarMcpDisplay(agent, state);
   const isLocked = agent.status === 'running' || agent.status === 'closed';
   const sessionTitle = agent.active_session_title || '当前对话';
@@ -742,8 +741,6 @@ function renderTopbarHtml(agent, state) {
         <span class="meta-chip mono truncate" data-el="topbar-model" title="模型：${esc(agent.model)}">${esc(agent.model)}</span>
         <span class="meta-sep" aria-hidden="true">·</span>
         <span class="meta-chip mono truncate" title="工作目录：${esc(agent.cwd)}">${esc(agent.cwd)}</span>
-        <span class="meta-sep" aria-hidden="true">·</span>
-        <span class="meta-chip truncate">${tools.length === 0 ? '纯对话 (0 工具)' : `${tools.length} 内置工具`}</span>
         <span class="meta-sep" aria-hidden="true">·</span>
         <button
           id="btnOpenInspectorMcps"

@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from agy_hub.logic.migrations import DEFAULT_SESSION_TITLE, migrate_to_v4
+from agy_hub.logic.migrations import DEFAULT_SESSION_TITLE, migrate_to_v5
 from agy_hub.logic.models import (
     AgentStatus,
     AgentSummary,
@@ -47,7 +47,7 @@ from agy_hub.logic.store_compacts import (
     query_turns_page,
     query_uncovered_turns,
 )
-from agy_sdk.catalog import DEFAULT_MODEL, TOOL_PROFILES
+from agy_sdk.catalog import DEFAULT_MODEL
 
 _AGENT_SELECT_SQL = """
 SELECT
@@ -60,9 +60,7 @@ SELECT
     a.model,
     a.preset_id,
     a.preset_name,
-    a.exclude_default_components,
     a.system_prompt,
-    a.tools_json,
     a.inherit_mcp,
     a.catalog_refs_json,
     a.mcp_servers_json,
@@ -221,9 +219,7 @@ def _row_to_preset_with_secrets(row: sqlite3.Row) -> PresetRecordWithSecrets:
         name=row["name"],
         description=row["description"],
         model=row["model"],
-        exclude_default_components=bool(row["exclude_default_components"]),
         system_prompt=row["system_prompt"],
-        tools=json.loads(row["tools_json"]),
         inherit_mcp=bool(row["inherit_mcp"]),
         catalog_refs=_parse_catalog_refs(row["catalog_refs_json"]),
         mcp_servers=[s.to_public() for s in stored],
@@ -246,9 +242,7 @@ def _row_to_agent_with_secrets(row: sqlite3.Row) -> AgentRecordWithSecrets:
         model=row["model"],
         preset_id=row["preset_id"],
         preset_name=row["preset_name"],
-        exclude_default_components=bool(row["exclude_default_components"]),
         system_prompt=row["system_prompt"],
-        tools=json.loads(row["tools_json"]),
         inherit_mcp=bool(row["inherit_mcp"]),
         catalog_refs=_parse_catalog_refs(row["catalog_refs_json"]),
         mcp_servers=[s.to_public() for s in stored],
@@ -337,7 +331,7 @@ class SQLiteStore:
 
     def _init_schema(self) -> None:
         with self._tx() as conn:
-            migrate_to_v4(conn)
+            migrate_to_v5(conn)
 
     def seed_default_presets_if_empty(self) -> list[Preset]:
         """Seed 3 starter presets once on a brand-new database (never re-seeds if user deletes)."""
@@ -348,27 +342,21 @@ class SQLiteStore:
                 "只读代码审查员",
                 "仅读取和检索信息，严禁改写文件或执行命令，专注架构与边界风险核查。",
                 DEFAULT_MODEL,
-                1,
                 "你是资深软件架构审查员。只读取代码并给出基于 file:line 的具体缺陷与改进建议。",
-                list(TOOL_PROFILES["read_only"].tools),
             ),
             (
                 "preset-coder",
                 "全权代码工程师",
                 "具备完整读写与命令验证权限，适合独立负责子模块开发与测试修复。",
                 DEFAULT_MODEL,
-                1,
                 "你是严谨的工程开发者。先读调用链与测试，再做最小化根因修复，每次改动后执行验证。",
-                list(TOOL_PROFILES["full_coder"].tools),
             ),
             (
                 "preset-pure-chat",
                 "零工具纯对话顾问",
                 "关闭所有内置工具与默认脚手架，低 Token 占用，适合高频方案推演。",
                 DEFAULT_MODEL,
-                1,
                 "你是直接、犀利的技术决策顾问。直奔问题本质与权衡，不寒暄，不编造事实。",
-                list(TOOL_PROFILES["pure_chat"].tools),
             ),
         ]
         created: list[Preset] = []
@@ -380,23 +368,21 @@ class SQLiteStore:
                 return []
             existing_count = int(conn.execute("SELECT COUNT(*) FROM presets").fetchone()[0])
             if existing_count == 0:
-                for pid, name, desc, model, excl, prompt, tools in starters:
+                for pid, name, desc, model, prompt in starters:
                     conn.execute(
                         """
                         INSERT INTO presets (
-                            preset_id, name, description, model, exclude_default_components,
-                            system_prompt, tools_json, inherit_mcp, catalog_refs_json,
-                            mcp_servers_json, created_by, created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            preset_id, name, description, model, system_prompt,
+                            inherit_mcp, catalog_refs_json, mcp_servers_json,
+                            created_by, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             pid,
                             name,
                             desc,
                             model,
-                            excl,
                             prompt,
-                            _dump_json(tools),
                             0,
                             "[]",
                             "[]",
@@ -427,9 +413,7 @@ class SQLiteStore:
         name: str,
         description: str,
         model: str,
-        exclude_default_components: bool,
         system_prompt: str,
-        tools: list[str],
         inherit_mcp: bool,
         catalog_refs: list[McpCatalogRef],
         mcp_servers: list[McpServerStored],
@@ -441,19 +425,17 @@ class SQLiteStore:
                 conn.execute(
                     """
                     INSERT INTO presets (
-                        preset_id, name, description, model, exclude_default_components,
-                        system_prompt, tools_json, inherit_mcp, catalog_refs_json,
-                        mcp_servers_json, created_by, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        preset_id, name, description, model, system_prompt,
+                        inherit_mcp, catalog_refs_json, mcp_servers_json,
+                        created_by, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         preset_id,
                         name,
                         description,
                         model,
-                        int(exclude_default_components),
                         system_prompt,
-                        _dump_json(tools),
                         int(inherit_mcp),
                         _dump_json([r.model_dump(mode="json") for r in catalog_refs]),
                         _dump_json([s.model_dump(mode="json") for s in mcp_servers]),
@@ -506,9 +488,7 @@ class SQLiteStore:
         name: str,
         description: str,
         model: str,
-        exclude_default_components: bool,
         system_prompt: str,
-        tools: list[str],
         inherit_mcp: bool,
         catalog_refs: list[McpCatalogRef],
         mcp_servers: list[McpServerStored],
@@ -519,8 +499,8 @@ class SQLiteStore:
                 cur = conn.execute(
                     """
                     UPDATE presets SET
-                        name = ?, description = ?, model = ?, exclude_default_components = ?,
-                        system_prompt = ?, tools_json = ?, inherit_mcp = ?,
+                        name = ?, description = ?, model = ?,
+                        system_prompt = ?, inherit_mcp = ?,
                         catalog_refs_json = ?, mcp_servers_json = ?, updated_at = ?
                     WHERE preset_id = ?
                     """,
@@ -528,9 +508,7 @@ class SQLiteStore:
                         name,
                         description,
                         model,
-                        int(exclude_default_components),
                         system_prompt,
-                        _dump_json(tools),
                         int(inherit_mcp),
                         _dump_json([r.model_dump(mode="json") for r in catalog_refs]),
                         _dump_json([s.model_dump(mode="json") for s in mcp_servers]),
@@ -833,9 +811,7 @@ class SQLiteStore:
         model: str,
         preset_id: str | None,
         preset_name: str,
-        exclude_default_components: bool,
         system_prompt: str,
-        tools: list[str],
         inherit_mcp: bool,
         catalog_refs: list[McpCatalogRef],
         mcp_servers: list[McpServerStored],
@@ -859,11 +835,10 @@ class SQLiteStore:
                 """
                 INSERT INTO agents (
                     agent_id, project_id, active_session_id, name, cwd, status, model,
-                    preset_id, preset_name, exclude_default_components, system_prompt,
-                    tools_json, inherit_mcp, catalog_refs_json, mcp_servers_json,
-                    disabled_inherited_mcps_json, active_turn_id, active_step, elapsed_ms,
-                    created_at, last_activity_at, created_by
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    preset_id, preset_name, system_prompt, inherit_mcp, catalog_refs_json,
+                    mcp_servers_json, disabled_inherited_mcps_json, active_turn_id,
+                    active_step, elapsed_ms, created_at, last_activity_at, created_by
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     agent_id,
@@ -875,9 +850,7 @@ class SQLiteStore:
                     model,
                     preset_id,
                     preset_name,
-                    int(exclude_default_components),
                     system_prompt,
-                    _dump_json(tools),
                     int(inherit_mcp),
                     _dump_json([r.model_dump(mode="json") for r in catalog_refs]),
                     _dump_json([s.model_dump(mode="json") for s in mcp_servers]),
@@ -975,9 +948,7 @@ class SQLiteStore:
         *,
         name: str,
         model: str,
-        exclude_default_components: bool,
         system_prompt: str,
-        tools: list[str],
         inherit_mcp: bool,
         catalog_refs: list[McpCatalogRef],
         mcp_servers: list[McpServerStored],
@@ -987,9 +958,7 @@ class SQLiteStore:
         sets = [
             "name = ?",
             "model = ?",
-            "exclude_default_components = ?",
             "system_prompt = ?",
-            "tools_json = ?",
             "inherit_mcp = ?",
             "catalog_refs_json = ?",
             "mcp_servers_json = ?",
@@ -998,9 +967,7 @@ class SQLiteStore:
         params: list[Any] = [
             name,
             model,
-            int(exclude_default_components),
             system_prompt,
-            _dump_json(tools),
             int(inherit_mcp),
             _dump_json([r.model_dump(mode="json") for r in catalog_refs]),
             _dump_json([s.model_dump(mode="json") for s in mcp_servers]),

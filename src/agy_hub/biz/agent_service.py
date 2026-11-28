@@ -57,12 +57,7 @@ from agy_hub.logic.sqlite_store import AgentRecordWithSecrets, SQLiteStore
 from agy_hub.logic.trace_projection import project_tool_call, project_turn, project_turns
 from agy_hub.logic.upload_store import UploadStore
 from agy_sdk.acp_client import AcpClient, apply_usage_snapshot, parse_acp_update
-from agy_sdk.catalog import (
-    DEFAULT_AGENT_TOOLS,
-    DEFAULT_MODEL,
-    TOOL_PROFILES,
-    validate_builtin_tools,
-)
+from agy_sdk.catalog import DEFAULT_MODEL
 from agy_sdk.errors import AcpError, AcpProcessExitedError, AcpRpcError, AgySdkError
 from agy_sdk.mcp_catalog import dedupe_catalog_refs, resolve_mcp_server_names
 from agy_sdk.profile_store import ProfileStore
@@ -103,10 +98,6 @@ class LiveAcpProcessEntry:
     is_running: bool
     active_turn_id: str | None
     live_elapsed_ms: int
-
-
-def _ready_step(tools: Sequence[str]) -> str:
-    return "纯对话模式就绪 (0 工具)" if not tools else f"已就绪 · {len(tools)} 个工具"
 
 
 def _summarize_thinking(content: str) -> str:
@@ -355,15 +346,28 @@ class AgentService:
         agent = rec.summary
         return self._build_profile_for(
             agent_id=agent.agent_id,
-            name=agent.name,
             cwd=Path(agent.cwd),
             system_prompt=agent.system_prompt,
-            exclude_default_components=agent.exclude_default_components,
-            tools=agent.tools,
             inherit_mcp=agent.inherit_mcp,
             catalog_refs=agent.catalog_refs,
             mcp_servers=rec.stored_mcp_servers,
             disabled_inherited_mcps=agent.disabled_inherited_mcps,
+        )
+
+    def _new_acp_client(self, rec: AgentRecordWithSecrets) -> AcpClient:
+        """Rebuild `rec`'s profile and return an unstarted `AcpClient` bound to it.
+
+        Every `agy acp` spawn goes through here, so no process ever starts from a stale profile
+        layout (e.g. one written before Agents ran as agy's default agent).
+        """
+        profile_dir = self.rebuild_profile_for_agent(rec)
+        return AcpClient(
+            agy_bin=self._agy_bin,
+            profile_dir=profile_dir,
+            agent_id=rec.summary.agent_id,
+            control_rpc_timeout_sec=self._control_rpc_timeout_sec,
+            terminate_grace_sec=self._terminate_grace_sec,
+            command_override=self._acp_command_override,
         )
 
     async def spawn_and_prewarm_acp(
@@ -376,17 +380,9 @@ class AgentService:
         `session_new` on `session_resume` error so historical `conversation_id` is never lost.
         """
         agent = rec.summary
-        profile_dir = self._profile_store.profile_dir(agent_id)
 
         async def _do_prewarm() -> AcpClient:
-            client = AcpClient(
-                agy_bin=self._agy_bin,
-                profile_dir=profile_dir,
-                agent_id=agent_id,
-                control_rpc_timeout_sec=self._control_rpc_timeout_sec,
-                terminate_grace_sec=self._terminate_grace_sec,
-                command_override=self._acp_command_override,
-            )
+            client = self._new_acp_client(rec)
             try:
                 await client.start()
                 await client.initialize()
@@ -503,26 +499,7 @@ class AgentService:
                 is_ephemeral=False,
             )
 
-        profile_dir = self._build_profile_for(
-            agent_id=agent.agent_id,
-            name=agent.name,
-            cwd=Path(agent.cwd),
-            system_prompt=agent.system_prompt,
-            exclude_default_components=agent.exclude_default_components,
-            tools=agent.tools,
-            inherit_mcp=agent.inherit_mcp,
-            catalog_refs=agent.catalog_refs,
-            mcp_servers=rec.stored_mcp_servers,
-            disabled_inherited_mcps=agent.disabled_inherited_mcps,
-        )
-        client = AcpClient(
-            agy_bin=self._agy_bin,
-            profile_dir=profile_dir,
-            agent_id=agent.agent_id,
-            control_rpc_timeout_sec=self._control_rpc_timeout_sec,
-            terminate_grace_sec=self._terminate_grace_sec,
-            command_override=self._acp_command_override,
-        )
+        client = self._new_acp_client(rec)
         try:
             await client.start()
             await client.initialize()
@@ -583,11 +560,8 @@ class AgentService:
         self,
         *,
         agent_id: str,
-        name: str,
         cwd: Path,
         system_prompt: str,
-        exclude_default_components: bool,
-        tools: Sequence[str],
         inherit_mcp: bool,
         catalog_refs: Sequence[McpCatalogRef],
         mcp_servers: Sequence[McpServerStored],
@@ -595,11 +569,8 @@ class AgentService:
     ) -> Path:
         return self._profile_store.build_profile(
             agent_id=agent_id,
-            name=name,
             cwd=cwd,
             system_prompt=system_prompt,
-            exclude_default_components=exclude_default_components,
-            tools=tools,
             inherit_mcp=inherit_mcp,
             catalog_refs=[hub_catalog_ref_to_sdk(r) for r in catalog_refs],
             mcp_servers=[hub_mcp_server_to_sdk(s) for s in mcp_servers],
@@ -957,24 +928,10 @@ class AgentService:
             if req.model and req.model.strip()
             else (preset.model if preset else DEFAULT_MODEL)
         )
-        exclude_default = (
-            req.exclude_default_components
-            if req.exclude_default_components is not None
-            else (preset.exclude_default_components if preset else True)
-        )
         system_prompt = (
             req.system_prompt
             if req.system_prompt is not None
             else (preset.system_prompt if preset else "")
-        )
-        tools = validate_builtin_tools(
-            req.tools
-            if req.tools is not None
-            else (
-                list(TOOL_PROFILES[req.tool_profile].tools)
-                if req.tool_profile is not None
-                else (list(preset.tools) if preset else list(DEFAULT_AGENT_TOOLS))
-            )
         )
         inherit_mcp = (
             req.inherit_mcp
@@ -1013,11 +970,8 @@ class AgentService:
         # Build isolated profile BEFORE DB insert (fail-closed on missing catalog refs)
         self._build_profile_for(
             agent_id=agent_id,
-            name=name,
             cwd=resolved_cwd,
             system_prompt=system_prompt,
-            exclude_default_components=exclude_default,
-            tools=tools,
             inherit_mcp=inherit_mcp,
             catalog_refs=catalog_refs,
             mcp_servers=stored_mcps,
@@ -1038,14 +992,12 @@ class AgentService:
                 model=model,
                 preset_id=preset.preset_id if preset else None,
                 preset_name=preset.name if preset else "自定义",
-                exclude_default_components=exclude_default,
                 system_prompt=system_prompt,
-                tools=tools,
                 inherit_mcp=inherit_mcp,
                 catalog_refs=catalog_refs,
                 mcp_servers=stored_mcps,
                 created_by=req.created_by,
-                active_step=_ready_step(tools),
+                active_step="已就绪，等待指令",
             )
         except Exception:
             self._profile_store.remove_profile(agent_id)
@@ -1092,22 +1044,8 @@ class AgentService:
 
             name = req.name if req.name is not None else cur.name
             model = (req.model.strip() or cur.model) if req.model is not None else cur.model
-            exclude_default = (
-                req.exclude_default_components
-                if req.exclude_default_components is not None
-                else cur.exclude_default_components
-            )
             system_prompt = (
                 req.system_prompt if req.system_prompt is not None else cur.system_prompt
-            )
-            tools = validate_builtin_tools(
-                req.tools
-                if req.tools is not None
-                else (
-                    list(TOOL_PROFILES[req.tool_profile].tools)
-                    if req.tool_profile is not None
-                    else list(cur.tools)
-                )
             )
             inherit_mcp = req.inherit_mcp if req.inherit_mcp is not None else cur.inherit_mcp
 
@@ -1129,19 +1067,16 @@ class AgentService:
             )
 
             profile_changed = (
-                exclude_default != cur.exclude_default_components
-                or system_prompt != cur.system_prompt
-                or tools != cur.tools
+                system_prompt != cur.system_prompt
                 or inherit_mcp != cur.inherit_mcp
                 or catalog_refs != cur.catalog_refs
                 or stored_mcps != rec.stored_mcp_servers
             )
             model_changed = model != cur.model
-            # Skip disk profile rewrite on model-only PATCH while still validating explicit MCP
-            # inputs and updating YAML frontmatter description on name edits.
+            # Skip disk profile rewrite on model/name-only PATCH while still validating explicit
+            # MCP inputs.
             needs_profile_rebuild = (
                 profile_changed
-                or name != cur.name
                 or req.catalog_refs is not None
                 or req.mcp_server_names is not None
                 or req.mcp_servers is not None
@@ -1150,11 +1085,8 @@ class AgentService:
             if cur.status != AgentStatus.CLOSED and needs_profile_rebuild:
                 self._build_profile_for(
                     agent_id=agent_id,
-                    name=name,
                     cwd=cur_cwd,
                     system_prompt=system_prompt,
-                    exclude_default_components=exclude_default,
-                    tools=tools,
                     inherit_mcp=inherit_mcp,
                     catalog_refs=catalog_refs,
                     mcp_servers=stored_mcps,
@@ -1165,9 +1097,7 @@ class AgentService:
                 agent_id,
                 name=name,
                 model=model,
-                exclude_default_components=exclude_default,
                 system_prompt=system_prompt,
-                tools=tools,
                 inherit_mcp=inherit_mcp,
                 catalog_refs=catalog_refs,
                 mcp_servers=stored_mcps,
@@ -1213,11 +1143,8 @@ class AgentService:
         clone_name = req.name.strip() if req.name and req.name.strip() else f"{src.name} (副本)"
         self._build_profile_for(
             agent_id=new_agent_id,
-            name=clone_name,
             cwd=target_cwd,
             system_prompt=src.system_prompt,
-            exclude_default_components=src.exclude_default_components,
-            tools=src.tools,
             inherit_mcp=src.inherit_mcp,
             catalog_refs=src.catalog_refs,
             mcp_servers=rec.stored_mcp_servers,
@@ -1236,9 +1163,7 @@ class AgentService:
                 model=src.model,
                 preset_id=src.preset_id,
                 preset_name=src.preset_name,
-                exclude_default_components=src.exclude_default_components,
                 system_prompt=src.system_prompt,
-                tools=list(src.tools),
                 inherit_mcp=src.inherit_mcp,
                 catalog_refs=list(src.catalog_refs),
                 mcp_servers=list(rec.stored_mcp_servers),
@@ -1320,18 +1245,7 @@ class AgentService:
             if cur.status != AgentStatus.CLOSED:
                 return cur
 
-            self._build_profile_for(
-                agent_id=agent_id,
-                name=cur.name,
-                cwd=Path(cur.cwd),
-                system_prompt=cur.system_prompt,
-                exclude_default_components=cur.exclude_default_components,
-                tools=cur.tools,
-                inherit_mcp=cur.inherit_mcp,
-                catalog_refs=cur.catalog_refs,
-                mcp_servers=rec.stored_mcp_servers,
-                disabled_inherited_mcps=cur.disabled_inherited_mcps,
-            )
+            self.rebuild_profile_for_agent(rec)
             updated = self._store.update_agent_runtime(
                 agent_id,
                 status=AgentStatus.IDLE,
@@ -1776,27 +1690,8 @@ class AgentService:
             with suppress(Exception):
                 await existing.close()
 
-        # Refresh isolated profile right before spawning fresh agy acp (captures .agents edits)
-        profile_dir = self._build_profile_for(
-            agent_id=agent.agent_id,
-            name=agent.name,
-            cwd=Path(agent.cwd),
-            system_prompt=agent.system_prompt,
-            exclude_default_components=agent.exclude_default_components,
-            tools=agent.tools,
-            inherit_mcp=agent.inherit_mcp,
-            catalog_refs=agent.catalog_refs,
-            mcp_servers=rec.stored_mcp_servers,
-            disabled_inherited_mcps=agent.disabled_inherited_mcps,
-        )
-        client = AcpClient(
-            agy_bin=self._agy_bin,
-            profile_dir=profile_dir,
-            agent_id=agent.agent_id,
-            control_rpc_timeout_sec=self._control_rpc_timeout_sec,
-            terminate_grace_sec=self._terminate_grace_sec,
-            command_override=self._acp_command_override,
-        )
+        # Profile is refreshed right before spawning fresh agy acp (captures .agents edits)
+        client = self._new_acp_client(rec)
         try:
             await client.start()
             await client.initialize()

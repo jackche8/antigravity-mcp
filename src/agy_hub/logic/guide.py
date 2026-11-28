@@ -1,14 +1,13 @@
 """Single-source AI & human usage guide (Markdown + MYAI-styled HTML) and MCP instructions.
 
 Pure logic module: zero `agy_sdk`, web-framework, or `os.environ` imports. Callers inject
-authoritative runtime metadata (`hub_url`, `default_model`, `tool_profiles`, `builtin_tools`).
+authoritative runtime metadata (`hub_url`, `default_model`, `max_system_prompt_bytes`).
 """
 
 from __future__ import annotations
 
 import html
 import re
-from collections.abc import Mapping, Sequence
 
 from agy_hub.logic.mcp_ops import (
     MCP_OP_SPECS,
@@ -41,8 +40,8 @@ def build_mcp_instructions(
             "cross-project agent_id calls fail with 403 PROJECT_SCOPE_VIOLATION.",
             "3. Start here: Call `agent(op='list')` ONCE first to inspect active project agents, "
             "defaults, presets, and selectable available_mcps; reuse idle agents before creating.",
-            f"4. Defaults: model='{default_model}', tool_profile='read_only', "
-            "exclude_default_components=true, inherit_mcp=false.",
+            f"4. Defaults: model='{default_model}', inherit_mcp=false. Agents run as agy's "
+            "default agent; `system_prompt` is layered as a rule on top of agy's native prompt.",
             "5. Async send & compact: `agent(op='send')` defaults to interrupt=true, wait=false "
             "and returns `wait_command` (`agy-agent wait <agent_id> --turn <turn_id>` — run in "
             "shell instead of polling). Use `session(op='compact')` to compress long sessions.",
@@ -75,17 +74,10 @@ def build_help_markdown(
     *,
     hub_url: str,
     default_model: str,
-    tool_profiles: Mapping[str, tuple[str, Sequence[str]]],
-    builtin_tools: Sequence[tuple[str, str]],
+    max_system_prompt_bytes: int,
 ) -> str:
     """Build the single-source Markdown guide shared by /help, /api/help, and hub(op='guide')."""
     base_url = hub_url.rstrip("/")
-    profile_rows = [
-        f"| `{key}` | {label} | "
-        f"{', '.join(f'`{t}`' for t in tools) if tools else '`[]`（零工具纯对话）'} |"
-        for key, (label, tools) in tool_profiles.items()
-    ]
-    tool_rows = [f"| `{tool_id}` | {desc} |" for tool_id, desc in builtin_tools]
     op_rows = _build_op_table_rows()
 
     sections = [
@@ -106,8 +98,7 @@ def build_help_markdown(
         "不倾倒大段 `system_prompt`）、默认配置（`defaults`）、精简预设"
         "（`presets`）与可直接挂载的 MCP 清单（`available_mcps`）。",
         "- **先复用后新建**：已有空闲 Agent 直接 `agent(op=\"send\", params={...})` 续聊；"
-        "确实需要新角色再 `agent(op=\"create\", params={...})`（优先选 `preset_id` "
-        "或 `tool_profile`）。",
+        "确实需要新角色再 `agent(op=\"create\", params={...})`（优先选 `preset_id`）。",
         "- **异步派发 + Shell 阻塞等待**：`agent(op=\"send\")` 默认 `interrupt=true, "
         "wait=false`，立刻返回 `turn_id` 与 `wait_command`。直接在终端执行 "
         "`agy-agent wait <agent_id> --turn <turn_id>`，禁止轮询 `agent(op=\"messages\")`。",
@@ -130,23 +121,16 @@ def build_help_markdown(
         "|---|---|---|---|",
         *op_rows,
         "",
-        "## 3. 默认模型与工具权限档位（`tool_profile`）",
+        "## 3. 默认模型与系统提示词（`system_prompt`）",
         "",
         f"- **默认模型**：`{default_model}`（未传 `model` 且无预设覆盖时自动生效）。",
-        "- **工具权限优先级**：显式 `tools` > `tool_profile` > `preset.tools` > "
-        "默认最小权限 `read_only`。",
-        "- **默认提示词隔离**：`exclude_default_components=true`，"
-        "减少首轮默认脚手架 Token 占用。",
-        "",
-        "| `tool_profile` | 档位说明 | 包含内置工具 |",
-        "|---|---|---|",
-        *profile_rows,
-        "",
-        "### 可选内置工具白名单",
-        "",
-        "| 工具 ID | 说明 |",
-        "|---|---|",
-        *tool_rows,
+        "- **默认 agent 运行**：所有 Agent 都以 agy 默认 agent 启动（不带 `--agent`，"
+        "按标准额度计费），agy 原生系统提示词与内置工具保持完整。",
+        "- **提示词规则层**：`system_prompt` 写入 Agent 隔离 profile 的 `GEMINI.md`，"
+        "作为规则叠加在原生提示词之后；为空时不写入，Agent 即纯原生默认 agent。"
+        "全局 `~/.gemini/GEMINI.md` 与 `AGENTS.md` 不会注入 Agent。",
+        f"- **长度上限**：`system_prompt` 去除首尾空白后最多 {max_system_prompt_bytes} 个 "
+        "UTF-8 字节，超出直接拒绝（`400 SYSTEM_PROMPT_TOO_LARGE`），不会被 agy 静默截断。",
         "",
         "## 4. MCP 5 文件自动发现、三源启停、防套娃与同格式 JSON 接入",
         "",
@@ -163,14 +147,16 @@ def build_help_markdown(
         "- 优先级：`custom` > `catalog` > `inherited`；高优停用显式屏蔽低优同名项，"
         "`disabled_inherited_mcps` 仅过滤继承层而不影响高优显式启用项。",
         "- 停用任何来源的 MCP 均**保留原配置不删除**，重建隔离 profile 时写入 "
-        "`disabled: true` shadow（全部停用时写 `inheritMcp: false`），"
+        "`disabled: true` shadow（即使没有任何生效 MCP 也照常写入），"
         "随后立刻预热新 `agy acp` 保持会话历史连续。",
         "",
         "### 硬防套娃规则（防止子 Agent 递归拉起 `agy-hub`）",
         "",
         "- 默认 `inherit_mcp=false`（零泄漏按需勾选）。",
+        "- 默认 agent 总会读取工作区 `.agents` / `.agent` MCP 配置，因此重建隔离 profile 时，"
+        "工作区中所有未生效的服务（含自身服务）一律写入 `disabled: true` 物理屏蔽。",
         "- 当 `inherit_mcp=true` 时，自动跳过所有指向 `agy-hub` / `agy-mcp` / "
-        "`agy-agent mcp` 的服务，并对工作区同名条目写入 `disabled: true` 物理屏蔽。",
+        "`agy-agent mcp` 的服务。",
         "- 若通过 `catalog_refs`、`mcp_server_names` 或 `mcp_servers` 显式挂载自身服务，"
         "后端在落盘/入库前直接拒绝并返回 `HTTP 400 RECURSIVE_MCP_FORBIDDEN`。",
         "",
@@ -359,15 +345,13 @@ def render_help_html(
     *,
     hub_url: str,
     default_model: str,
-    tool_profiles: Mapping[str, tuple[str, Sequence[str]]],
-    builtin_tools: Sequence[tuple[str, str]],
+    max_system_prompt_bytes: int,
 ) -> str:
     """Render the single-source Markdown guide into a MYAI studio-light HTML document."""
     markdown = build_help_markdown(
         hub_url=hub_url,
         default_model=default_model,
-        tool_profiles=tool_profiles,
-        builtin_tools=builtin_tools,
+        max_system_prompt_bytes=max_system_prompt_bytes,
     )
     body_html = _markdown_to_safe_html(markdown)
     safe_title = html.escape(HELP_TITLE)

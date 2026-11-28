@@ -118,9 +118,9 @@ async def test_model_only_patch_skips_profile_rebuild_and_returns_zero_turns(
         assert r3.status == TurnStatus.COMPLETED
         assert "[claude-opus-5-5-high|" in r3.turn.assistant_markdown
 
-        # 2. Name PATCH DOES rebuild profile (updates frontmatter description)
+        # 2. Name PATCH also skips the profile rewrite (the name is not part of the profile)
         await agent_svc.update_agent(aid, UpdateAgentRequest(name="FastSwitch Renamed"))
-        assert build_calls == 1
+        assert build_calls == 0
 
         # 3. MCP PATCH still runs anti-recursion validation (fails closed RECURSIVE_MCP_FORBIDDEN)
         with pytest.raises(AgySdkError) as rec_exc:

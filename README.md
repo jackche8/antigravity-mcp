@@ -4,7 +4,7 @@
 
 - **零依赖独立库（`libs/agy_sdk`）**：纯 Python `>=3.11` 标准库，零外部依赖、零 `os.environ` 隐式读取；可直接复制或可编辑安装嵌入外部项目（如 MYAI），提供 `AgyAgent`（async / persistent-loop sync / `CallbackManager` / `StateOwner`）、`ProfileStore`、`AcpClient`、`ModelCatalog`、`UsageClient` 与 5 文件 `discover_mcp_catalog`（含防套娃判定与标准 `mcpServers` JSON 归一化）。
 - **本地常驻 Daemon（唯一真相源）**：FastAPI + SSE + SQLite WAL（默认 `127.0.0.1:4319`，数据目录 `~/.local/share/agy-hub/`，支持 `--data-dir` / `AGY_HUB_DATA_DIR` 覆盖），内置单源 AI & 人工帮助页 `GET /help`（`?format=md` 切纯 Markdown）与 `GET /api/help`。
-- **零污染隔离会话与三层硬防套娃**：每个 Agent 拥有独立 `--gemini-dir`，支持自定义 `system_prompt`、`exclude_default_components`、`tool_profile` 权限档位（`pure_chat` / `read_only` / `full_coder`）与 14 项内置工具白名单；支持 5 文件 MCP 自动发现（`~/.gemini/config/mcp_config.json`、`~/.gemini/settings.json`、`<cwd>/.agents/.agent/mcp_config.json`、`<cwd>/.gemini/settings.json`、`<cwd>/.mcp.json`）及同款 `{"mcpServers": {...}}` 自定义 JSON；默认 `inherit_mcp=false`，开启 `inherit_mcp=true` 时自动跳过并物理屏蔽自身 `agy-hub`/`agy-mcp`，显式挂载自身服务直接返回 `400 RECURSIVE_MCP_FORBIDDEN`。
+- **零污染隔离会话与三层硬防套娃**：每个 Agent 拥有独立 `--gemini-dir`，一律以 agy 默认 agent 启动（不带 `--agent`，按标准额度计费，原生系统提示词完整保留）；自定义 `system_prompt` 写入 profile 的 `GEMINI.md`，作为规则叠加在原生提示词之后（超出 agy 规则文件上限直接返回 `400 SYSTEM_PROMPT_TOO_LARGE`，全局 `~/.gemini/GEMINI.md` / `AGENTS.md` 不会注入 Agent）；支持 5 文件 MCP 自动发现（`~/.gemini/config/mcp_config.json`、`~/.gemini/settings.json`、`<cwd>/.agents/.agent/mcp_config.json`、`<cwd>/.gemini/settings.json`、`<cwd>/.mcp.json`）及同款 `{"mcpServers": {...}}` 自定义 JSON；默认 `inherit_mcp=false`，开启 `inherit_mcp=true` 时自动跳过并物理屏蔽自身 `agy-hub`/`agy-mcp`，显式挂载自身服务直接返回 `400 RECURSIVE_MCP_FORBIDDEN`。
 - **MYAI 极简亮色控制台（v2 `studio-light`）**：可折叠项目树（`localStorage` 持久化、本地目录浏览器与拖拽区、内联重命名、删除空项目、项目内 `+ Agent`）、顶栏 `帮助` 入口、Inspector 展示 `最近调用方 (last_called_by)`、自定义 MCP 支持 `粘贴 JSON 导入`、每 Agent 多会话历史抽屉、输入框底栏免重开热切模型、文件上传写临时目录并插回光标（删 Agent 自动清理）、严格双态 `发送`↔`停止`（`Shift+Enter` 换行 / IME 安全 / 零成功态 Toast）、默认展开 Thinking + GFM 表格 + 沙箱 HTML 预览、5h/Weekly 实时额度与模型抽屉。
 - **项目级聚焦 18 工具 `stdio` MCP 桥接与 `agy-agent` CLI**：统一经 `HubClient` 走本地 Daemon REST（守护进程未启动时显式报 `HUB_UNREACHABLE`）；MCP 严格绑定调用方当前项目并提供 2 层零猜测自发现（精简 `instructions` + 一次 `agent_list()` 返回活跃 Agent/默认值/预设摘要/可选 MCP + `help()`），跨项目管理保留在 Web 控制台、REST 与 `agy-agent projects` CLI。
 
@@ -60,7 +60,6 @@ async def run_async() -> None:
         cwd="/path/to/workspace",
         model="gemini-4-neon-xhigh",
         system_prompt="You are a concise engineering assistant.",
-        tools=("read_file", "search_web"),
         inherit_mcp=False,
     )
     async with AgyAgent(cfg, callbacks=callbacks, state_owner=MyaiStateOwner()) as agent:
@@ -70,7 +69,7 @@ async def run_async() -> None:
 
 # 2. 同步调用（内部维护单一懒启动后台事件循环线程，复用持久化会话）
 def run_sync() -> None:
-    cfg = AgyAgentConfig(cwd="/path/to/workspace", tools=())
+    cfg = AgyAgentConfig(cwd="/path/to/workspace")
     with AgyAgent(cfg) as agent:
         r1 = agent.send_sync("Remember token: ALPHA_42")
         r2 = agent.send_sync("Repeat the token.")
@@ -107,10 +106,10 @@ asyncio.run(run_async())
 | **帮助与目录** | `help` | 返回单源 AI & 人工完整指南（与 `/help`、`/api/help` 一致） |
 | | `mcp_list_available` | 只读发现当前项目与全局 5 文件 MCP（自引用项标注 `blocked_reason`） |
 | **角色预设** | `preset_list` | `(created_by?, include_prompt=false)` 默认返回精简摘要与 `system_prompt_chars` |
-| | `preset_create` | 创建当前项目可用角色预设（支持 `tool_profile` 与标准 `mcpServers` JSON） |
+| | `preset_create` | 创建当前项目可用角色预设（支持 `system_prompt` 与标准 `mcpServers` JSON） |
 | **Agent 生命周期** | `agent_list` | 一次全览当前项目活跃 Agent（含 `created_by`/`last_called_by`/`status`、默认跳过 `closed` 并报 `closed_count`）、`defaults`、精简 `presets` 与可选 `available_mcps` |
-| | `agent_create` | 在当前项目创建持久 Agent（支持 `preset_id`、`tool_profile`、`tools`、`mcp_server_names` 与标准 `mcpServers` JSON；`tools > tool_profile > preset.tools > read_only`） |
-| | `agent_update` | 局部更新空闲 Agent 配置（名称、模型、提示词、`tool_profile`、工具、MCP） |
+| | `agent_create` | 在当前项目创建持久 Agent（支持 `preset_id`、`system_prompt`、`mcp_server_names` 与标准 `mcpServers` JSON） |
+| | `agent_update` | 局部更新空闲 Agent 配置（名称、模型、提示词、MCP） |
 | | `agent_cancel` / `agent_close` / `agent_reopen` / `agent_delete` | 中止运行回合 / 关闭释放进程 / 重新打开 / 永久删除 |
 | **对话与多会话** | `agent_send` | 发送消息（默认 `interrupt=true, wait=false`，返回 `wait_command`） |
 | | `agent_get_messages` | 读取对话历史与追踪（支持可选 `session_id` 与 `turn_id`） |

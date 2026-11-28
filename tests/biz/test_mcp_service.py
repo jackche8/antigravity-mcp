@@ -235,7 +235,7 @@ async def test_three_source_toggle_disk_reload_prewarm_and_clone_inheritance(
         assert stop_cus.acp_pid is not None and stop_cus.acp_pid != stop_cat.acp_pid
         assert stop_cus.conversation_id == conv_id
 
-        # All 3 stopped -> profile has inheritMcp: false and {}, zero enabled MCPs loaded
+        # All 3 stopped -> zero enabled MCPs loaded
         turn_stopped = await agent_svc.send_message(
             aid, SendMessageRequest(prompt="[LIST_MCPS] all stopped", wait=True)
         )

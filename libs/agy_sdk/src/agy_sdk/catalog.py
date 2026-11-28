@@ -1,4 +1,4 @@
-"""Authoritative agy built-in tool catalog, tool profiles, and cached model discovery."""
+"""Authoritative default model and cached `agy models` discovery."""
 
 from __future__ import annotations
 
@@ -8,48 +8,9 @@ import threading
 import time
 from collections.abc import Callable, Sequence
 
-from agy_sdk.errors import AgyValidationError
-from agy_sdk.types import BuiltinToolOption, ModelOption, ToolProfileOption
+from agy_sdk.types import ModelOption
 
 DEFAULT_MODEL = "gemini-4-neon-xhigh"
-
-# Verified against local `agy` binary (oneharness/internal/tools/*.go)
-BUILTIN_TOOLS: tuple[BuiltinToolOption, ...] = (
-    BuiltinToolOption(id="read_file", desc="读取文件内容与媒体"),
-    BuiltinToolOption(id="edit_file", desc="精确编辑文件"),
-    BuiltinToolOption(id="write_file", desc="创建或覆写文件"),
-    BuiltinToolOption(id="run_command", desc="执行终端命令"),
-    BuiltinToolOption(id="manage_task", desc="管理后台任务"),
-    BuiltinToolOption(id="search_web", desc="联网搜索资料"),
-    BuiltinToolOption(id="generate_image", desc="生成或编辑图片"),
-    BuiltinToolOption(id="ask_question", desc="向用户发起提问"),
-    BuiltinToolOption(id="schedule", desc="定时与周期调度"),
-    BuiltinToolOption(id="run_workflow", desc="执行工作流"),
-    BuiltinToolOption(id="define_subagent", desc="定义子代理"),
-    BuiltinToolOption(id="invoke_subagent", desc="调用子代理"),
-    BuiltinToolOption(id="manage_subagents", desc="管理子代理状态"),
-    BuiltinToolOption(id="send_message", desc="向子代理发送消息"),
-)
-
-BUILTIN_TOOL_IDS: frozenset[str] = frozenset(tool.id for tool in BUILTIN_TOOLS)
-
-TOOL_PROFILES: dict[str, ToolProfileOption] = {
-    "pure_chat": ToolProfileOption(label="纯对话 (0 工具)", tools=()),
-    "read_only": ToolProfileOption(label="只读分析", tools=("read_file", "search_web")),
-    "full_coder": ToolProfileOption(
-        label="全权编码",
-        tools=(
-            "read_file",
-            "edit_file",
-            "write_file",
-            "run_command",
-            "manage_task",
-            "search_web",
-        ),
-    ),
-}
-
-DEFAULT_AGENT_TOOLS: tuple[str, ...] = TOOL_PROFILES["read_only"].tools
 
 # Verified against live `agy models`
 FALLBACK_MODELS: tuple[ModelOption, ...] = (
@@ -100,33 +61,6 @@ def default_command_runner(
         timeout=timeout_sec,
         check=False,
     )
-
-
-def validate_builtin_tools(tools: Sequence[str]) -> list[str]:
-    """Validate and deduplicate built-in tool IDs against the canonical agy catalog."""
-    deduped: list[str] = []
-    invalid: list[str] = []
-    seen: set[str] = set()
-    for raw in tools:
-        tool_id = raw.strip()
-        if not tool_id:
-            invalid.append(raw)
-            continue
-        if tool_id not in BUILTIN_TOOL_IDS:
-            invalid.append(tool_id)
-            continue
-        if tool_id not in seen:
-            seen.add(tool_id)
-            deduped.append(tool_id)
-
-    if invalid:
-        raise AgyValidationError(
-            "INVALID_TOOL",
-            f"Unknown agy built-in tool(s): {', '.join(invalid)}. "
-            f"Allowed tools: {', '.join(sorted(BUILTIN_TOOL_IDS))}",
-            details={"invalid_tools": invalid, "allowed_tools": sorted(BUILTIN_TOOL_IDS)},
-        )
-    return deduped
 
 
 def parse_agy_models_output(raw: str) -> list[ModelOption]:

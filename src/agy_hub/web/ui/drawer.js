@@ -3,7 +3,7 @@
  * Handles Inspector, Create/Edit Agent, Presets CRUD, and delegates
  * History (`drawer_history.js`), Runtime, Quota & Models (`drawer_quota.js`),
  * and Local FS Browser (`drawer_fs.js`) to dedicated lean sub-drawers.
- * Zero network calls, zero localStorage access, zero hardcoded models/tools.
+ * Zero network calls, zero localStorage access, zero hardcoded models.
  */
 
 import {
@@ -252,7 +252,6 @@ function renderSecretKeyTags(envKeys, headerKeys) {
 
 function renderInspectorBody(agent, state, inspectorUi) {
   const drawer = state.drawer || {};
-  const tools = Array.isArray(agent.tools) ? agent.tools : [];
 
   return `
     <div class="kv-list">
@@ -296,18 +295,7 @@ function renderInspectorBody(agent, state, inspectorUi) {
       ${renderInspectorOpSnippetSection(agent, state, inspectorUi)}
 
       <div class="kv-row">
-        <span class="kv-key">内置工具白名单 (${tools.length})</span>
-        <div class="tags-wrap kv-block">
-          ${
-            tools.length === 0
-              ? '<span class="source-tag">[] 纯对话零工具</span>'
-              : tools.map((t) => `<span class="source-tag mono">${esc(t)}</span>`).join('')
-          }
-        </div>
-      </div>
-
-      <div class="kv-row">
-        <span class="kv-key">系统提示词 (${agent.exclude_default_components ? '已排除默认脚手架' : '保留默认脚手架'})</span>
+        <span class="kv-key">系统提示词</span>
         <div class="trace-body kv-block trace-body-compact"><pre>${esc(agent.system_prompt || '（未设置自定义提示词）')}</pre></div>
       </div>
     </div>
@@ -387,7 +375,6 @@ function renderPresetsBody(presets, drawer) {
     <div class="stack-col">
       ${presets
         .map((preset) => {
-          const tools = Array.isArray(preset.tools) ? preset.tools : [];
           const mcpCount =
             (Array.isArray(preset.catalog_refs) ? preset.catalog_refs.length : 0) +
             (Array.isArray(preset.mcp_servers) ? preset.mcp_servers.length : 0);
@@ -404,11 +391,7 @@ function renderPresetsBody(presets, drawer) {
               </div>
               <div class="preset-desc">${esc(preset.description || '无描述')}</div>
               <div class="preset-meta-row">
-                <span class="field-hint">
-                  ${tools.length === 0 ? '零工具纯对话' : `${tools.length} 个工具`}
-                  · ${mcpCount} 个 MCP
-                  · ${preset.exclude_default_components ? '纯自定义 Prompt' : '含默认脚手架'}
-                </span>
+                <span class="field-hint">${mcpCount} 个 MCP</span>
                 <div class="row-actions-tight">
                   <button class="btn btn-outline btn-sm" data-use-preset="${esc(preset.preset_id)}" type="button">以此创建 Agent</button>
                   <button class="btn btn-ghost btn-sm" data-edit-preset="${esc(preset.preset_id)}" type="button">编辑</button>
@@ -542,9 +525,6 @@ function renderEntityFormBody(state, mcpImportUi = null) {
     : Array.isArray(meta?.models)
       ? meta.models
       : [];
-  const builtinTools = Array.isArray(meta?.builtin_tools) ? meta.builtin_tools : [];
-  const toolProfiles =
-    meta?.tool_profiles && typeof meta.tool_profiles === 'object' ? meta.tool_profiles : {};
   const knownProjects = Array.from(
     new Set(
       [
@@ -553,15 +533,6 @@ function renderEntityFormBody(state, mcpImportUi = null) {
       ].filter(Boolean),
     ),
   );
-
-  const selectedTools = Array.isArray(form.tools) ? form.tools : [];
-  const activeProfileKey =
-    Object.entries(toolProfiles).find(
-      ([, prof]) =>
-        Array.isArray(prof?.tools) &&
-        prof.tools.length === selectedTools.length &&
-        prof.tools.every((t) => selectedTools.includes(t)),
-    )?.[0] || '';
 
   const currentModel = form.model || meta?.default_model || '';
   const hasCurrentModel = models.some((m) => m.id === currentModel);
@@ -696,10 +667,6 @@ function renderEntityFormBody(state, mcpImportUi = null) {
     <div class="field-group">
       <div class="field-label">
         <label for="fPrompt">系统提示词 (system_prompt)</label>
-        <label class="toggle-check">
-          <input type="checkbox" id="fExclude" data-field-key="exclude_default_components" ${form.exclude_default_components !== false ? 'checked' : ''} />
-          <span>exclude_default_components</span>
-        </label>
       </div>
       <textarea
         class="textarea-control"
@@ -707,48 +674,7 @@ function renderEntityFormBody(state, mcpImportUi = null) {
         data-field-key="system_prompt"
         placeholder="设定该 Agent 的职责边界、代码规范与输出格式…"
       >${esc(form.system_prompt || '')}</textarea>
-      <span class="field-hint">勾选 exclude_default_components 将排除 agy 默认身份脚手架，显著降低首轮 Token 占用。</span>
-    </div>
-
-    <div class="field-group">
-      <div class="field-label">
-        <span>内置工具白名单 (${selectedTools.length}/${builtinTools.length})</span>
-      </div>
-      ${
-        Object.keys(toolProfiles).length > 0
-          ? `
-        <div class="tool-presets-row">
-          ${Object.entries(toolProfiles)
-            .map(
-              ([profileKey, prof]) =>
-                `<button class="chip-btn ${activeProfileKey === profileKey ? 'active' : ''}" type="button" data-tool-profile="${esc(profileKey)}">${esc(prof.label)}</button>`,
-            )
-            .join('')}
-        </div>
-      `
-          : ''
-      }
-      ${
-        builtinTools.length === 0
-          ? '<span class="field-hint">等待从 /api/meta 加载内置工具清单…</span>'
-          : `
-        <div class="tools-grid">
-          ${builtinTools
-            .map(
-              (tool) => `
-            <label class="tool-check-item" title="${esc(tool.desc || tool.id)}">
-              <input type="checkbox" data-tool-id="${esc(tool.id)}" ${selectedTools.includes(tool.id) ? 'checked' : ''} />
-              <span class="tool-check-meta">
-                <span class="mono truncate tool-id-label">${esc(tool.id)}</span>
-                ${tool.desc ? `<span class="tool-check-desc truncate">${esc(tool.desc)}</span>` : ''}
-              </span>
-            </label>
-          `,
-            )
-            .join('')}
-        </div>
-      `
-      }
+      <span class="field-hint">作为规则叠加在 agy 原生系统提示词之后；留空即使用纯原生默认 agent。</span>
     </div>
 
     ${renderMcpCatalogSection(form, mcpCatalog)}
@@ -927,7 +853,6 @@ function submitCurrentForm(ctx) {
   }
 
   const catalogRefs = normalizeCatalogRefs(form.catalog_refs);
-  const tools = Array.isArray(form.tools) ? [...form.tools] : [];
   const model = String(form.model || state.meta?.default_model || '').trim() || undefined;
 
   if (isPreset) {
@@ -936,8 +861,6 @@ function submitCurrentForm(ctx) {
       description: String(form.description || ''),
       model,
       system_prompt: String(form.system_prompt || ''),
-      exclude_default_components: form.exclude_default_components !== false,
-      tools,
       inherit_mcp: Boolean(form.inherit_mcp),
       catalog_refs: catalogRefs,
       mcp_servers: mcpBuilt.items,
@@ -958,8 +881,6 @@ function submitCurrentForm(ctx) {
     const updatePayload = {
       model,
       system_prompt: String(form.system_prompt || ''),
-      exclude_default_components: form.exclude_default_components !== false,
-      tools,
       inherit_mcp: Boolean(form.inherit_mcp),
       catalog_refs: catalogRefs,
       mcp_servers: mcpBuilt.items,
@@ -973,8 +894,6 @@ function submitCurrentForm(ctx) {
     cwd: trimmedCwd,
     model,
     system_prompt: String(form.system_prompt || ''),
-    exclude_default_components: form.exclude_default_components !== false,
-    tools,
     inherit_mcp: Boolean(form.inherit_mcp),
     catalog_refs: catalogRefs,
     mcp_servers: mcpBuilt.items,
@@ -1106,13 +1025,6 @@ function mountDrawerShell(backdropEl) {
     if (btn.dataset.pickCwd) {
       callbacks.onFormChange?.({ cwd: btn.dataset.pickCwd }, { rerender: true });
       callbacks.onRefreshMcpCatalog?.(btn.dataset.pickCwd);
-      return;
-    }
-    if (btn.dataset.toolProfile) {
-      const prof = state.meta?.tool_profiles?.[btn.dataset.toolProfile];
-      if (prof && Array.isArray(prof.tools)) {
-        callbacks.onFormChange?.({ tools: [...prof.tools] }, { rerender: true });
-      }
       return;
     }
     if (btn.dataset.action === 'refresh-catalog') {
@@ -1273,19 +1185,8 @@ function mountDrawerShell(backdropEl) {
       callbacks.onFormChange?.({ model: el.value }, { rerender: false });
       return;
     }
-    if (el.id === 'fExclude') {
-      callbacks.onFormChange?.({ exclude_default_components: el.checked }, { rerender: false });
-      return;
-    }
     if (el.id === 'fInheritMcp') {
       callbacks.onFormChange?.({ inherit_mcp: el.checked }, { rerender: false });
-      return;
-    }
-    if (el.dataset.toolId) {
-      const tid = el.dataset.toolId;
-      const cur = Array.isArray(form.tools) ? [...form.tools] : [];
-      const next = el.checked ? Array.from(new Set([...cur, tid])) : cur.filter((x) => x !== tid);
-      callbacks.onFormChange?.({ tools: next }, { rerender: true });
       return;
     }
     if (el.dataset.catalogRef) {

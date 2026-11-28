@@ -213,8 +213,6 @@ class AcpClient:
             "--stdio",
             "--gemini-dir",
             str(self._profile_dir),
-            "--agent",
-            self._agent_id,
             "--dangerously-skip-permissions",
         ]
 

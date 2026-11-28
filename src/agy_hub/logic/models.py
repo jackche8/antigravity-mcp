@@ -13,7 +13,6 @@ from agy_sdk.mcp_catalog import normalize_mcp_servers_payload
 
 MAX_WAIT_TIMEOUT_SEC = 3600.0
 MIN_WAIT_TIMEOUT_SEC = 1.0
-ToolProfileName = Literal["pure_chat", "read_only", "full_coder"]
 
 
 class Origin(StrEnum):
@@ -203,16 +202,6 @@ class ModelOption(BaseModel):
     is_default: bool = False
 
 
-class BuiltinToolOption(BaseModel):
-    id: str
-    desc: str
-
-
-class ToolProfileOption(BaseModel):
-    label: str
-    tools: list[str]
-
-
 class HealthResponse(BaseModel):
     status: str = "ok"
     pid: int
@@ -228,8 +217,6 @@ class MetaResponse(BaseModel):
     default_model: str
     models: list[ModelOption]
     models_error: str | None = None
-    builtin_tools: list[BuiltinToolOption]
-    tool_profiles: dict[str, ToolProfileOption]
     origins: list[str]
     agent_statuses: list[str]
     turn_statuses: list[str]
@@ -491,9 +478,7 @@ class AgentSummary(BaseModel):
     model: str
     preset_id: str | None = None
     preset_name: str = "自定义"
-    exclude_default_components: bool = True
     system_prompt: str = ""
-    tools: list[str] = Field(default_factory=list)
     inherit_mcp: bool = False
     catalog_refs: list[McpCatalogRef] = Field(default_factory=list)
     mcp_servers: list[McpServerPublic] = Field(default_factory=list)
@@ -531,9 +516,7 @@ class Preset(BaseModel):
     name: str
     description: str = ""
     model: str
-    exclude_default_components: bool = True
     system_prompt: str = ""
-    tools: list[str] = Field(default_factory=list)
     inherit_mcp: bool = False
     catalog_refs: list[McpCatalogRef] = Field(default_factory=list)
     mcp_servers: list[McpServerPublic] = Field(default_factory=list)
@@ -591,9 +574,6 @@ class CreateAgentRequest(BaseModel):
     preset_id: str | None = None
     model: str | None = None
     system_prompt: str | None = None
-    exclude_default_components: bool | None = None
-    tool_profile: ToolProfileName | None = None
-    tools: list[str] | None = None
     inherit_mcp: bool | None = None
     catalog_refs: list[McpCatalogRef] | None = None
     mcp_servers: list[McpServerInput] | None = None
@@ -643,9 +623,6 @@ class UpdateAgentRequest(BaseModel):
     cwd: str | None = None
     model: str | None = None
     system_prompt: str | None = None
-    exclude_default_components: bool | None = None
-    tool_profile: ToolProfileName | None = None
-    tools: list[str] | None = None
     inherit_mcp: bool | None = None
     catalog_refs: list[McpCatalogRef] | None = None
     mcp_servers: list[McpServerInput] | None = None
@@ -715,9 +692,6 @@ class CreatePresetRequest(BaseModel):
     description: str = ""
     model: str | None = None
     system_prompt: str = ""
-    exclude_default_components: bool = True
-    tool_profile: ToolProfileName | None = None
-    tools: list[str] | None = None
     inherit_mcp: bool = False
     catalog_refs: list[McpCatalogRef] = Field(default_factory=list)
     mcp_servers: list[McpServerInput] = Field(default_factory=list)
@@ -746,9 +720,6 @@ class UpdatePresetRequest(BaseModel):
     description: str | None = None
     model: str | None = None
     system_prompt: str | None = None
-    exclude_default_components: bool | None = None
-    tool_profile: ToolProfileName | None = None
-    tools: list[str] | None = None
     inherit_mcp: bool | None = None
     catalog_refs: list[McpCatalogRef] | None = None
     mcp_servers: list[McpServerInput] | None = None

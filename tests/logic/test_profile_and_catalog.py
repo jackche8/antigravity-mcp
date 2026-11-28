@@ -41,13 +41,9 @@ from agy_hub.logic.sdk_adapter import (
     sdk_error_to_hub_error,
 )
 from agy_sdk.catalog import (
-    BUILTIN_TOOL_IDS,
-    BUILTIN_TOOLS,
     DEFAULT_MODEL,
-    TOOL_PROFILES,
     ModelCatalog,
     parse_agy_models_output,
-    validate_builtin_tools,
 )
 from agy_sdk.errors import AgySdkError, AgyValidationError
 from agy_sdk.mcp_catalog import (
@@ -57,7 +53,7 @@ from agy_sdk.mcp_catalog import (
     resolve_mcp_server_names,
     strip_jsonc_comments,
 )
-from agy_sdk.profile_store import ProfileStore
+from agy_sdk.profile_store import MAX_SYSTEM_PROMPT_BYTES, ProfileStore
 from agy_sdk.types import (
     McpCatalogRef as SdkMcpCatalogRef,
 )
@@ -220,25 +216,10 @@ def test_models_enums_wait_command_and_secret_merge() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_builtin_tools_catalog_and_validation() -> None:
+def test_default_model_and_sdk_error_status_map() -> None:
     assert DEFAULT_MODEL == "gemini-4-neon-xhigh"
-    assert len(BUILTIN_TOOLS) == 14
-    assert list(TOOL_PROFILES["pure_chat"].tools) == []
-    assert list(TOOL_PROFILES["read_only"].tools) == ["read_file", "search_web"]
-    assert set(TOOL_PROFILES["full_coder"].tools) <= BUILTIN_TOOL_IDS
-
-    # Deduplication preserves order
-    assert validate_builtin_tools(["read_file", "search_web", "read_file"]) == [
-        "read_file",
-        "search_web",
-    ]
-    # Legacy IDE-only tools not present in agy 1.5.14 must fail-closed
-    for bogus in ("grep_search", "find_by_name", "list_dir"):
-        with pytest.raises(AgyValidationError) as exc_info:
-            validate_builtin_tools([bogus])
-        assert exc_info.value.code == "INVALID_TOOL"
-        assert sdk_error_to_hub_error(exc_info.value).status_code == 400
-        assert "read_file" in exc_info.value.details["allowed_tools"]
+    assert SDK_ERROR_STATUS_MAP["SYSTEM_PROMPT_TOO_LARGE"] == 400
+    assert "INVALID_TOOL" not in SDK_ERROR_STATUS_MAP
 
     # SDK error adapter maps known codes deterministically and fails loud (500) on unknown codes
     assert SDK_ERROR_STATUS_MAP["AGENT_BUSY"] == 409
@@ -383,14 +364,11 @@ def test_profile_store_zero_mcp_and_shadow_disable_isolation(tmp_path: Path) -> 
     global_cfg_before = (gemini / "config" / "mcp_config.json").read_text(encoding="utf-8")
     ws_cfg_before = (repo_root / ".agents" / "mcp_config.json").read_text(encoding="utf-8")
 
-    # Case 1: 0 enabled MCP servers + tools=[] -> inheritMcp: false
+    # Case 1: 0 enabled MCP servers -> workspace servers are still shadow-disabled
     prof_zero = store.build_profile(
         agent_id="agt_zero",
-        name="Pure Chat",
         cwd=nested_cwd,
         system_prompt="You are concise.",
-        exclude_default_components=True,
-        tools=[],
         inherit_mcp=False,
         catalog_refs=[],
         mcp_servers=[],
@@ -399,33 +377,23 @@ def test_profile_store_zero_mcp_and_shadow_disable_isolation(tmp_path: Path) -> 
     assert (prof_zero / "config").is_dir() and not (prof_zero / "config").is_symlink()
     assert (prof_zero / "config" / "config.json").is_symlink()
     assert (prof_zero / "config" / ".migrated").is_file()
-    zero_md = (prof_zero / "config" / "agents" / "agt_zero.md").read_text(encoding="utf-8")
-    assert "hidden: true" in zero_md
-    assert "excludeDefaultComponents: true" in zero_md
-    assert "inheritCustomizations: false" in zero_md
-    assert "inheritMcp: false" in zero_md
-    assert "tools: []" in zero_md
+    assert not (prof_zero / "config" / "agents").exists()
+    assert (prof_zero / "GEMINI.md").read_text(encoding="utf-8") == "You are concise."
+    shadow = {"command": "/bin/false", "disabled": True}
     assert json.loads((prof_zero / "config" / "mcp_config.json").read_text(encoding="utf-8")) == {
-        "mcpServers": {}
+        "mcpServers": {"legacy_ws": shadow, "ppwiki": shadow, "shared_name": shadow}
     }
 
     # Case 2: >=1 MCP selected (codegraph) & inherit_mcp=False in repo with .agents/mcp_config.json
     # -> CASE D_disabled_override shadow-disables unselected ppwiki, shared_name, legacy_ws!
     prof_iso = store.build_profile(
         agent_id="agt_iso",
-        name="Isolated MCP",
         cwd=nested_cwd,
         system_prompt="Use codegraph only.",
-        exclude_default_components=True,
-        tools=["read_file"],
         inherit_mcp=False,
         catalog_refs=[SdkMcpCatalogRef(name="codegraph", source=SdkMcpCatalogSource.GLOBAL)],
         mcp_servers=[],
     )
-    iso_md = (prof_iso / "config" / "agents" / "agt_iso.md").read_text(encoding="utf-8")
-    assert "inheritMcp: true" in iso_md
-    assert "tools: [read_file]" in iso_md
-
     mcp_file = prof_iso / "config" / "mcp_config.json"
     assert stat.S_IMODE(mcp_file.stat().st_mode) == 0o600
     mcp_data = json.loads(mcp_file.read_text(encoding="utf-8"))["mcpServers"]
@@ -438,11 +406,8 @@ def test_profile_store_zero_mcp_and_shadow_disable_isolation(tmp_path: Path) -> 
     # Case 3: Selected ppwiki runs normally while unselected workspace servers stay disabled
     prof_ws = store.build_profile(
         agent_id="agt_ws",
-        name="With PPWiki",
         cwd=nested_cwd,
         system_prompt="Use ppwiki.",
-        exclude_default_components=False,
-        tools=["read_file"],
         inherit_mcp=False,
         catalog_refs=[SdkMcpCatalogRef(name="ppwiki", source=SdkMcpCatalogSource.PROJECT_AGY)],
         mcp_servers=[],
@@ -457,11 +422,8 @@ def test_profile_store_zero_mcp_and_shadow_disable_isolation(tmp_path: Path) -> 
     # Case 4: inherit_mcp=True merges global + project_agy without shadow-disable entries
     prof_inh = store.build_profile(
         agent_id="agt_inh",
-        name="Inherit All",
         cwd=nested_cwd,
         system_prompt="Use all inherited MCPs.",
-        exclude_default_components=True,
-        tools=["read_file"],
         inherit_mcp=True,
         catalog_refs=[],
         mcp_servers=[],
@@ -478,19 +440,14 @@ def test_profile_store_zero_mcp_and_shadow_disable_isolation(tmp_path: Path) -> 
     # Case 5: Explicitly selecting a globally disabled catalog_ref MUST still mount it
     prof_optin = store.build_profile(
         agent_id="agt_optin",
-        name="Explicit Opt-In Disabled Global",
         cwd=nested_cwd,
         system_prompt="Use disabled_global.",
-        exclude_default_components=True,
-        tools=["read_file"],
         inherit_mcp=False,
         catalog_refs=[
             SdkMcpCatalogRef(name="disabled_global", source=SdkMcpCatalogSource.GLOBAL)
         ],
         mcp_servers=[],
     )
-    optin_md = (prof_optin / "config" / "agents" / "agt_optin.md").read_text(encoding="utf-8")
-    assert "inheritMcp: true" in optin_md
     optin_mcp = json.loads((prof_optin / "config" / "mcp_config.json").read_text(encoding="utf-8"))[
         "mcpServers"
     ]
@@ -512,11 +469,8 @@ def test_profile_store_zero_mcp_and_shadow_disable_isolation(tmp_path: Path) -> 
     with pytest.raises(AgyValidationError) as bad_cwd:
         store.build_profile(
             agent_id="agt_badcwd",
-            name="Bad",
             cwd=tmp_path / "missing_dir",
             system_prompt="",
-            exclude_default_components=True,
-            tools=[],
             inherit_mcp=False,
             catalog_refs=[],
             mcp_servers=[],
@@ -528,7 +482,7 @@ def test_profile_store_zero_mcp_and_shadow_disable_isolation(tmp_path: Path) -> 
     assert bad_id.value.code == "INVALID_AGENT_ID"
 
 
-def test_models_tool_profile_standard_mcp_json_and_guide_single_source() -> None:
+def test_models_standard_mcp_json_and_guide_single_source() -> None:
     assert SDK_ERROR_STATUS_MAP["RECURSIVE_MCP_FORBIDDEN"] == 400
     assert SDK_ERROR_STATUS_MAP["INVALID_MCP_CONFIG"] == 400
 
@@ -536,11 +490,9 @@ def test_models_tool_profile_standard_mcp_json_and_guide_single_source() -> None
     req_agent = CreateAgentRequest.model_validate(
         {
             "cwd": "/tmp/ws",
-            "tool_profile": "full_coder",
             "mcp_servers": '{"mcpServers": {"ext": {"command": "uvx", "args": ["srv"]}}}',
         }
     )
-    assert req_agent.tool_profile == "full_coder"
     assert req_agent.mcp_servers is not None and len(req_agent.mcp_servers) == 1
     assert req_agent.mcp_servers[0].name == "ext"
     assert req_agent.mcp_servers[0].env is None
@@ -548,7 +500,6 @@ def test_models_tool_profile_standard_mcp_json_and_guide_single_source() -> None
     # PATCH secret preservation via standard JSON format: omitted env -> None (keep); {} -> clear
     patch_req = UpdateAgentRequest.model_validate(
         {
-            "tool_profile": "pure_chat",
             "mcp_servers": {
                 "mcpServers": {
                     "keep_srv": {"command": "bin-a"},
@@ -557,7 +508,6 @@ def test_models_tool_profile_standard_mcp_json_and_guide_single_source() -> None
             },
         }
     )
-    assert patch_req.tool_profile == "pure_chat"
     assert patch_req.mcp_servers is not None
     merged = merge_custom_mcp_secrets(
         patch_req.mcp_servers,
@@ -570,15 +520,13 @@ def test_models_tool_profile_standard_mcp_json_and_guide_single_source() -> None
     assert merged_map["keep_srv"].env == {"SECRET": "stay"}
     assert merged_map["clear_srv"].env == {}
 
-    # Preset request supports tool_profile & flat mcpServers map; None keeps PATCH untouched
+    # Preset request supports flat mcpServers map; None keeps PATCH untouched
     p_create = CreatePresetRequest.model_validate(
         {
             "name": "Coder Preset",
-            "tool_profile": "read_only",
             "mcp_servers": {"api": {"url": "https://example.test/mcp"}},
         }
     )
-    assert p_create.tool_profile == "read_only"
     assert p_create.mcp_servers[0].transport == McpTransport.HTTP
     p_patch = UpdatePresetRequest.model_validate({"mcp_servers": None})
     assert p_patch.mcp_servers is None
@@ -600,26 +548,23 @@ def test_models_tool_profile_standard_mcp_json_and_guide_single_source() -> None
     assert "agent(op='list')" in instr and "agy-agent wait" in instr and "hub(op='guide')" in instr
     assert "agent_list()" not in instr and "help()" not in instr
 
-    profiles_arg = {k: (v.label, v.tools) for k, v in TOOL_PROFILES.items()}
-    tools_arg = [(t.id, t.desc) for t in BUILTIN_TOOLS]
     md = build_help_markdown(
         hub_url="http://127.0.0.1:4319/",
         default_model=DEFAULT_MODEL,
-        tool_profiles=profiles_arg,
-        builtin_tools=tools_arg,
+        max_system_prompt_bytes=MAX_SYSTEM_PROMPT_BYTES,
     )
     assert HELP_TITLE in md
     assert DEFAULT_MODEL in md
     assert "RECURSIVE_MCP_FORBIDDEN" in md
-    assert "full_coder" in md and "read_file" in md
+    assert "SYSTEM_PROMPT_TOO_LARGE" in md and str(MAX_SYSTEM_PROMPT_BYTES) in md
+    assert "tool_profile" not in md and "exclude_default_components" not in md
     assert "agy-agent mcps" in md and "compact" in md
     assert "mcp_list_available" not in md and "agent_session_list" not in md
 
     html_doc = render_help_html(
         hub_url="http://127.0.0.1:4319/<script>",
         default_model=DEFAULT_MODEL,
-        tool_profiles=profiles_arg,
-        builtin_tools=tools_arg,
+        max_system_prompt_bytes=MAX_SYSTEM_PROMPT_BYTES,
     )
     assert "/static/styles/theme.css" in html_doc
     assert "https://cdn" not in html_doc
@@ -629,7 +574,7 @@ def test_models_tool_profile_standard_mcp_json_and_guide_single_source() -> None
 def test_profile_store_disabled_shadows_zero_enabled_and_adapter_enabled_roundtrip(
     tmp_path: Path,
 ) -> None:
-    """ProfileStore writes disabled shadows for stopped mounts & inheritMcp:false when 0 enabled."""
+    """ProfileStore writes disabled shadows for stopped mounts, also when 0 servers are enabled."""
     gemini = _make_fake_gemini(tmp_path)
     _repo_root, nested_cwd = _make_fake_git_workspace(tmp_path)
     store = ProfileStore(profiles_dir=tmp_path / "profiles", global_gemini_dir=gemini)
@@ -643,44 +588,38 @@ def test_profile_store_disabled_shadows_zero_enabled_and_adapter_enabled_roundtr
     # Stopping inherited ppwiki while keeping codegraph writes disabled shadow for ppwiki
     prof_partial = store.build_profile(
         agent_id="agt_partial_stop",
-        name="Partial Stop",
         cwd=nested_cwd,
         system_prompt="",
-        exclude_default_components=True,
-        tools=["read_file"],
         inherit_mcp=True,
         catalog_refs=[],
         mcp_servers=[],
         disabled_inherited_mcps=["ppwiki"],
     )
-    partial_md = (prof_partial / "config" / "agents" / "agt_partial_stop.md").read_text(
-        encoding="utf-8"
-    )
-    assert "inheritMcp: true" in partial_md
     partial_mcp = json.loads(
         (prof_partial / "config" / "mcp_config.json").read_text(encoding="utf-8")
     )["mcpServers"]
     assert partial_mcp["codegraph"]["command"] == "codegraph"
     assert partial_mcp["ppwiki"] == {"command": "/bin/false", "disabled": True}
 
-    # Stopping ALL mounted MCPs -> inheritMcp: false & {} (no shadows needed)
+    # Stopping ALL mounted MCPs still shadow-disables every workspace and stopped server
     prof_all_stopped = store.build_profile(
         agent_id="agt_all_stop",
-        name="All Stopped",
         cwd=nested_cwd,
         system_prompt="",
-        exclude_default_components=True,
-        tools=[],
         inherit_mcp=False,
         catalog_refs=[
             SdkMcpCatalogRef(name="codegraph", source=SdkMcpCatalogSource.GLOBAL, enabled=False)
         ],
         mcp_servers=[],
     )
-    all_stop_md = (prof_all_stopped / "config" / "agents" / "agt_all_stop.md").read_text(
-        encoding="utf-8"
-    )
-    assert "inheritMcp: false" in all_stop_md
+    shadow = {"command": "/bin/false", "disabled": True}
     assert json.loads(
         (prof_all_stopped / "config" / "mcp_config.json").read_text(encoding="utf-8")
-    ) == {"mcpServers": {}}
+    ) == {
+        "mcpServers": {
+            "codegraph": shadow,
+            "legacy_ws": shadow,
+            "ppwiki": shadow,
+            "shared_name": shadow,
+        }
+    }

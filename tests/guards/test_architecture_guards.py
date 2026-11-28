@@ -13,6 +13,7 @@ from fastapi import Request, Response, UploadFile
 from fastapi.routing import APIRoute
 
 from agy_hub.api.app import create_app
+from agy_hub.config import HubConfig
 from agy_hub.logic.mcp_ops import MCP_TOOL_NAMES
 from agy_hub.mcp_bridge.server import build_mcp_server
 
@@ -177,11 +178,13 @@ def test_no_duplicate_sdk_modules_in_hub() -> None:
         )
 
 
-def test_all_router_modules_mounted_with_concrete_signatures() -> None:
+def test_all_router_modules_mounted_with_concrete_signatures(tmp_path: Path) -> None:
     router_files = sorted((SRC_ROOT / "api").glob("routes_*.py"))
     assert len(router_files) >= 7
 
-    app = create_app()
+    gemini = tmp_path / "gemini"
+    gemini.mkdir()
+    app = create_app(HubConfig(data_dir=tmp_path / "data", global_gemini_dir=gemini))
     mounted = _iter_mounted_api_routes(app.routes)
     assert len(mounted) >= 49
     mounted_paths = {full_path for full_path, _ in mounted}

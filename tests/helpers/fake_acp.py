@@ -1,7 +1,7 @@
 """Lightweight real stdio JSON-RPC 2.0 ACP test server (zero sleeps, event-driven).
 
 Accepts the same CLI flags as `agy acp`:
-  --stdio --gemini-dir <dir> --agent <id> --dangerously-skip-permissions
+  --stdio --gemini-dir <dir> --dangerously-skip-permissions
 Plus test-only flag:
   --hang-method <rpc_method>   (intentionally never replies to that control RPC)
 """
@@ -23,12 +23,10 @@ class FakeAcpServer:
     def __init__(
         self,
         gemini_dir: Path,
-        agent_id: str,
         hang_method: str | None,
         version_file: Path | None = None,
     ) -> None:
         self._gemini_dir = gemini_dir
-        self._agent_id = agent_id
         self._hang_method = hang_method
         self._server_version = self._read_boot_version(version_file)
         self._state_path = gemini_dir / "fake_acp_sessions.json"
@@ -178,7 +176,6 @@ class FakeAcpServer:
                 "model": "gemini-4-neon-xhigh",
                 "turns": 0,
                 "resume_fail": False,
-                "agent_id": self._agent_id,
             }
             self._save_sessions()
             self._reply(req_id, {"sessionId": sid})
@@ -436,7 +433,6 @@ class FakeAcpServer:
 async def _serve(args: argparse.Namespace) -> None:
     server = FakeAcpServer(
         gemini_dir=Path(args.gemini_dir),
-        agent_id=args.agent,
         hang_method=args.hang_method,
         version_file=Path(args.version_file) if args.version_file else None,
     )
@@ -459,7 +455,6 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--stdio", action="store_true")
     parser.add_argument("--gemini-dir", required=True)
-    parser.add_argument("--agent", required=True)
     parser.add_argument("--dangerously-skip-permissions", action="store_true")
     parser.add_argument("--hang-method", default=None)
     parser.add_argument("--version-file", default=None)

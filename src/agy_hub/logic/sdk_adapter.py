@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from agy_hub.logic.models import (
-    BuiltinToolOption,
     HubError,
     McpCatalogItem,
     McpCatalogRef,
@@ -13,12 +12,8 @@ from agy_hub.logic.models import (
     McpTransport,
     ModelOption,
     TokenUsage,
-    ToolProfileOption,
 )
 from agy_sdk.errors import AgySdkError
-from agy_sdk.types import (
-    BuiltinToolOption as SdkBuiltinToolOption,
-)
 from agy_sdk.types import (
     McpCatalogEntry as SdkMcpCatalogEntry,
 )
@@ -43,14 +38,11 @@ from agy_sdk.types import (
 from agy_sdk.types import (
     TokenUsageSnapshot as SdkTokenUsageSnapshot,
 )
-from agy_sdk.types import (
-    ToolProfileOption as SdkToolProfileOption,
-)
 
 # Authoritative HTTP status mapping for every structured AgySdkError code.
 # Any unmapped SDK error code fails loudly as HTTP 500 via sdk_error_to_hub_error().
 SDK_ERROR_STATUS_MAP: dict[str, int] = {
-    "INVALID_TOOL": 400,
+    "SYSTEM_PROMPT_TOO_LARGE": 400,
     "INVALID_CWD": 400,
     "INVALID_AGENT_ID": 400,
     "UNKNOWN_MCP_SERVER": 400,
@@ -86,14 +78,6 @@ def sdk_error_to_hub_error(exc: AgySdkError) -> HubError:
 
 def sdk_model_to_hub(option: SdkModelOption) -> ModelOption:
     return ModelOption(id=option.id, label=option.label, is_default=option.is_default)
-
-
-def sdk_builtin_tool_to_hub(option: SdkBuiltinToolOption) -> BuiltinToolOption:
-    return BuiltinToolOption(id=option.id, desc=option.desc)
-
-
-def sdk_tool_profile_to_hub(option: SdkToolProfileOption) -> ToolProfileOption:
-    return ToolProfileOption(label=option.label, tools=list(option.tools))
 
 
 def sdk_catalog_entry_to_hub(entry: SdkMcpCatalogEntry) -> McpCatalogItem:

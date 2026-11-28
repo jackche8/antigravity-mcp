@@ -70,12 +70,10 @@ async def test_live_agy_isolated_multiturn_resume_and_zero_pollution(tmp_path: P
                 name="Live Smoke Pure Chat",
                 cwd=str(REPO_ROOT),
                 model=DEFAULT_MODEL,
-                exclude_default_components=True,
                 system_prompt=(
                     "You are a terse verification assistant. "
                     "Reply ONLY with the exact token requested, nothing else."
                 ),
-                tools=[],
                 inherit_mcp=False,
                 created_by=Origin.HUMAN,
             )
@@ -146,7 +144,6 @@ async def test_live_agy_isolated_multiturn_resume_and_zero_pollution(tmp_path: P
                         CreateAgentRequest(
                             name="Live Isolated MCP",
                             cwd=str(REPO_ROOT),
-                            tools=[],
                             inherit_mcp=False,
                             catalog_refs=[
                                 McpCatalogRef(name="codegraph", source=McpCatalogSource.GLOBAL)

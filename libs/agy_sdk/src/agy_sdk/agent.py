@@ -125,11 +125,8 @@ class AgyAgent:
         if not self._profile_built:
             prof_dir = self._profile_store.build_profile(
                 agent_id=self._agent_id,
-                name=self._name,
                 cwd=self._cwd,
                 system_prompt=self._config.system_prompt,
-                exclude_default_components=self._config.exclude_default_components,
-                tools=self._config.tools,
                 inherit_mcp=self._config.inherit_mcp,
                 catalog_refs=self._config.catalog_refs,
                 mcp_servers=self._config.mcp_servers,

@@ -167,24 +167,15 @@ def _help_op(tool_name: str, summary: str) -> OpSpec:
 _AGENT_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
     ParamSpec("name", "str", False, None, False, "Agent display name."),
     ParamSpec("model", "str", False, None, False, "Model ID (defaults to Hub default_model)."),
-    ParamSpec("system_prompt", "str", False, None, False, "Custom system prompt text."),
     ParamSpec(
-        "exclude_default_components",
-        "bool",
-        False,
-        None,
-        False,
-        "Strip default agy scaffold components (default true).",
-    ),
-    ParamSpec(
-        "tool_profile",
+        "system_prompt",
         "str",
         False,
         None,
         False,
-        "Shortcut profile: 'pure_chat' | 'read_only' | 'full_coder'.",
+        "Agent rules layered on top of agy's native system prompt "
+        "(oversize prompts fail with SYSTEM_PROMPT_TOO_LARGE).",
     ),
-    ParamSpec("tools", "list_str", False, None, False, "Explicit built-in tool whitelist."),
     ParamSpec(
         "inherit_mcp",
         "bool",
@@ -222,24 +213,15 @@ _AGENT_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
 _PRESET_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
     ParamSpec("description", "str", False, "", False, "Short preset description."),
     ParamSpec("model", "str", False, None, False, "Model ID."),
-    ParamSpec("system_prompt", "str", False, "", False, "Preset system prompt text."),
     ParamSpec(
-        "exclude_default_components",
-        "bool",
-        False,
-        True,
-        False,
-        "Strip default agy scaffold components (default true).",
-    ),
-    ParamSpec(
-        "tool_profile",
+        "system_prompt",
         "str",
         False,
-        None,
+        "",
         False,
-        "Shortcut profile: 'pure_chat' | 'read_only' | 'full_coder'.",
+        "Preset rules layered on top of agy's native system prompt "
+        "(oversize prompts fail with SYSTEM_PROMPT_TOO_LARGE).",
     ),
-    ParamSpec("tools", "list_str", False, None, False, "Explicit built-in tool whitelist."),
     ParamSpec("inherit_mcp", "bool", False, False, False, "Inherit global & workspace MCPs."),
     ParamSpec("catalog_refs", "list_dict", False, None, False, "Catalog MCP references."),
     ParamSpec(
@@ -308,19 +290,19 @@ MCP_OP_SPECS: dict[str, ToolSpec] = {
                 ),
                 example={
                     "op": "create",
-                    "params": {"name": "Reviewer", "tool_profile": "read_only"},
+                    "params": {"name": "Reviewer", "system_prompt": "Review code only."},
                 },
             ),
             OpSpec(
                 name="update",
-                summary="Update an idle project Agent's model, prompt, tools, or MCP config.",
+                summary="Update an idle project Agent's model, prompt, or MCP config.",
                 params=(
                     ParamSpec("agent_id", "str", True, None, True, "Target Agent ID."),
                     *_AGENT_CONFIG_PARAMS,
                 ),
                 example={
                     "op": "update",
-                    "params": {"agent_id": "agt_xxx", "tool_profile": "full_coder"},
+                    "params": {"agent_id": "agt_xxx", "model": "gemini-4-neon-high"},
                 },
                 requires_agent_scope=True,
             ),
@@ -703,7 +685,7 @@ MCP_OP_SPECS: dict[str, ToolSpec] = {
                 ),
                 example={
                     "op": "preset_create",
-                    "params": {"name": "Fast Reviewer", "tool_profile": "read_only"},
+                    "params": {"name": "Fast Reviewer", "system_prompt": "Review code only."},
                 },
             ),
             _help_op("hub", "Return single-source parameter specs and examples for `hub` ops."),

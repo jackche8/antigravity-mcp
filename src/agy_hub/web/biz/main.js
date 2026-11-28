@@ -80,12 +80,6 @@ function toEditableMcpRows(servers) {
   }));
 }
 
-function defaultToolsFromMeta(meta) {
-  const readOnly = meta?.tool_profiles?.read_only?.tools;
-  if (Array.isArray(readOnly)) return [...readOnly];
-  return [];
-}
-
 function formatErrorBrief(err) {
   if (!err) return '操作失败';
   const code = err.code ? `[${err.code}] ` : '';
@@ -763,9 +757,7 @@ function openCreateAgentDrawer({
     name: preset ? `${preset.name} #${st.agents.length + 1}` : '',
     cwd: initialCwd,
     model: preset ? preset.model : st.meta?.default_model || '',
-    exclude_default_components: preset ? preset.exclude_default_components : true,
     system_prompt: preset ? preset.system_prompt : '',
-    tools: preset ? [...(preset.tools || [])] : defaultToolsFromMeta(st.meta),
     inherit_mcp: preset ? Boolean(preset.inherit_mcp) : false,
     catalog_refs: preset ? (preset.catalog_refs || []).map((r) => ({ ...r })) : [],
     mcp_servers: preset ? toEditableMcpRows(preset.mcp_servers) : [],
@@ -801,9 +793,7 @@ function openEditAgentDrawer(agentId) {
     name: agent.name || '',
     cwd: agent.cwd || '',
     model: agent.model || st.meta?.default_model || '',
-    exclude_default_components: agent.exclude_default_components !== false,
     system_prompt: agent.system_prompt || '',
-    tools: [...(agent.tools || [])],
     inherit_mcp: Boolean(agent.inherit_mcp),
     catalog_refs: (agent.catalog_refs || []).map((r) => ({ ...r })),
     mcp_servers: toEditableMcpRows(agent.mcp_servers),
@@ -840,9 +830,7 @@ function openPresetFormDrawer(presetId = '') {
         description: existing.description || '',
         cwd: previewCwd,
         model: existing.model || st.meta?.default_model || '',
-        exclude_default_components: existing.exclude_default_components !== false,
         system_prompt: existing.system_prompt || '',
-        tools: [...(existing.tools || [])],
         inherit_mcp: Boolean(existing.inherit_mcp),
         catalog_refs: (existing.catalog_refs || []).map((r) => ({ ...r })),
         mcp_servers: toEditableMcpRows(existing.mcp_servers),
@@ -853,9 +841,7 @@ function openPresetFormDrawer(presetId = '') {
         description: '',
         cwd: previewCwd,
         model: st.meta?.default_model || '',
-        exclude_default_components: true,
         system_prompt: '',
-        tools: defaultToolsFromMeta(st.meta),
         inherit_mcp: false,
         catalog_refs: [],
         mcp_servers: [],
@@ -1744,9 +1730,7 @@ const drawerCallbacks = {
         preset_id: preset.preset_id,
         name: form.name || `${preset.name} #${st.agents.length + 1}`,
         model: preset.model || st.meta?.default_model || '',
-        exclude_default_components: preset.exclude_default_components !== false,
         system_prompt: preset.system_prompt || '',
-        tools: [...(preset.tools || [])],
         inherit_mcp: Boolean(preset.inherit_mcp),
         catalog_refs: (preset.catalog_refs || []).map((r) => ({ ...r })),
         mcp_servers: toEditableMcpRows(preset.mcp_servers),

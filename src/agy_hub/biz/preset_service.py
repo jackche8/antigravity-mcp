@@ -27,12 +27,7 @@ from agy_hub.logic.sdk_adapter import (
     sdk_catalog_ref_to_hub,
 )
 from agy_hub.logic.sqlite_store import SQLiteStore
-from agy_sdk.catalog import (
-    DEFAULT_AGENT_TOOLS,
-    DEFAULT_MODEL,
-    TOOL_PROFILES,
-    validate_builtin_tools,
-)
+from agy_sdk.catalog import DEFAULT_MODEL
 from agy_sdk.errors import AgyValidationError
 from agy_sdk.mcp_catalog import (
     assert_no_self_hub_mcp_servers,
@@ -41,6 +36,7 @@ from agy_sdk.mcp_catalog import (
     is_self_hub_mcp_server,
     resolve_mcp_server_names,
 )
+from agy_sdk.profile_store import validate_system_prompt
 
 
 class PresetService:
@@ -114,15 +110,7 @@ class PresetService:
 
     def create_preset(self, req: CreatePresetRequest) -> Preset:
         model = (req.model or DEFAULT_MODEL).strip() or DEFAULT_MODEL
-        tools = validate_builtin_tools(
-            req.tools
-            if req.tools is not None
-            else (
-                list(TOOL_PROFILES[req.tool_profile].tools)
-                if req.tool_profile is not None
-                else list(DEFAULT_AGENT_TOOLS)
-            )
-        )
+        validate_system_prompt(req.system_prompt)
         sdk_refs = [hub_catalog_ref_to_sdk(r) for r in req.catalog_refs]
         if req.mcp_server_names:
             cwd_path = Path(req.cwd) if req.cwd else None
@@ -138,9 +126,7 @@ class PresetService:
             name=req.name,
             description=req.description,
             model=model,
-            exclude_default_components=req.exclude_default_components,
             system_prompt=req.system_prompt,
-            tools=tools,
             inherit_mcp=req.inherit_mcp,
             catalog_refs=refs,
             mcp_servers=stored_mcps,
@@ -169,21 +155,8 @@ class PresetService:
         name = req.name if req.name is not None else cur.name
         description = req.description if req.description is not None else cur.description
         model = (req.model.strip() or cur.model) if req.model is not None else cur.model
-        exclude_default = (
-            req.exclude_default_components
-            if req.exclude_default_components is not None
-            else cur.exclude_default_components
-        )
         system_prompt = req.system_prompt if req.system_prompt is not None else cur.system_prompt
-        tools = validate_builtin_tools(
-            req.tools
-            if req.tools is not None
-            else (
-                list(TOOL_PROFILES[req.tool_profile].tools)
-                if req.tool_profile is not None
-                else list(cur.tools)
-            )
-        )
+        validate_system_prompt(system_prompt)
         inherit_mcp = req.inherit_mcp if req.inherit_mcp is not None else cur.inherit_mcp
 
         raw_refs = (
@@ -209,9 +182,7 @@ class PresetService:
             name=name,
             description=description,
             model=model,
-            exclude_default_components=exclude_default,
             system_prompt=system_prompt,
-            tools=tools,
             inherit_mcp=inherit_mcp,
             catalog_refs=refs,
             mcp_servers=stored_mcps,

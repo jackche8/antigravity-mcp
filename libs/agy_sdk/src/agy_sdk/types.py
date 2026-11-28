@@ -26,18 +26,6 @@ class McpCatalogSource(StrEnum):
 
 
 @dataclass(frozen=True)
-class BuiltinToolOption:
-    id: str
-    desc: str
-
-
-@dataclass(frozen=True)
-class ToolProfileOption:
-    label: str
-    tools: tuple[str, ...]
-
-
-@dataclass(frozen=True)
 class ModelOption:
     id: str
     label: str
@@ -198,8 +186,6 @@ class AgyAgentConfig:
     name: str = ""
     model: str = "gemini-4-neon-xhigh"
     system_prompt: str = ""
-    exclude_default_components: bool = True
-    tools: tuple[str, ...] = ()
     inherit_mcp: bool = False
     catalog_refs: tuple[McpCatalogRef, ...] = ()
     mcp_servers: tuple[McpServerConfig, ...] = ()

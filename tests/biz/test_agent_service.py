@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from pydantic import ValidationError
 
 from agy_hub.biz.agent_service import AgentService
 from agy_hub.biz.preset_service import PresetService
@@ -31,12 +32,13 @@ from agy_hub.logic.models import (
     SendMessageRequest,
     TurnStatus,
     UpdateAgentRequest,
+    UpdatePresetRequest,
 )
 from agy_hub.logic.sqlite_store import SQLiteStore
 from agy_sdk.acp_client import AcpClient
 from agy_sdk.catalog import DEFAULT_MODEL
-from agy_sdk.errors import AgySdkError
-from agy_sdk.profile_store import ProfileStore
+from agy_sdk.errors import AgySdkError, AgyValidationError
+from agy_sdk.profile_store import MAX_SYSTEM_PROMPT_BYTES, ProfileStore
 
 FAKE_ACP_SCRIPT = Path(__file__).resolve().parents[1] / "helpers" / "fake_acp.py"
 
@@ -104,7 +106,6 @@ async def test_preset_merge_and_agent_creation_overrides(tmp_path: Path) -> None
             name="CodeGraph Reviewer",
             description="Uses codegraph + secret custom API",
             model="claude-opus-5-5-high",
-            tools=["read_file", "search_web"],
             mcp_server_names=["codegraph"],
             mcp_servers=[
                 McpServerInput(
@@ -128,33 +129,30 @@ async def test_preset_merge_and_agent_creation_overrides(tmp_path: Path) -> None
         )
     )
     assert agent.model == "claude-opus-5-5-high"
-    assert agent.tools == ["read_file", "search_web"]
     assert agent.created_by == Origin.MCP
     assert [r.name for r in agent.catalog_refs] == ["codegraph"]
     assert "top-secret" not in agent.model_dump_json()
     assert "do-not-leak" not in agent.model_dump_json()
     assert (profiles.profile_dir(agent.agent_id) / "config" / "mcp_config.json").is_file()
 
-    # Override model and tools explicitly
+    # Override model explicitly
     override = agent_svc.create_agent(
         CreateAgentRequest(
             name="Pure Override",
             cwd=str(proj),
             preset_id=preset.preset_id,
             model=DEFAULT_MODEL,
-            tools=[],
             created_by=Origin.HUMAN,
         )
     )
     assert override.model == DEFAULT_MODEL
-    assert override.tools == []
     await agent_svc.shutdown_all_sessions()
 
 
 async def test_send_interrupt_busy_closed_reopen_retry_and_wait_timeout(tmp_path: Path) -> None:
     _store, bus, profiles, _preset_svc, agent_svc, _gemini, proj = _make_env(tmp_path)
     agent = agent_svc.create_agent(
-        CreateAgentRequest(name="Worker", cwd=str(proj), tools=["read_file"])
+        CreateAgentRequest(name="Worker", cwd=str(proj))
     )
     try:
         # 1. Sync turn with tool call
@@ -257,7 +255,6 @@ async def test_patch_rules_cwd_immutable_model_live_and_profile_recycle(tmp_path
         CreateAgentRequest(
             name="Editable",
             cwd=str(proj),
-            tools=["read_file"],
             mcp_servers=[
                 McpServerInput(
                     name="custom_srv",
@@ -556,11 +553,11 @@ async def test_cancel_mid_startup_reaps_acp_subprocess(
         await hanging_svc.shutdown_all_sessions()
 
 
-async def test_tool_profile_precedence_cwd_normalization_and_anti_recursion(
+async def test_system_prompt_rules_cwd_normalization_and_anti_recursion(
     tmp_path: Path,
 ) -> None:
-    """Verify tool_profile precedence, cwd normalization, and all-vector RECURSIVE_MCP_FORBIDDEN."""
-    _store, _bus, _profiles, preset_svc, agent_svc, gemini, proj = _make_env(tmp_path)
+    """Verify system_prompt rule layer, cwd normalization, and all-vector anti-recursion."""
+    store, _bus, profiles, preset_svc, agent_svc, gemini, proj = _make_env(tmp_path)
     (gemini / "config" / "mcp_config.json").write_text(
         json.dumps(
             {
@@ -586,51 +583,69 @@ async def test_tool_profile_precedence_cwd_normalization_and_anti_recursion(
     )
 
     try:
-        # 1. Precedence: tools > tool_profile > preset.tools > fail-closed read_only
-        preset_fc = preset_svc.create_preset(
-            CreatePresetRequest(name="Full Coder P", tool_profile="full_coder")
+        # 1. system_prompt precedence: explicit > preset > empty (pure native default agent)
+        preset_rv = preset_svc.create_preset(
+            CreatePresetRequest(name="Reviewer P", system_prompt="Preset reviewer rules.")
         )
-        assert set(preset_fc.tools) == {
-            "read_file",
-            "edit_file",
-            "write_file",
-            "run_command",
-            "manage_task",
-            "search_web",
-        }
 
-        ag_default = agent_svc.create_agent(CreateAgentRequest(name="Default RO", cwd=str(proj)))
-        assert ag_default.tools == ["read_file", "search_web"]
+        def rules_text(agent_id: str) -> str | None:
+            rules = profiles.profile_dir(agent_id) / "GEMINI.md"
+            return rules.read_text(encoding="utf-8") if rules.exists() else None
+
+        ag_default = agent_svc.create_agent(CreateAgentRequest(name="Default", cwd=str(proj)))
+        assert ag_default.system_prompt == ""
+        assert rules_text(ag_default.agent_id) is None
 
         ag_from_preset = agent_svc.create_agent(
-            CreateAgentRequest(name="From Preset", cwd=str(proj), preset_id=preset_fc.preset_id)
+            CreateAgentRequest(name="From Preset", cwd=str(proj), preset_id=preset_rv.preset_id)
         )
-        assert ag_from_preset.tools == preset_fc.tools
+        assert ag_from_preset.system_prompt == "Preset reviewer rules."
+        assert rules_text(ag_from_preset.agent_id) == "Preset reviewer rules."
 
-        ag_prof_over_preset = agent_svc.create_agent(
+        ag_override = agent_svc.create_agent(
             CreateAgentRequest(
-                name="Profile Over Preset",
+                name="Prompt Over Preset",
                 cwd=str(proj),
-                preset_id=preset_fc.preset_id,
-                tool_profile="pure_chat",
+                preset_id=preset_rv.preset_id,
+                system_prompt="Own rules.",
             )
         )
-        assert ag_prof_over_preset.tools == []
+        assert rules_text(ag_override.agent_id) == "Own rules."
 
-        ag_tools_over_prof = agent_svc.create_agent(
-            CreateAgentRequest(
-                name="Tools Over Profile",
-                cwd=str(proj),
-                tool_profile="full_coder",
-                tools=["read_file"],
-            )
-        )
-        assert ag_tools_over_prof.tools == ["read_file"]
-
+        ag_cleared = agent_svc.create_agent(CreateAgentRequest(name="Cleared", cwd=str(proj)))
         updated = await agent_svc.update_agent(
-            ag_tools_over_prof.agent_id, UpdateAgentRequest(tool_profile="pure_chat")
+            ag_cleared.agent_id, UpdateAgentRequest(system_prompt="Updated rules.")
         )
-        assert updated.tools == []
+        assert updated.system_prompt == "Updated rules."
+        assert rules_text(ag_cleared.agent_id) == "Updated rules."
+        await agent_svc.update_agent(ag_cleared.agent_id, UpdateAgentRequest(system_prompt=""))
+        assert rules_text(ag_cleared.agent_id) is None
+
+        # Oversize prompts fail loudly on every create/update path without persisting anything
+        oversize = "x" * (MAX_SYSTEM_PROMPT_BYTES + 1)
+        with pytest.raises(AgyValidationError) as big_preset:
+            preset_svc.create_preset(CreatePresetRequest(name="Too Big", system_prompt=oversize))
+        assert big_preset.value.code == "SYSTEM_PROMPT_TOO_LARGE"
+        with pytest.raises(AgyValidationError):
+            preset_svc.update_preset(
+                preset_rv.preset_id, UpdatePresetRequest(system_prompt=oversize)
+            )
+        assert preset_svc.get_preset(preset_rv.preset_id).system_prompt == "Preset reviewer rules."
+        with pytest.raises(AgyValidationError):
+            agent_svc.create_agent(
+                CreateAgentRequest(name="Too Big", cwd=str(proj), system_prompt=oversize)
+            )
+        with pytest.raises(AgyValidationError):
+            await agent_svc.update_agent(
+                ag_cleared.agent_id, UpdateAgentRequest(system_prompt=oversize)
+            )
+        assert store.get_agent(ag_cleared.agent_id).system_prompt == ""
+
+        # Removed tool-profile fields are rejected loudly instead of silently ignored
+        with pytest.raises(ValidationError):
+            CreateAgentRequest.model_validate({"cwd": str(proj), "tool_profile": "read_only"})
+        with pytest.raises(ValidationError):
+            UpdateAgentRequest.model_validate({"tools": ["read_file"]})
 
         # 2. list_agents normalizes trailing slash and symlink cwd
         link_proj = tmp_path / "proj_symlink"
@@ -700,5 +715,65 @@ async def test_tool_profile_precedence_cwd_normalization_and_anti_recursion(
                 UpdateAgentRequest(mcp_server_names=["sneaky_hub"]),
             )
         assert upd_exc.value.code == "RECURSIVE_MCP_FORBIDDEN"
+    finally:
+        await agent_svc.shutdown_all_sessions()
+
+
+async def test_every_acp_spawn_rebuilds_old_custom_agent_profile_layout(tmp_path: Path) -> None:
+    """Profiles written for `--agent` launches are converted before any `agy acp` spawn."""
+    store, _bus, profiles, _preset_svc, agent_svc, gemini, proj = _make_env(tmp_path)
+    (gemini / "GEMINI.md").write_text("You are the supervisor.", encoding="utf-8")
+    (gemini / "AGENTS.md").write_text("Global AGENTS rules.", encoding="utf-8")
+    agent = agent_svc.create_agent(
+        CreateAgentRequest(name="Legacy", cwd=str(proj), system_prompt="Legacy rules.")
+    )
+    prof = profiles.profile_dir(agent.agent_id)
+
+    def plant_old_layout() -> None:
+        (prof / "GEMINI.md").unlink()
+        (prof / "GEMINI.md").symlink_to(gemini / "GEMINI.md")
+        (prof / "AGENTS.md").symlink_to(gemini / "AGENTS.md")
+        (prof / "config" / "agents").mkdir()
+        (prof / "config" / "agents" / f"{agent.agent_id}.md").write_text("---\n", "utf-8")
+
+    def assert_new_layout() -> None:
+        assert not (prof / "GEMINI.md").is_symlink()
+        assert (prof / "GEMINI.md").read_text(encoding="utf-8") == "Legacy rules."
+        assert not (prof / "AGENTS.md").exists() and not (prof / "AGENTS.md").is_symlink()
+        assert not (prof / "config" / "agents").exists()
+
+    try:
+        # Turn path (_ensure_acp_session)
+        plant_old_layout()
+        res = await agent_svc.send_message(
+            agent.agent_id, SendMessageRequest(prompt="hello", wait=True)
+        )
+        assert res.status == TurnStatus.COMPLETED
+        assert_new_layout()
+
+        # Prewarm path used by MCP start/stop/reconnect (spawn_and_prewarm_acp)
+        plant_old_layout()
+        rec = store.get_agent_with_secrets(agent.agent_id)
+        assert rec is not None
+        client = await agent_svc.spawn_and_prewarm_acp(agent.agent_id, rec)
+        try:
+            assert "--agent" not in client.build_argv()
+            assert_new_layout()
+        finally:
+            await client.close(force=True)
+
+        # Compaction path (acquire_acp_for_compact with no live client)
+        evicted = agent_svc.pop_live_client_locked(agent.agent_id)
+        if evicted is not None:
+            await evicted.close(force=True)
+        plant_old_layout()
+        handle = await agent_svc.acquire_acp_for_compact(agent.agent_id)
+        try:
+            assert handle.is_ephemeral
+            assert_new_layout()
+        finally:
+            await handle.client.close(force=True)
+
+        assert (gemini / "GEMINI.md").read_text(encoding="utf-8") == "You are the supervisor."
     finally:
         await agent_svc.shutdown_all_sessions()

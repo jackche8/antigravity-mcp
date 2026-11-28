@@ -10,7 +10,6 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from agy_sdk.catalog import validate_builtin_tools
 from agy_sdk.errors import AgyValidationError
 from agy_sdk.mcp_catalog import (
     list_workspace_agy_server_names,
@@ -20,6 +19,29 @@ from agy_sdk.types import McpCatalogRef, McpServerConfig, McpTransport
 
 SAFE_AGENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SHADOW_DISABLED_ENTRY: dict[str, Any] = {"command": "/bin/false", "disabled": True}
+
+# agy injects `<gemini-dir>/GEMINI.md` as a user rule after its native system prompt and
+# silently drops everything beyond this many bytes of a rule file.
+MAX_SYSTEM_PROMPT_BYTES = 24_000
+PROFILE_RULES_FILENAME = "GEMINI.md"
+# Root entries of the global gemini dir that must never leak into an Agent profile:
+# `config/` is the per-Agent customization root, and GEMINI.md / AGENTS.md are the user's own
+# global rules (agy would load them as rules of every Agent).
+_PROFILE_OWNED_ROOT_ENTRIES = frozenset({"config", PROFILE_RULES_FILENAME, "AGENTS.md"})
+
+
+def validate_system_prompt(system_prompt: str) -> str:
+    """Return the rule-file body for `system_prompt`; reject bodies agy would truncate."""
+    body = system_prompt.strip()
+    size = len(body.encode("utf-8"))
+    if size > MAX_SYSTEM_PROMPT_BYTES:
+        raise AgyValidationError(
+            "SYSTEM_PROMPT_TOO_LARGE",
+            f"system_prompt is {size} UTF-8 bytes after trimming; the limit is "
+            f"{MAX_SYSTEM_PROMPT_BYTES} bytes (agy silently truncates longer rule files).",
+            details={"received_bytes": size, "max_bytes": MAX_SYSTEM_PROMPT_BYTES},
+        )
+    return body
 
 
 def _atomic_write_text(path: Path, content: str, *, mode: int = 0o644) -> None:
@@ -37,16 +59,18 @@ def _atomic_write_text(path: Path, content: str, *, mode: int = 0o644) -> None:
         raise
 
 
+def _remove_entry(path: Path) -> None:
+    """Remove a profile entry without ever following a symlink into the global dir."""
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    elif path.is_dir():
+        shutil.rmtree(path)
+
+
 def _ensure_symlink(link_path: Path, target: Path) -> None:
-    if link_path.is_symlink():
-        if link_path.readlink() == target:
-            return
-        link_path.unlink()
-    elif link_path.exists():
-        if link_path.is_dir():
-            shutil.rmtree(link_path)
-        else:
-            link_path.unlink()
+    if link_path.is_symlink() and link_path.readlink() == target:
+        return
+    _remove_entry(link_path)
     link_path.symlink_to(target)
 
 
@@ -65,42 +89,12 @@ def _serialize_mcp_server(spec: McpServerConfig) -> dict[str, Any]:
     return data
 
 
-def _render_agent_markdown(
-    *,
-    agent_id: str,
-    description: str,
-    exclude_default_components: bool,
-    frontmatter_inherit_mcp: bool,
-    tools: Sequence[str],
-    system_prompt: str,
-) -> str:
-    # JSON string encoding is valid double-quoted YAML scalar and escapes quotes/newlines safely.
-    safe_desc = json.dumps(description or agent_id, ensure_ascii=False)
-    tools_inline = ", ".join(tools)
-    frontmatter = "\n".join(
-        [
-            "---",
-            f"name: {agent_id}",
-            f"description: {safe_desc}",
-            "hidden: true",
-            "mainAgent: true",
-            "subagent: false",
-            f"excludeDefaultComponents: {'true' if exclude_default_components else 'false'}",
-            "inheritCustomizations: false",
-            f"inheritMcp: {'true' if frontmatter_inherit_mcp else 'false'}",
-            f"tools: [{tools_inline}]",
-            "---",
-            "",
-        ]
-    )
-    body = system_prompt.strip()
-    if body:
-        return f"{frontmatter}{body}\n"
-    return frontmatter
-
-
 class ProfileStore:
-    """Materializes and cleans isolated --gemini-dir profiles without touching global config."""
+    """Materializes and cleans isolated --gemini-dir profiles without touching global config.
+
+    Agents always run as agy's default agent (no `--agent`), so the native system prompt stays
+    intact and the Agent's own system prompt is layered on top via `<profile>/GEMINI.md`.
+    """
 
     def __init__(self, profiles_dir: Path, global_gemini_dir: Path) -> None:
         self._profiles_dir = profiles_dir
@@ -119,11 +113,8 @@ class ProfileStore:
         self,
         *,
         agent_id: str,
-        name: str,
         cwd: Path,
         system_prompt: str,
-        exclude_default_components: bool,
-        tools: Sequence[str],
         inherit_mcp: bool,
         catalog_refs: Sequence[McpCatalogRef],
         mcp_servers: Sequence[McpServerConfig],
@@ -138,7 +129,7 @@ class ProfileStore:
                 details={"cwd": str(cwd)},
             )
 
-        validated_tools = validate_builtin_tools(tools)
+        rules_body = validate_system_prompt(system_prompt)
 
         # Single-source 3-layer MCP resolution (fail-closed before any profile writes).
         plan = resolve_agent_mcp_mounts(
@@ -155,16 +146,26 @@ class ProfileStore:
         prof_dir = self.profile_dir(agent_id)
         prof_dir.mkdir(parents=True, exist_ok=True)
 
-        # Symlink global ~/.gemini entries EXCEPT config/ so auth & sessions stay shared read/write
-        # while config/ remains 100% isolated per Agent.
+        # Symlink shared global ~/.gemini entries (auth & sessions stay shared read/write);
+        # profile-owned entries are never linked.
         if self._global_gemini_dir.is_dir():
             for item in self._global_gemini_dir.iterdir():
-                if item.name == "config":
+                if item.name in _PROFILE_OWNED_ROOT_ENTRIES:
                     continue
                 _ensure_symlink(prof_dir / item.name, item)
 
+        _remove_entry(prof_dir / "AGENTS.md")
+        rules_path = prof_dir / PROFILE_RULES_FILENAME
+        if rules_body:
+            # os.replace swaps a stale global-GEMINI.md symlink entry without touching its target.
+            _atomic_write_text(rules_path, rules_body, mode=0o644)
+        else:
+            _remove_entry(rules_path)
+
         cfg_dir = prof_dir / "config"
         cfg_dir.mkdir(parents=True, exist_ok=True)
+        # Custom agent definitions are obsolete: `--agent` launches bill at a higher quota rate.
+        _remove_entry(cfg_dir / "agents")
 
         global_cfg_dir = self._global_gemini_dir / "config"
         for shared_cfg_name in ("config.json", "projects"):
@@ -177,46 +178,26 @@ class ProfileStore:
         if not migrated_marker.exists():
             migrated_marker.write_text("", encoding="utf-8")
 
-        # CASE D_disabled_override isolation + anti-recursion physical shield:
-        # - 0 effective enabled servers => inheritMcp: false strips call_mcp_tool completely.
-        # - >=1 effective enabled server => inheritMcp: true + explicit mcp_config.json, AND
-        #   shadow-disable every workspace .agents/.agent server not in effective_servers
-        #   (covers unselected servers when inherit_mcp=False AND skipped self-hub servers
-        #   when inherit_mcp=True).
-        mcp_payload: dict[str, Any] = {}
-        if not effective_servers:
-            frontmatter_inherit_mcp = False
-        else:
-            frontmatter_inherit_mcp = True
-            for srv_name, srv_spec in effective_servers.items():
-                mcp_payload[srv_name] = _serialize_mcp_server(srv_spec)
-            workspace_agy_names = list_workspace_agy_server_names(resolved_cwd)
-            shadow_names = workspace_agy_names | set(plan.explicitly_disabled_names)
-            for ws_name in sorted(shadow_names):
-                if ws_name not in effective_servers:
-                    mcp_payload[ws_name] = dict(_SHADOW_DISABLED_ENTRY)
+        # CASE D_disabled_override isolation + anti-recursion physical shield: the default agent
+        # always loads workspace `.agents` MCP configs (which may contain agy-hub itself), so every
+        # workspace server and every explicitly disabled server outside `effective_servers` is
+        # shadow-disabled, even when no server is effective.
+        mcp_payload: dict[str, Any] = {
+            srv_name: _serialize_mcp_server(srv_spec)
+            for srv_name, srv_spec in effective_servers.items()
+        }
+        shadow_names = list_workspace_agy_server_names(resolved_cwd) | set(
+            plan.explicitly_disabled_names
+        )
+        for ws_name in sorted(shadow_names):
+            if ws_name not in effective_servers:
+                mcp_payload[ws_name] = dict(_SHADOW_DISABLED_ENTRY)
 
         _atomic_write_text(
             cfg_dir / "mcp_config.json",
             json.dumps({"mcpServers": mcp_payload}, indent=2, ensure_ascii=False) + "\n",
             mode=0o600,
         )
-
-        agents_dir = cfg_dir / "agents"
-        agents_dir.mkdir(parents=True, exist_ok=True)
-        for existing_md in agents_dir.glob("*.md"):
-            if existing_md.name != f"{agent_id}.md":
-                existing_md.unlink(missing_ok=True)
-
-        agent_md = _render_agent_markdown(
-            agent_id=agent_id,
-            description=name,
-            exclude_default_components=exclude_default_components,
-            frontmatter_inherit_mcp=frontmatter_inherit_mcp,
-            tools=validated_tools,
-            system_prompt=system_prompt,
-        )
-        _atomic_write_text(agents_dir / f"{agent_id}.md", agent_md, mode=0o644)
         return prof_dir
 
     def remove_profile(self, agent_id: str) -> None:

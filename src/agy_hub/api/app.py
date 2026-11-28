@@ -100,7 +100,7 @@ def _error_response(
 
 
 def create_app(
-    config: HubConfig | None = None,
+    cfg: HubConfig,
     *,
     acp_command_override: Sequence[str] | None = None,
     model_catalog: ModelCatalog | None = None,
@@ -110,8 +110,11 @@ def create_app(
     heartbeat_sec: float = 15.0,
     subscriber_queue_size: int = 256,
 ) -> FastAPI:
-    """Assemble the complete Daemon FastAPI application with explicit injected dependencies."""
-    cfg = config or HubConfig()
+    """Assemble the complete Daemon FastAPI application with explicit injected dependencies.
+
+    `cfg` is required: an implicit default would open the user's real data dir and run its
+    schema migrations.
+    """
     store = SQLiteStore(cfg.db_path)
     event_bus = EventBus(store, subscriber_queue_size=subscriber_queue_size)
     profile_store = ProfileStore(cfg.profiles_dir, cfg.global_gemini_dir)

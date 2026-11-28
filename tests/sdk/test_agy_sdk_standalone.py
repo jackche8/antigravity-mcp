@@ -15,9 +15,9 @@ from typing import Any
 import pytest
 
 from agy_sdk import (
-    BUILTIN_TOOLS,
     CALLBACK_EVENTS,
     DEFAULT_MODEL,
+    MAX_SYSTEM_PROMPT_BYTES,
     AcpClient,
     AcpUpdateEvent,
     AgyAgent,
@@ -95,7 +95,8 @@ agent = agy_sdk.AgyAgent(cfg)
 assert not Path({str(profiles_dir)!r}).exists(), "__init__ must not write profiles_dir"
 assert not agent.is_alive, "__init__ must not spawn subprocess"
 assert agent._bg_thread is None, "__init__ must not start background thread"
-assert len(agy_sdk.BUILTIN_TOOLS) == 14
+assert agy_sdk.MAX_SYSTEM_PROMPT_BYTES == 24_000
+assert not hasattr(agy_sdk, "BUILTIN_TOOLS") and not hasattr(agy_sdk, "TOOL_PROFILES")
 assert len(agy_sdk.CALLBACK_EVENTS) == 10
 print("ISOLATED_STDLIB_OK")
 """
@@ -204,16 +205,14 @@ def test_parse_acp_update_and_catalog_profile_isolation(tmp_path: Path) -> None:
     ps = ProfileStore(tmp_path / "profiles", gemini)
     prof = ps.build_profile(
         agent_id="sdk_test_1",
-        name="SDK Test",
         cwd=proj,
         system_prompt="Be concise.",
-        exclude_default_components=True,
-        tools=("read_file",),
         inherit_mcp=False,
         catalog_refs=(),
         mcp_servers=(),
     )
-    assert (prof / "config" / "agents" / "sdk_test_1.md").is_file()
+    assert (prof / "GEMINI.md").read_text(encoding="utf-8") == "Be concise."
+    assert not (prof / "config" / "agents").exists()
     ps.remove_profile("sdk_test_1")
     assert not prof.exists()
 
@@ -221,17 +220,14 @@ def test_parse_acp_update_and_catalog_profile_isolation(tmp_path: Path) -> None:
         ModelCatalog("agy")  # ensures constructible
         ps.build_profile(
             agent_id="sdk_bad",
-            name="Bad",
             cwd=proj,
-            system_prompt="",
-            exclude_default_components=True,
-            tools=("nonexistent_tool",),
+            system_prompt="x" * (MAX_SYSTEM_PROMPT_BYTES + 1),
             inherit_mcp=False,
             catalog_refs=(),
             mcp_servers=(),
         )
-    assert exc_info.value.code == "INVALID_TOOL"
-    assert len(BUILTIN_TOOLS) == 14
+    assert exc_info.value.code == "SYSTEM_PROMPT_TOO_LARGE"
+    assert not ps.profile_dir("sdk_bad").exists()
 
 
 def test_usage_parser_ttl_single_flight_and_fail_loud() -> None:
@@ -370,7 +366,6 @@ async def test_agy_agent_async_callbacks_state_owner_sessions_and_cancel(tmp_pat
         cwd=proj,
         agent_id="sdk_async_1",
         model=DEFAULT_MODEL,
-        tools=("read_file",),
         profiles_dir=tmp_path / "profiles",
         global_gemini_dir=gemini,
         command_override=_fake_acp_cmd(),
@@ -459,7 +454,6 @@ def test_agy_agent_sync_persistent_loop_cancel_and_clean_join(tmp_path: Path) ->
         cwd=proj,
         agent_id="sdk_sync_1",
         model=DEFAULT_MODEL,
-        tools=("read_file",),
         global_gemini_dir=gemini,
         command_override=_fake_acp_cmd(),
     )
@@ -629,11 +623,8 @@ def test_sdk_anti_recursion_gemini_settings_and_mcp_json_normalization(tmp_path:
     ps = ProfileStore(tmp_path / "profiles", gemini)
     prof_inh = ps.build_profile(
         agent_id="sdk_inh_safe",
-        name="Inherit Safe",
         cwd=proj,
         system_prompt="",
-        exclude_default_components=True,
-        tools=("read_file",),
         inherit_mcp=True,
         catalog_refs=(),
         mcp_servers=(),
@@ -648,7 +639,7 @@ def test_sdk_anti_recursion_gemini_settings_and_mcp_json_normalization(tmp_path:
     assert inh_data["ppwiki"]["command"] == "ppwiki"
     assert inh_data["gemini_proj"]["command"] == "gem-proj-bin"
 
-    # If inherit_mcp=True sees only self-hub servers -> effective_servers empty -> inheritMcp: false
+    # If inherit_mcp=True sees only self-hub servers -> nothing effective, self-hub still shadowed
     only_self_gem = tmp_path / "only_self_gem"
     (only_self_gem / "config").mkdir(parents=True)
     (only_self_gem / "config" / "mcp_config.json").write_text(
@@ -663,18 +654,15 @@ def test_sdk_anti_recursion_gemini_settings_and_mcp_json_normalization(tmp_path:
     ps_self = ProfileStore(tmp_path / "profiles_self", only_self_gem)
     prof_empty = ps_self.build_profile(
         agent_id="sdk_inh_empty",
-        name="Inherit Empty",
         cwd=only_self_proj,
         system_prompt="",
-        exclude_default_components=True,
-        tools=(),
         inherit_mcp=True,
         catalog_refs=(),
         mcp_servers=(),
     )
-    assert "inheritMcp: false" in (
-        prof_empty / "config" / "agents" / "sdk_inh_empty.md"
-    ).read_text(encoding="utf-8")
+    assert json.loads((prof_empty / "config" / "mcp_config.json").read_text(encoding="utf-8")) == {
+        "mcpServers": {"agy-hub": {"command": "/bin/false", "disabled": True}}
+    }
 
     # Explicit catalog_refs / mcp_server_names / disabled mcp_servers fail closed BEFORE disk I/O
     with pytest.raises(AgyValidationError) as err_name:
@@ -684,11 +672,8 @@ def test_sdk_anti_recursion_gemini_settings_and_mcp_json_normalization(tmp_path:
     with pytest.raises(AgyValidationError) as err_ref:
         ps.build_profile(
             agent_id="sdk_forbid_ref",
-            name="Bad Ref",
             cwd=proj,
             system_prompt="",
-            exclude_default_components=True,
-            tools=(),
             inherit_mcp=False,
             catalog_refs=(McpCatalogRef(name="custom_self", source=McpCatalogSource.PROJECT_AGY),),
             mcp_servers=(),
@@ -699,11 +684,8 @@ def test_sdk_anti_recursion_gemini_settings_and_mcp_json_normalization(tmp_path:
     with pytest.raises(AgyValidationError) as err_disabled_custom:
         ps.build_profile(
             agent_id="sdk_forbid_disabled",
-            name="Bad Disabled Custom",
             cwd=proj,
             system_prompt="",
-            exclude_default_components=True,
-            tools=(),
             inherit_mcp=False,
             catalog_refs=(),
             mcp_servers=(
@@ -832,7 +814,6 @@ async def test_apply_usage_snapshot_and_agy_agent_compaction_drop(tmp_path: Path
         cwd=proj,
         agent_id="sdk_usage_drop",
         model=DEFAULT_MODEL,
-        tools=(),
         profiles_dir=tmp_path / "profiles",
         global_gemini_dir=gemini,
         command_override=_fake_acp_cmd(),

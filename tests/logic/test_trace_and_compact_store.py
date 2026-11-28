@@ -23,6 +23,7 @@ from agy_hub.logic.migrations import (
     migrate_to_v2,
     migrate_to_v3,
     migrate_to_v4,
+    migrate_to_v5,
 )
 from agy_hub.logic.models import (
     AgentStatus,
@@ -374,7 +375,7 @@ def test_v2_to_v3_lossless_migration_index_idempotency_and_v2_no_downgrade(
     chk = sqlite3.connect(str(db_path))
     chk.execute("PRAGMA foreign_keys = ON;")
     assert V3_SCHEMA_VERSION == 3
-    assert chk.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 4
+    assert chk.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 5
     assert chk.execute("PRAGMA foreign_key_check").fetchall() == []
 
     ses_cols = {r[1] for r in chk.execute("PRAGMA table_info(sessions)").fetchall()}
@@ -416,15 +417,17 @@ def test_v2_to_v3_lossless_migration_index_idempotency_and_v2_no_downgrade(
     assert store.get_pending_compact_summary("ses_v2") == ""
     assert [t.turn_id for t in store.list_turns("agt_v2")] == ["trn_v2_1"]
 
-    # Calling migrate_to_v2 / migrate_to_v3 directly on a v4 DB MUST NOT downgrade user_version;
-    # re-running migrate_to_v4 is idempotent.
+    # Calling older migrations directly on a v5 DB MUST NOT downgrade user_version;
+    # re-running migrate_to_v5 is idempotent.
     with store._tx() as conn:
         migrate_to_v2(conn)
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
         migrate_to_v3(conn)
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
         migrate_to_v4(conn)
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+        migrate_to_v5(conn)
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
 
 
 def test_cursor_pagination_window_compacts_atomic_commit_and_cascade_delete(
@@ -441,9 +444,7 @@ def test_cursor_pagination_window_compacts_atomic_commit_and_cascade_delete(
         model=DEFAULT_MODEL,
         preset_id=None,
         preset_name="自定义",
-        exclude_default_components=True,
         system_prompt="",
-        tools=["read_file"],
         inherit_mcp=False,
         catalog_refs=[],
         mcp_servers=[],

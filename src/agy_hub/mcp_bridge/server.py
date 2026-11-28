@@ -114,7 +114,6 @@ def _compact_agent(agent: AgentSummary) -> dict[str, Any]:
         "created_by": agent.created_by.value,
         "last_called_by": agent.last_called_by.value if agent.last_called_by is not None else None,
         "active_session_id": agent.active_session_id,
-        "tools": list(agent.tools),
         "mcp_names": _collect_mcp_names(agent),
         "last_activity_at": agent.last_activity_at,
     }
@@ -127,7 +126,6 @@ def _compact_preset(preset: Preset) -> dict[str, Any]:
         "name": preset.name,
         "description": preset.description,
         "model": preset.model,
-        "tools": list(preset.tools),
         "mcp_names": _collect_mcp_names(preset),
         "created_by": preset.created_by.value,
         "system_prompt_chars": len(preset.system_prompt),
@@ -214,11 +212,6 @@ def build_mcp_server(
                     ]
                     defaults = {
                         "model": meta_resp.default_model,
-                        "tool_profile": "read_only",
-                        "tool_profiles": {
-                            k: list(v.tools) for k, v in meta_resp.tool_profiles.items()
-                        },
-                        "exclude_default_components": True,
                         "inherit_mcp": False,
                         "anti_recursion": (
                             "Self-referencing agy-hub/agy-mcp servers are auto-skipped under "
@@ -244,9 +237,6 @@ def build_mcp_server(
                         "preset_id": p["preset_id"],
                         "model": p["model"],
                         "system_prompt": p["system_prompt"],
-                        "exclude_default_components": p["exclude_default_components"],
-                        "tool_profile": p["tool_profile"],
-                        "tools": p["tools"],
                         "inherit_mcp": p["inherit_mcp"],
                         "catalog_refs": p["catalog_refs"],
                         "mcp_servers": p["mcp_servers"],
@@ -482,9 +472,6 @@ def build_mcp_server(
                         "description": p["description"],
                         "model": p["model"],
                         "system_prompt": p["system_prompt"],
-                        "exclude_default_components": p["exclude_default_components"],
-                        "tool_profile": p["tool_profile"],
-                        "tools": p["tools"],
                         "inherit_mcp": p["inherit_mcp"],
                         "catalog_refs": (
                             p["catalog_refs"] if p["catalog_refs"] is not None else []

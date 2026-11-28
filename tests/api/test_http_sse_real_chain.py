@@ -24,6 +24,7 @@ from agy_hub.config import HubConfig
 from agy_hub.logic.hub_client import HubClient
 from agy_hub.logic.models import HubEvent
 from agy_sdk.catalog import DEFAULT_MODEL, ModelCatalog
+from agy_sdk.profile_store import MAX_SYSTEM_PROMPT_BYTES
 from agy_sdk.runtime import AgyRuntimeClient
 from agy_sdk.usage import UsageClient
 
@@ -288,13 +289,31 @@ async def test_phase1_static_guard_and_unified_error_envelope(tmp_path: Path) ->
         assert r_422.json()["error"]["code"] == "VALIDATION_ERROR"
 
         # AgySdkError (AgyValidationError) mapped via @app.exception_handler(AgySdkError)
+        oversize_prompt = "x" * (MAX_SYSTEM_PROMPT_BYTES + 1)
         r_sdk_400 = await client.post(
             "/api/agents",
-            json={"cwd": str(_proj), "tools": ["nonexistent_tool"]},
+            json={"cwd": str(_proj), "system_prompt": oversize_prompt},
         )
         assert r_sdk_400.status_code == 400
         assert "detail" not in r_sdk_400.json()
-        assert r_sdk_400.json()["error"]["code"] == "INVALID_TOOL"
+        err = r_sdk_400.json()["error"]
+        assert err["code"] == "SYSTEM_PROMPT_TOO_LARGE"
+        assert err["details"] == {
+            "received_bytes": MAX_SYSTEM_PROMPT_BYTES + 1,
+            "max_bytes": MAX_SYSTEM_PROMPT_BYTES,
+        }
+        r_preset_400 = await client.post(
+            "/api/presets", json={"name": "Too Big", "system_prompt": oversize_prompt}
+        )
+        assert r_preset_400.status_code == 400
+        assert r_preset_400.json()["error"]["code"] == "SYSTEM_PROMPT_TOO_LARGE"
+
+        # Removed tool-profile fields are rejected, never silently ignored
+        r_removed = await client.post(
+            "/api/agents", json={"cwd": str(_proj), "tool_profile": "read_only"}
+        )
+        assert r_removed.status_code == 422
+        assert r_removed.json()["error"]["code"] == "VALIDATION_ERROR"
 
     # 2. Existing web_dir -> / returns HTML, /static/*.js returns text/javascript
     web_dir = tmp_path / "web_assets"
@@ -330,7 +349,8 @@ async def test_full_rest_and_sse_replay_real_chain(tmp_path: Path) -> None:
 
             meta = await hub.get_meta()
             assert meta.default_model == DEFAULT_MODEL
-            assert len(meta.builtin_tools) == 14
+            assert "builtin_tools" not in meta.model_dump()
+            assert "tool_profiles" not in meta.model_dump()
             assert meta.origins == ["mcp", "human", "cli"]
             assert meta.agy_version == "1.5.14"
 
@@ -344,7 +364,6 @@ async def test_full_rest_and_sse_replay_real_chain(tmp_path: Path) -> None:
             p = await hub.create_preset(
                 {
                     "name": "API Preset",
-                    "tools": ["read_file"],
                     "mcp_server_names": ["codegraph"],
                     "cwd": str(proj),
                     "created_by": "mcp",
@@ -783,10 +802,10 @@ async def test_v2_projects_fs_sessions_uploads_usage_models_real_chain(tmp_path:
         assert r_fail.status_code == 502 and r_fail.json()["error"]["code"] == "USAGE_QUERY_FAILED"
 
 
-async def test_help_routes_tool_profile_standard_mcp_json_anti_recursion_and_last_called_by(
+async def test_help_routes_standard_mcp_json_anti_recursion_and_last_called_by(
     tmp_path: Path,
 ) -> None:
-    """Real HTTP verification for /help, /api/help, tool_profile, JSON MCP, and anti-recursion."""
+    """Real HTTP verification for /help, /api/help, JSON MCP, and anti-recursion."""
     async with (
         _live_server(tmp_path / "help_and_mcp") as (base_url, proj, _apps),
         httpx.AsyncClient(base_url=base_url) as client,
@@ -815,13 +834,12 @@ async def test_help_routes_tool_profile_standard_mcp_json_anti_recursion_and_las
         assert "text/markdown" in r_md_hdr.headers["content-type"]
         assert r_md_hdr.text == api_help["markdown"]
 
-        # 2. POST /api/agents with tool_profile + standard {"mcpServers":{...}} JSON string
+        # 2. POST /api/agents with standard {"mcpServers":{...}} JSON string
         r_ag = await client.post(
             "/api/agents",
             json={
                 "name": "HTTP Profile & JSON MCP",
                 "cwd": str(proj),
-                "tool_profile": "full_coder",
                 "mcp_servers": (
                     '{"mcpServers": {"my_http": {"serverUrl": "http://127.0.0.1:4102/mcp"}}}'
                 ),
@@ -830,7 +848,7 @@ async def test_help_routes_tool_profile_standard_mcp_json_anti_recursion_and_las
         assert r_ag.status_code == 201, r_ag.text
         ag = r_ag.json()
         aid = ag["agent_id"]
-        assert len(ag["tools"]) == 6
+        assert "tools" not in ag and "exclude_default_components" not in ag
         assert ag["mcp_servers"][0]["name"] == "my_http"
         assert ag["mcp_servers"][0]["transport"] == "http"
         assert ag["last_called_by"] is None

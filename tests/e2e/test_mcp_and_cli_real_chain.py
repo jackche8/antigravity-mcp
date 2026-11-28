@@ -372,14 +372,14 @@ async def test_mcp_four_domain_op_tools_cjk_cwd_scope_and_cli_real_chain(tmp_pat
                         "params": {
                             "name": "MCP E2E Preset",
                             "system_prompt": long_prompt,
-                            "tool_profile": "read_only",
                             "mcp_server_names": ["codegraph", "ppwiki"],
                         },
                     },
                 )
             )
             assert preset["created_by"] == "mcp"
-            assert preset["tools"] == ["read_file", "search_web"]
+            assert preset["system_prompt"] == long_prompt
+            assert "tools" not in preset
 
             plist_compact = _tool_json(
                 await session.call_tool(
@@ -437,11 +437,11 @@ async def test_mcp_four_domain_op_tools_cjk_cwd_scope_and_cli_real_chain(tmp_pat
                     "agent",
                     {
                         "op": "create",
-                        "params": {"name": "Closed Companion", "tool_profile": "full_coder"},
+                        "params": {"name": "Closed Companion"},
                     },
                 )
             )
-            assert len(ag_second["tools"]) == 6
+            assert ag_second["system_prompt"] == ""
 
             bad_rec_txt = _tool_error_text(
                 await session.call_tool(
@@ -489,7 +489,6 @@ async def test_mcp_four_domain_op_tools_cjk_cwd_scope_and_cli_real_chain(tmp_pat
                             "agent_id": agent_id,
                             "name": "中文项目代理_已更新",
                             "model": "claude-opus-5-5-high",
-                            "tool_profile": "read_only",
                         },
                     },
                 )
