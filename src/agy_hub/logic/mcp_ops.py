@@ -173,8 +173,9 @@ _AGENT_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
         False,
         None,
         False,
-        "Agent rules layered on top of agy's native system prompt "
-        "(oversize prompts fail with SYSTEM_PROMPT_TOO_LARGE).",
+        "Agent rules injected into system prompt (persist across turns; no built-in tool "
+        "whitelist exists, so put read-only/no-tool constraints here; oversize fails with "
+        "SYSTEM_PROMPT_TOO_LARGE).",
     ),
     ParamSpec(
         "inherit_mcp",
@@ -219,8 +220,8 @@ _PRESET_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
         False,
         "",
         False,
-        "Preset rules layered on top of agy's native system prompt "
-        "(oversize prompts fail with SYSTEM_PROMPT_TOO_LARGE).",
+        "Preset rules injected into system prompt (persist across turns; put read-only/no-tool "
+        "constraints here; oversize fails with SYSTEM_PROMPT_TOO_LARGE).",
     ),
     ParamSpec("inherit_mcp", "bool", False, False, False, "Inherit global & workspace MCPs."),
     ParamSpec("catalog_refs", "list_dict", False, None, False, "Catalog MCP references."),

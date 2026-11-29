@@ -43,7 +43,9 @@ def build_mcp_instructions(
             f"4. Defaults: model='{default_model}', inherit_mcp=false. Global `system_prompt_mode` "
             "(GET/PUT /api/settings, default 'append') controls new sessions: 'append' layers "
             "`system_prompt` onto agy's native prompt at standard rate; 'replace' launches "
-            "`--agent` to replace the full prompt at higher quota rate (new sessions only).",
+            "`--agent` to replace the full prompt at higher quota rate (new sessions only). "
+            "Built-in tools have no per-agent whitelist: express read-only or no-tool limits "
+            "once in `system_prompt` (applied to every turn automatically).",
             "5. Async send & compact: `agent(op='send')` defaults to interrupt=true, wait=false "
             "and returns `wait_command` (`agy-agent wait <agent_id> --turn <turn_id>` — run in "
             "shell instead of polling). Use `session(op='compact')` to compress long sessions.",
@@ -141,6 +143,9 @@ def build_help_markdown(
         "- **全局规则隔离与长度上限**：全局 `~/.gemini/GEMINI.md` 与 `AGENTS.md` 绝不注入 Agent。"
         f"`system_prompt` 去除首尾空白后最多 {max_system_prompt_bytes} 个 UTF-8 字节（两种模式"
         "统一校验），超出直接拒绝（`400 SYSTEM_PROMPT_TOO_LARGE`），不会被 agy 静默截断。",
+        "- **内置工具与权限约束**：内置工具统一使用官方默认全集（不提供按 Agent 工具白名单）；"
+        "如需只读、禁止写文件/执行命令或纯对话约束，请直接写入 `system_prompt`（写入一次即在后续"
+        "每轮系统提示中持久生效，无需每轮对话重复附加）。",
         "",
         "## 4. MCP 5 文件自动发现、三源启停、防套娃与同格式 JSON 接入",
         "",
