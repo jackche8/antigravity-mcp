@@ -25,6 +25,13 @@ class McpCatalogSource(StrEnum):
     PROJECT_MCP = "project_mcp"
 
 
+class SystemPromptMode(StrEnum):
+    # new sessions: default agent + <profile>/GEMINI.md (user_rules), standard rate
+    APPEND = "append"
+    # new sessions: custom `--agent` replaces the whole system prompt, higher rate
+    REPLACE = "replace"
+
+
 @dataclass(frozen=True)
 class ModelOption:
     id: str
@@ -186,6 +193,7 @@ class AgyAgentConfig:
     name: str = ""
     model: str = "gemini-4-neon-xhigh"
     system_prompt: str = ""
+    system_prompt_mode: SystemPromptMode = SystemPromptMode.APPEND
     inherit_mcp: bool = False
     catalog_refs: tuple[McpCatalogRef, ...] = ()
     mcp_servers: tuple[McpServerConfig, ...] = ()

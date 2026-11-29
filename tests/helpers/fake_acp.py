@@ -1,7 +1,7 @@
 """Lightweight real stdio JSON-RPC 2.0 ACP test server (zero sleeps, event-driven).
 
 Accepts the same CLI flags as `agy acp`:
-  --stdio --gemini-dir <dir> --dangerously-skip-permissions
+  --stdio --gemini-dir <dir> --dangerously-skip-permissions [--agent <name>]
 Plus test-only flag:
   --hang-method <rpc_method>   (intentionally never replies to that control RPC)
 """
@@ -456,6 +456,7 @@ def main() -> None:
     parser.add_argument("--stdio", action="store_true")
     parser.add_argument("--gemini-dir", required=True)
     parser.add_argument("--dangerously-skip-permissions", action="store_true")
+    parser.add_argument("--agent", default=None)
     parser.add_argument("--hang-method", default=None)
     parser.add_argument("--version-file", default=None)
     args = parser.parse_args()

@@ -31,6 +31,7 @@ export const SSE_EVENT_TYPES = Object.freeze([
   'preset.created',
   'preset.updated',
   'preset.deleted',
+  'settings.updated',
   'runtime.updated',
   'mcp.updated',
   'mcp.runtime_updated',

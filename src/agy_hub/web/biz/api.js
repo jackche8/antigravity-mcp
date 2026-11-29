@@ -109,6 +109,18 @@ export const api = Object.freeze({
     return requestJson('/api/meta', options);
   },
 
+  getSettings(options) {
+    return requestJson('/api/settings', options);
+  },
+
+  updateSettings(payload, options) {
+    return requestJson('/api/settings', {
+      ...options,
+      method: 'PUT',
+      body: payload,
+    });
+  },
+
   getMcpCatalog(cwd, options) {
     const query = buildQuery({ cwd: cwd ? String(cwd).trim() : undefined });
     return requestJson(`/api/mcp-catalog${query}`, options);

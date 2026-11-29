@@ -19,7 +19,7 @@ from agy_sdk.acp_client import AcpClient, apply_usage_snapshot, parse_acp_update
 from agy_sdk.callbacks import CallbackManager, notify_state_owner
 from agy_sdk.catalog import DEFAULT_MODEL
 from agy_sdk.errors import AcpError, AcpRpcError, AgySdkError, AgyValidationError
-from agy_sdk.profile_store import ProfileStore
+from agy_sdk.profile_store import ProfileStore, launch_custom_agent
 from agy_sdk.types import (
     AgyAgentConfig,
     TokenUsageSnapshot,
@@ -157,10 +157,16 @@ class AgyAgent:
             return self._client
 
         profile_dir = self._ensure_profile_dir()
+        custom_agent = launch_custom_agent(
+            self._agent_id,
+            self._config.system_prompt,
+            self._config.system_prompt_mode,
+        )
         client = AcpClient(
             agy_bin=self._config.agy_bin,
             profile_dir=profile_dir,
             agent_id=self._agent_id,
+            custom_agent=custom_agent,
             control_rpc_timeout_sec=self._config.control_rpc_timeout_sec,
             terminate_grace_sec=self._config.terminate_grace_sec,
             command_override=self._config.command_override,

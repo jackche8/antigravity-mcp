@@ -377,7 +377,11 @@ def test_profile_store_zero_mcp_and_shadow_disable_isolation(tmp_path: Path) -> 
     assert (prof_zero / "config").is_dir() and not (prof_zero / "config").is_symlink()
     assert (prof_zero / "config" / "config.json").is_symlink()
     assert (prof_zero / "config" / ".migrated").is_file()
-    assert not (prof_zero / "config" / "agents").exists()
+    agent_md_zero = prof_zero / "config" / "agents" / "agt_zero.md"
+    assert agent_md_zero.is_file()
+    agent_md_zero_text = agent_md_zero.read_text(encoding="utf-8")
+    assert "inheritMcp: false" in agent_md_zero_text
+    assert "You are concise." in agent_md_zero_text
     assert (prof_zero / "GEMINI.md").read_text(encoding="utf-8") == "You are concise."
     shadow = {"command": "/bin/false", "disabled": True}
     assert json.loads((prof_zero / "config" / "mcp_config.json").read_text(encoding="utf-8")) == {

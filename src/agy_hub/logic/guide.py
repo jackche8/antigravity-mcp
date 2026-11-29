@@ -40,8 +40,10 @@ def build_mcp_instructions(
             "cross-project agent_id calls fail with 403 PROJECT_SCOPE_VIOLATION.",
             "3. Start here: Call `agent(op='list')` ONCE first to inspect active project agents, "
             "defaults, presets, and selectable available_mcps; reuse idle agents before creating.",
-            f"4. Defaults: model='{default_model}', inherit_mcp=false. Agents run as agy's "
-            "default agent; `system_prompt` is layered as a rule on top of agy's native prompt.",
+            f"4. Defaults: model='{default_model}', inherit_mcp=false. Global `system_prompt_mode` "
+            "(GET/PUT /api/settings, default 'append') controls new sessions: 'append' layers "
+            "`system_prompt` onto agy's native prompt at standard rate; 'replace' launches "
+            "`--agent` to replace the full prompt at higher quota rate (new sessions only).",
             "5. Async send & compact: `agent(op='send')` defaults to interrupt=true, wait=false "
             "and returns `wait_command` (`agy-agent wait <agent_id> --turn <turn_id>` — run in "
             "shell instead of polling). Use `session(op='compact')` to compress long sessions.",
@@ -121,16 +123,24 @@ def build_help_markdown(
         "|---|---|---|---|",
         *op_rows,
         "",
-        "## 3. 默认模型与系统提示词（`system_prompt`）",
+        "## 3. 默认模型与系统提示词（`system_prompt` / 全局模式开关）",
         "",
         f"- **默认模型**：`{default_model}`（未传 `model` 且无预设覆盖时自动生效）。",
-        "- **默认 agent 运行**：所有 Agent 都以 agy 默认 agent 启动（不带 `--agent`，"
-        "按标准额度计费），agy 原生系统提示词与内置工具保持完整。",
-        "- **提示词规则层**：`system_prompt` 写入 Agent 隔离 profile 的 `GEMINI.md`，"
-        "作为规则叠加在原生提示词之后；为空时不写入，Agent 即纯原生默认 agent。"
-        "全局 `~/.gemini/GEMINI.md` 与 `AGENTS.md` 不会注入 Agent。",
-        f"- **长度上限**：`system_prompt` 去除首尾空白后最多 {max_system_prompt_bytes} 个 "
-        "UTF-8 字节，超出直接拒绝（`400 SYSTEM_PROMPT_TOO_LARGE`），不会被 agy 静默截断。",
+        "- **全局系统提示模式（`GET/PUT /api/settings` · 侧栏顶栏开关）**：",
+        "  - **追加 `append`（默认，标准倍率）**：以 agy 默认 agent 启动（不带 `--agent`），"
+        "agy 原生系统提示词与内置工具保持完整，`system_prompt` 写入隔离 profile 的 "
+        "`GEMINI.md` 作为 `user_rules` 叠加在原生提示词之后。",
+        "  - **替换 `replace`（高倍率扣费）**：以自定义 `--agent <id>` 启动，整份替换系统提示词"
+        "（去掉 agy 原生提示词各节，保留 14 个内置工具与挂载 MCP）；当 `system_prompt` 为空时，"
+        "自动回退按默认 agent 启动（标准倍率），不会以空白提示词高倍率运行。",
+        "- **仅影响之后新建的会话**：会话的模式在创建时由 agy 固定。切换全局模式后，已有会话"
+        "恢复时始终沿用创建时的模式（守护进程重启后也一样）；想要新模式请为 Agent 新建会话。",
+        "- **修改提示词的生效时机差异**：追加模式下，修改 `system_prompt` 后下一轮即生效"
+        "（每轮重读 `GEMINI.md`）；替换模式下，agy 在会话创建时保存提示词快照，修改 "
+        "`system_prompt` 后需**新建会话**才会生效。",
+        "- **全局规则隔离与长度上限**：全局 `~/.gemini/GEMINI.md` 与 `AGENTS.md` 绝不注入 Agent。"
+        f"`system_prompt` 去除首尾空白后最多 {max_system_prompt_bytes} 个 UTF-8 字节（两种模式"
+        "统一校验），超出直接拒绝（`400 SYSTEM_PROMPT_TOO_LARGE`），不会被 agy 静默截断。",
         "",
         "## 4. MCP 5 文件自动发现、三源启停、防套娃与同格式 JSON 接入",
         "",

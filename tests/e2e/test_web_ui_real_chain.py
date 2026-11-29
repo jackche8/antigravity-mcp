@@ -398,6 +398,31 @@ def test_v2_web_console_real_chain_end_to_end(
 
         _assert_no_horizontal_overflow(page, "initial-desktop")
 
+        # Verify global system_prompt_mode rail select switches append <-> replace via /api/settings
+        mode_select = page.locator('[data-el="system-prompt-mode"]')
+        expect(mode_select).to_be_visible(timeout=5000)
+        expect(mode_select).to_be_enabled(timeout=5000)
+        expect(mode_select).to_have_value("append", timeout=5000)
+
+        with page.expect_response(
+            lambda r: r.url.endswith("/api/settings") and r.request.method == "PUT"
+        ) as put_rep_info:
+            mode_select.select_option("replace")
+        assert put_rep_info.value.status == 200
+        expect(mode_select).to_have_value("replace", timeout=5000)
+        expect(mode_select).to_have_class(re.compile(r"\bis-replace\b"), timeout=5000)
+        settings_after_rep = page.request.get(f"{live_daemon.base_url}/api/settings")
+        assert settings_after_rep.status == 200
+        assert settings_after_rep.json() == {"system_prompt_mode": "replace"}
+
+        with page.expect_response(
+            lambda r: r.url.endswith("/api/settings") and r.request.method == "PUT"
+        ) as put_app_info:
+            mode_select.select_option("append")
+        assert put_app_info.value.status == 200
+        expect(mode_select).to_have_value("append", timeout=5000)
+        expect(mode_select).not_to_have_class(re.compile(r"\bis-replace\b"), timeout=5000)
+
         # Verify rail Help link points to /help and renders MYAI studio-light HTML cleanly
         help_link = page.locator('[data-el="help-link"]')
         expect(help_link).to_be_visible(timeout=5000)

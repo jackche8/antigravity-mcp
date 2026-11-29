@@ -17,6 +17,7 @@ from agy_hub.logic.models import (
     McpServerStored,
     McpTransport,
     Origin,
+    SystemPromptMode,
     ThinkingBlock,
     ToolCallRecord,
     ToolCallStatus,
@@ -419,3 +420,31 @@ def test_sqlite_store_mcp_state_persistence_and_legacy_catalog_refs(tmp_path: Pa
     assert reopened.update_agent_mcp_state(
         "agt_missing", catalog_refs=[], mcp_servers=[], disabled_inherited_mcps=[]
     ) is None
+
+
+def test_sqlite_store_system_prompt_mode_roundtrip_and_invalid_value(tmp_path: Path) -> None:
+    db_path = tmp_path / "settings.db"
+    store = SQLiteStore(db_path)
+
+    assert store.get_system_prompt_mode() is SystemPromptMode.APPEND
+
+    store.set_system_prompt_mode(SystemPromptMode.REPLACE)
+    assert store.get_system_prompt_mode() is SystemPromptMode.REPLACE
+
+    reopened = SQLiteStore(db_path)
+    assert reopened.get_system_prompt_mode() is SystemPromptMode.REPLACE
+
+    reopened.set_system_prompt_mode(SystemPromptMode.APPEND)
+    assert reopened.get_system_prompt_mode() is SystemPromptMode.APPEND
+
+    # Corrupt stored value fails loud with 500 INVALID_STORED_SETTING
+    with reopened._tx() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO meta_flags(key, value) VALUES ('system_prompt_mode', 'bogus')"
+        )
+    with pytest.raises(HubError) as exc_info:
+        reopened.get_system_prompt_mode()
+    err = exc_info.value
+    assert err.code == "INVALID_STORED_SETTING"
+    assert err.status_code == 500
+    assert err.details == {"received": "bogus", "expected": ["append", "replace"]}

@@ -14,6 +14,7 @@ from agy_hub.biz.preset_service import PresetService
 from agy_hub.biz.project_service import ProjectService
 from agy_hub.biz.runtime_service import RuntimeService
 from agy_hub.biz.session_service import SessionService
+from agy_hub.biz.settings_service import SettingsService
 
 __all__ = [
     "AgentService",
@@ -27,4 +28,5 @@ __all__ = [
     "ProjectService",
     "RuntimeService",
     "SessionService",
+    "SettingsService",
 ]

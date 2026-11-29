@@ -210,6 +210,9 @@ export function createStore() {
 
   const state = {
     meta: null,
+    systemPromptMode: null,
+    settingsEditable: false,
+    settingsSaving: false,
     projects: [],
     agents: [],
     selectedAgentId: null,
@@ -367,6 +370,8 @@ export function createStore() {
       return {
         hubStatus: state.hubStatus,
         meta: state.meta,
+        systemPromptMode: state.systemPromptMode,
+        settingsEditable: state.settingsEditable && !state.settingsSaving,
         projects: state.projects,
         agents: state.agents,
         selectedAgentId: state.selectedAgentId,
@@ -524,6 +529,19 @@ export function createStore() {
         state.error = null;
       }
       emit('hub-status');
+    },
+
+    setSettingsState(patch) {
+      if (Object.prototype.hasOwnProperty.call(patch, 'systemPromptMode')) {
+        state.systemPromptMode = patch.systemPromptMode ?? null;
+      }
+      if (Object.prototype.hasOwnProperty.call(patch, 'settingsEditable')) {
+        state.settingsEditable = Boolean(patch.settingsEditable);
+      }
+      if (Object.prototype.hasOwnProperty.call(patch, 'settingsSaving')) {
+        state.settingsSaving = Boolean(patch.settingsSaving);
+      }
+      emit('settings');
     },
 
     // Project Tree collapse/rename/CRUD state (NEVER mutates selectedAgentId on toggle!)
@@ -1863,6 +1881,17 @@ export function createStore() {
               state.drawer = { ...state.drawer, confirmDeletePresetId: null };
             }
             emit('sse:preset.deleted');
+          }
+          return { needsResync: false };
+        }
+
+        case 'settings.updated': {
+          const nextMode = payload.settings?.system_prompt_mode;
+          if (nextMode) {
+            state.systemPromptMode = nextMode;
+            state.settingsEditable = true;
+            emit('sse:settings.updated');
+            return { needsResync: false, settingsUpdated: true };
           }
           return { needsResync: false };
         }

@@ -33,6 +33,7 @@ async def test_acp_client_full_lifecycle_streaming_cancel_and_resume(tmp_path: P
         agy_bin="agy",
         profile_dir=profile_dir,
         agent_id="agt_test",
+        custom_agent=None,
         control_rpc_timeout_sec=5.0,
         command_override=_fake_acp_cmd(),
     )
@@ -88,6 +89,7 @@ async def test_acp_client_full_lifecycle_streaming_cancel_and_resume(tmp_path: P
         agy_bin="agy",
         profile_dir=profile_dir,
         agent_id="agt_test",
+        custom_agent=None,
         control_rpc_timeout_sec=5.0,
         command_override=_fake_acp_cmd(),
     )
@@ -108,6 +110,7 @@ async def test_acp_client_full_lifecycle_streaming_cancel_and_resume(tmp_path: P
         agy_bin="agy",
         profile_dir=profile_dir,
         agent_id="agt_test",
+        custom_agent=None,
         control_rpc_timeout_sec=5.0,
         command_override=_fake_acp_cmd(),
     )
@@ -131,6 +134,7 @@ async def test_acp_control_timeout_split_permission_and_crash(tmp_path: Path) ->
         agy_bin="agy",
         profile_dir=profile_dir,
         agent_id="agt_hang",
+        custom_agent=None,
         control_rpc_timeout_sec=0.1,
         command_override=_fake_acp_cmd("--hang-method", "session/new"),
     )
@@ -147,6 +151,7 @@ async def test_acp_control_timeout_split_permission_and_crash(tmp_path: Path) ->
         agy_bin="agy",
         profile_dir=profile_dir,
         agent_id="agt_prompt",
+        custom_agent=None,
         control_rpc_timeout_sec=5.0,
         command_override=_fake_acp_cmd(),
     )
@@ -214,3 +219,41 @@ async def test_hub_client_unreachable_and_error_envelope_parsing() -> None:
         assert exc_info.value.code == "AGENT_CLOSED"
         assert exc_info.value.status_code == 409
         assert exc_info.value.details == {"agent_id": "agt_1"}
+
+
+def test_acp_client_build_argv_custom_agent_flag(tmp_path: Path) -> None:
+    prof = tmp_path / "profile_arg"
+    default_client = AcpClient(
+        agy_bin="agy",
+        profile_dir=prof,
+        agent_id="agt_mode",
+        custom_agent=None,
+    )
+    assert default_client.custom_agent is None
+    assert default_client.build_argv() == [
+        "agy",
+        "acp",
+        "--stdio",
+        "--gemini-dir",
+        str(prof),
+        "--dangerously-skip-permissions",
+    ]
+    assert "--agent" not in default_client.build_argv()
+
+    custom_client = AcpClient(
+        agy_bin="agy",
+        profile_dir=prof,
+        agent_id="agt_mode",
+        custom_agent="foo",
+    )
+    assert custom_client.custom_agent == "foo"
+    assert custom_client.build_argv() == [
+        "agy",
+        "acp",
+        "--stdio",
+        "--gemini-dir",
+        str(prof),
+        "--dangerously-skip-permissions",
+        "--agent",
+        "foo",
+    ]

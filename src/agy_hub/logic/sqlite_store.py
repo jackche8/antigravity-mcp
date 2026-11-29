@@ -47,7 +47,9 @@ from agy_hub.logic.store_compacts import (
     query_turns_page,
     query_uncovered_turns,
 )
+from agy_hub.logic.store_settings import read_system_prompt_mode, write_system_prompt_mode
 from agy_sdk.catalog import DEFAULT_MODEL
+from agy_sdk.types import SystemPromptMode
 
 _AGENT_SELECT_SQL = """
 SELECT
@@ -332,6 +334,14 @@ class SQLiteStore:
     def _init_schema(self) -> None:
         with self._tx() as conn:
             migrate_to_v5(conn)
+
+    def get_system_prompt_mode(self) -> SystemPromptMode:
+        with self._tx() as conn:
+            return read_system_prompt_mode(conn)
+
+    def set_system_prompt_mode(self, mode: SystemPromptMode) -> None:
+        with self._tx() as conn:
+            write_system_prompt_mode(conn, mode)
 
     def seed_default_presets_if_empty(self) -> list[Preset]:
         """Seed 3 starter presets once on a brand-new database (never re-seeds if user deletes)."""

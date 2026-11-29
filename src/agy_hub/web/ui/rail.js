@@ -148,6 +148,17 @@ function mountRailShell(container) {
             <span class="hub-dot" aria-hidden="true"></span>
             <span data-el="hub-status-text">在线</span>
           </span>
+          <select
+            class="prompt-mode-select"
+            data-el="system-prompt-mode"
+            aria-label="系统提示模式"
+            title="全局系统提示模式，仅影响之后新建的会话。追加：保留 agy 原生提示词（标准倍率，改提示下一轮生效）；替换·高倍率：整份替换系统提示词（高倍率扣费，改提示需新建会话生效）。"
+            disabled
+          >
+            <option value="" disabled hidden>提示：—</option>
+            <option value="append">追加</option>
+            <option value="replace">替换·高倍率</option>
+          </select>
           <a class="btn btn-ghost btn-xs rail-help-link" data-el="help-link" href="/help" target="_blank" rel="noopener">帮助</a>
           <button class="btn btn-outline btn-xs" data-action="open-presets" type="button" title="角色预设管理">
             <span>预设</span>
@@ -301,6 +312,14 @@ function mountRailShell(container) {
       ctx.callbacks.onCommitRenameProject?.(pid, event.target.value);
     }
   });
+
+  const promptModeSelect = container.querySelector('[data-el="system-prompt-mode"]');
+  if (promptModeSelect) {
+    promptModeSelect.addEventListener('change', (event) => {
+      const ctx = mountedCtx.get(container);
+      ctx?.callbacks.onSystemPromptModeChange?.(event.target.value);
+    });
+  }
 
   const searchInput = container.querySelector('[data-el="search-input"]');
   searchInput.addEventListener('input', (event) => {
@@ -831,7 +850,9 @@ export function renderRail(container, state, callbacks = {}) {
   if (!mountedCtx.has(container)) {
     mountRailShell(container);
   }
-  mountedCtx.set(container, { state, callbacks });
+  const prevFooterHtml = mountedCtx.get(container)?.footerHtml ?? null;
+  const nextCtx = { state, callbacks, footerHtml: prevFooterHtml };
+  mountedCtx.set(container, nextCtx);
 
   container.classList.toggle('mobile-open', Boolean(state.mobileOpen));
 
@@ -841,6 +862,18 @@ export function renderRail(container, state, callbacks = {}) {
   const hubText = container.querySelector('[data-el="hub-status-text"]');
   if (hubPill) hubPill.className = hubInfo.cls;
   if (hubText) hubText.textContent = hubInfo.text;
+
+  // Global system prompt mode select (append / replace)
+  const promptModeSelect = container.querySelector('[data-el="system-prompt-mode"]');
+  if (promptModeSelect) {
+    const mode =
+      state.systemPromptMode === 'append' || state.systemPromptMode === 'replace'
+        ? state.systemPromptMode
+        : '';
+    promptModeSelect.value = mode;
+    promptModeSelect.disabled = !state.settingsEditable;
+    promptModeSelect.classList.toggle('is-replace', mode === 'replace');
+  }
 
   // Keep search input synced without disturbing focus
   const searchInput = container.querySelector('[data-el="search-input"]');
@@ -879,8 +912,13 @@ export function renderRail(container, state, callbacks = {}) {
   }
 
   // Footer: live Quota & Models summary trigger
+  // Skip rewriting unchanged footer HTML so unrelated rail re-renders (e.g. settings/SSE) never detach #btnOpenQuota.
   const footerEl = container.querySelector('[data-el="rail-footer"]');
   if (footerEl) {
-    footerEl.innerHTML = renderRailFooterHtml(state);
+    const nextFooterHtml = renderRailFooterHtml(state);
+    if (prevFooterHtml !== nextFooterHtml) {
+      footerEl.innerHTML = nextFooterHtml;
+      nextCtx.footerHtml = nextFooterHtml;
+    }
   }
 }

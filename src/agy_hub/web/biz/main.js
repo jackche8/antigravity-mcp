@@ -33,6 +33,8 @@ let fsReqSeq = 0;
 let usageReqSeq = 0;
 let modelsReqSeq = 0;
 let runtimeReqSeq = 0;
+let settingsLoadSeq = 0;
+let settingsPutSeq = 0;
 const agentMcpsReqSeqByAgent = new Map();
 let mcpsRuntimeReqSeq = 0;
 let historySearchTimer = null;
@@ -344,6 +346,59 @@ async function loadRuntime({ silent = false } = {}) {
       loading: false,
       error: { code: err.code, message: err.message },
     });
+  }
+}
+
+function applySettingsOutcome(reqId, outcome, { silentError = false } = {}) {
+  if (reqId !== settingsLoadSeq) return;
+  if (outcome.ok) {
+    const mode = outcome.data?.system_prompt_mode ?? null;
+    store.setSettingsState({
+      systemPromptMode: mode,
+      settingsEditable: Boolean(mode),
+    });
+    return;
+  }
+  const repairable = outcome.err?.code === 'INVALID_STORED_SETTING';
+  store.setSettingsState({
+    systemPromptMode: null,
+    settingsEditable: repairable,
+  });
+  if (!silentError || repairable) {
+    store.showErrorToast(`读取系统提示模式失败：${formatErrorBrief(outcome.err)}`);
+  }
+}
+
+async function loadSettings({ silentError = false } = {}) {
+  const reqId = ++settingsLoadSeq;
+  const outcome = await api.getSettings().then(
+    (data) => ({ ok: true, data }),
+    (err) => ({ ok: false, err }),
+  );
+  applySettingsOutcome(reqId, outcome, { silentError });
+}
+
+async function handleSystemPromptModeChange(nextMode) {
+  const cleaned = String(nextMode || '').trim();
+  if (!cleaned) {
+    store.setSettingsState({});
+    return;
+  }
+  settingsLoadSeq += 1;
+  const putId = ++settingsPutSeq;
+  store.setSettingsState({ settingsSaving: true });
+  try {
+    const updated = await api.updateSettings({ system_prompt_mode: cleaned });
+    if (putId !== settingsPutSeq) return;
+    store.setSettingsState({
+      systemPromptMode: updated?.system_prompt_mode ?? null,
+      settingsEditable: Boolean(updated?.system_prompt_mode),
+      settingsSaving: false,
+    });
+  } catch (err) {
+    if (putId !== settingsPutSeq) return;
+    store.setSettingsState({ settingsSaving: false });
+    store.showErrorToast(`切换系统提示模式失败：${formatErrorBrief(err)}`);
   }
 }
 
@@ -937,6 +992,7 @@ async function resyncSnapshot({ includeMeta = false } = {}) {
       }
       void loadRuntime({ silent: true });
       void loadMcpsRuntime({ silent: true });
+      void loadSettings({ silentError: true });
     } catch (err) {
       if (store.getState().agents.length === 0 && store.getState().projects.length === 0) {
         store.setBootstrapError(err);
@@ -984,6 +1040,9 @@ const sseClient = createSseClient({
     if (outcome.mcpsRuntimeUpdated) {
       mcpsRuntimeReqSeq += 1;
     }
+    if (outcome.settingsUpdated) {
+      settingsLoadSeq += 1;
+    }
     if (outcome.updatedAgentId) {
       const curState = store.getState();
       const pendingEntry = curState.mcpPending?.singleByAgent?.[outcome.updatedAgentId];
@@ -1003,14 +1062,20 @@ const sseClient = createSseClient({
 
 async function bootstrap({ reconnectStream = false } = {}) {
   store.setBootstrapLoading(true);
+  const settingsReqId = ++settingsLoadSeq;
   try {
     // Critical path: NEVER await /api/usage here (can take 10-22s on cold CLI call).
-    const [meta, projectList, agentList, presetList] = await Promise.all([
+    const [meta, projectList, agentList, presetList, settingsResult] = await Promise.all([
       api.getMeta(),
       api.listProjects(),
       api.listAgents(),
       api.listPresets(),
+      api.getSettings().then(
+        (data) => ({ ok: true, data }),
+        (err) => ({ ok: false, err }),
+      ),
     ]);
+    applySettingsOutcome(settingsReqId, settingsResult);
     store.applySnapshot({
       meta,
       projectList,
@@ -1506,6 +1571,9 @@ async function handleSubmitPresetUpdate(presetId, payload) {
 // ---------------------------------------------------------------------------
 
 const railCallbacks = {
+  onSystemPromptModeChange(mode) {
+    handleSystemPromptModeChange(mode);
+  },
   onOpenPresets() {
     openPresetsDrawer();
   },
@@ -1904,7 +1972,13 @@ function render(reason, meta = {}) {
     railBackdropEl.classList.toggle('open', Boolean(st.mobileRailOpen));
   }
 
-  if (reason === 'mobile-rail' || reason === 'filter' || reason === 'project-tree') {
+  if (
+    reason === 'mobile-rail' ||
+    reason === 'filter' ||
+    reason === 'project-tree' ||
+    reason === 'settings' ||
+    reason === 'sse:settings.updated'
+  ) {
     renderRail(railEl, store.getRailState(), railCallbacks);
     return;
   }

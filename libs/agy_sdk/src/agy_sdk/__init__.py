@@ -62,6 +62,7 @@ from agy_sdk.profile_store import (
     PROFILE_RULES_FILENAME,
     SAFE_AGENT_ID_RE,
     ProfileStore,
+    launch_custom_agent,
     validate_system_prompt,
 )
 from agy_sdk.runtime import (
@@ -84,6 +85,7 @@ from agy_sdk.types import (
     McpServerConfig,
     McpTransport,
     ModelOption,
+    SystemPromptMode,
     TokenUsageSnapshot,
     ToolCallSnapshot,
     TurnResult,
@@ -136,6 +138,7 @@ __all__ = [
     "SAFE_AGENT_ID_RE",
     "SOURCE_PRECEDENCE",
     "StateOwner",
+    "SystemPromptMode",
     "TokenUsageSnapshot",
     "ToolCallSnapshot",
     "TurnResult",
@@ -156,6 +159,7 @@ __all__ = [
     "format_tool_payload",
     "get_usage",
     "is_self_hub_mcp_server",
+    "launch_custom_agent",
     "list_models",
     "list_workspace_agy_server_names",
     "map_acp_tool_status",

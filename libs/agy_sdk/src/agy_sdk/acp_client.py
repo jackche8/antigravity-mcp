@@ -163,6 +163,7 @@ class AcpClient:
         agy_bin: str,
         profile_dir: Path,
         agent_id: str,
+        custom_agent: str | None,
         control_rpc_timeout_sec: float = 30.0,
         terminate_grace_sec: float = 2.0,
         command_override: Sequence[str] | None = None,
@@ -170,6 +171,7 @@ class AcpClient:
         self._agy_bin = agy_bin
         self._profile_dir = profile_dir
         self._agent_id = agent_id
+        self._custom_agent = custom_agent
         self._control_rpc_timeout_sec = control_rpc_timeout_sec
         self._terminate_grace_sec = terminate_grace_sec
         self._command_override = list(command_override) if command_override is not None else None
@@ -199,6 +201,10 @@ class AcpClient:
         return self._server_version
 
     @property
+    def custom_agent(self) -> str | None:
+        return self._custom_agent
+
+    @property
     def stderr_tail(self) -> str:
         return "\n".join(self._stderr_lines).strip()
 
@@ -208,13 +214,16 @@ class AcpClient:
             if self._command_override is not None
             else [self._agy_bin, "acp"]
         )
-        return [
+        argv = [
             *prefix,
             "--stdio",
             "--gemini-dir",
             str(self._profile_dir),
             "--dangerously-skip-permissions",
         ]
+        if self._custom_agent:
+            argv.extend(["--agent", self._custom_agent])
+        return argv
 
     async def start(self) -> None:
         if self.is_alive:

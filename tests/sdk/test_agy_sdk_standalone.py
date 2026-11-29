@@ -33,6 +33,7 @@ from agy_sdk import (
     ModelCatalog,
     ProfileStore,
     StateOwner,
+    SystemPromptMode,
     TokenUsageSnapshot,
     TurnResult,
     UsageClient,
@@ -212,7 +213,11 @@ def test_parse_acp_update_and_catalog_profile_isolation(tmp_path: Path) -> None:
         mcp_servers=(),
     )
     assert (prof / "GEMINI.md").read_text(encoding="utf-8") == "Be concise."
-    assert not (prof / "config" / "agents").exists()
+    custom_md = prof / "config" / "agents" / "sdk_test_1.md"
+    assert custom_md.is_file()
+    custom_text = custom_md.read_text(encoding="utf-8")
+    assert "excludeDefaultComponents: true\n" in custom_text
+    assert custom_text.endswith("---\nBe concise.\n")
     ps.remove_profile("sdk_test_1")
     assert not prof.exists()
 
@@ -851,6 +856,7 @@ async def test_acp_client_server_version_and_runtime_client(tmp_path: Path) -> N
         agy_bin="agy",
         profile_dir=prof_dir,
         agent_id="ver_probe_1",
+        custom_agent=None,
         control_rpc_timeout_sec=5.0,
         command_override=cmd_override,
     )
@@ -869,6 +875,7 @@ async def test_acp_client_server_version_and_runtime_client(tmp_path: Path) -> N
         agy_bin="agy",
         profile_dir=prof_dir,
         agent_id="ver_probe_2",
+        custom_agent=None,
         control_rpc_timeout_sec=5.0,
         command_override=cmd_override,
     )
@@ -1216,3 +1223,40 @@ def test_resolve_agent_mcp_mounts_three_layer_precedence_and_agent_passthrough(
     assert mcp_data["shared_srv"]["command"] == "shared-proj-agy"
     assert mcp_data["ws_stop"] == {"command": "/bin/false", "disabled": True}
     assert mcp_data["global_stop"] == {"command": "/bin/false", "disabled": True}
+
+
+async def test_sdk_agent_replace_mode_keeps_agent_flag_across_respawn(tmp_path: Path) -> None:
+    """AgyAgent in replace mode passes `--agent <id>` on initial start AND after close/respawn."""
+    proj = tmp_path / "proj_rep"
+    proj.mkdir()
+    gemini = tmp_path / "gemini_rep"
+    (gemini / "config").mkdir(parents=True)
+
+    cfg = AgyAgentConfig(
+        cwd=proj,
+        agent_id="sdk_rep_1",
+        system_prompt="Replace native prompt.",
+        system_prompt_mode=SystemPromptMode.REPLACE,
+        profiles_dir=tmp_path / "profiles_rep",
+        global_gemini_dir=gemini,
+        command_override=(sys.executable, "-u", str(FAKE_ACP_SCRIPT)),
+    )
+    agent = AgyAgent(cfg)
+    try:
+        r1 = await agent.send("first turn")
+        assert r1.status == "completed"
+        assert agent._client is not None
+        assert agent._client.custom_agent == "sdk_rep_1"
+        assert agent._client.build_argv()[-2:] == ["--agent", "sdk_rep_1"]
+
+        # Close and respawn -> must still pass `--agent sdk_rep_1` (B1 regression guard)
+        await agent.close()
+        assert agent._client is None
+
+        r2 = await agent.send("after respawn")
+        assert r2.status == "completed"
+        assert agent._client is not None
+        assert agent._client.custom_agent == "sdk_rep_1"
+        assert agent._client.build_argv()[-2:] == ["--agent", "sdk_rep_1"]
+    finally:
+        await agent.close()

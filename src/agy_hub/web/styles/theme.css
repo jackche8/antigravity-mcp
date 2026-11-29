@@ -259,6 +259,7 @@ summary:focus-visible,
   align-items: center;
   justify-content: space-between;
   gap: var(--sp-6);
+  flex-wrap: wrap;
 }
 
 .brand-id {
@@ -291,7 +292,48 @@ summary:focus-visible,
   display: inline-flex;
   align-items: center;
   gap: var(--sp-4);
+  flex-wrap: wrap;
   flex-shrink: 0;
+}
+
+.prompt-mode-select {
+  height: 24px;
+  padding: 0 var(--sp-6);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--input-border);
+  background: var(--input-bg);
+  color: var(--text-secondary);
+  font-size: var(--fs-11);
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out);
+}
+
+.prompt-mode-select:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--border-default);
+  color: var(--text-primary);
+}
+
+.prompt-mode-select:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+  color: var(--text-disabled);
+}
+
+.prompt-mode-select.is-replace {
+  border-color: var(--status-warning-border);
+  background: var(--status-warning-bg);
+  color: var(--status-warning-text);
+  font-weight: 600;
+}
+
+.prompt-mode-select.is-replace:hover:not(:disabled) {
+  background: var(--status-warning-hover);
 }
 
 .rail-help-link {

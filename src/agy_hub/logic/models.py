@@ -10,6 +10,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from agy_sdk.mcp_catalog import normalize_mcp_servers_payload
+from agy_sdk.types import SystemPromptMode as SystemPromptMode
 
 MAX_WAIT_TIMEOUT_SEC = 3600.0
 MIN_WAIT_TIMEOUT_SEC = 1.0
@@ -228,6 +229,18 @@ class HelpResponse(BaseModel):
     markdown: str
     tool_count: int
     hub_url: str
+
+
+class HubSettings(BaseModel):
+    """Global Hub settings persisted in SQLite `meta_flags`."""
+
+    system_prompt_mode: SystemPromptMode
+
+
+class UpdateHubSettingsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    system_prompt_mode: SystemPromptMode
 
 
 # ---------------------------------------------------------------------------

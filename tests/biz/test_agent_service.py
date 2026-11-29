@@ -30,6 +30,7 @@ from agy_hub.logic.models import (
     Origin,
     RetryTurnRequest,
     SendMessageRequest,
+    SystemPromptMode,
     TurnStatus,
     UpdateAgentRequest,
     UpdatePresetRequest,
@@ -733,14 +734,20 @@ async def test_every_acp_spawn_rebuilds_old_custom_agent_profile_layout(tmp_path
         (prof / "GEMINI.md").unlink()
         (prof / "GEMINI.md").symlink_to(gemini / "GEMINI.md")
         (prof / "AGENTS.md").symlink_to(gemini / "AGENTS.md")
-        (prof / "config" / "agents").mkdir()
-        (prof / "config" / "agents" / f"{agent.agent_id}.md").write_text("---\n", "utf-8")
+        agents_dir = prof / "config" / "agents"
+        agents_dir.mkdir(exist_ok=True)
+        (agents_dir / f"{agent.agent_id}.md").write_text("---\nname: legacy\n---\n", "utf-8")
 
     def assert_new_layout() -> None:
         assert not (prof / "GEMINI.md").is_symlink()
         assert (prof / "GEMINI.md").read_text(encoding="utf-8") == "Legacy rules."
         assert not (prof / "AGENTS.md").exists() and not (prof / "AGENTS.md").is_symlink()
-        assert not (prof / "config" / "agents").exists()
+        custom_md = prof / "config" / "agents" / f"{agent.agent_id}.md"
+        assert custom_md.is_file()
+        custom_text = custom_md.read_text(encoding="utf-8")
+        assert f"name: {agent.agent_id}\n" in custom_text
+        assert "excludeDefaultComponents: true\n" in custom_text
+        assert custom_text.endswith("---\nLegacy rules.\n")
 
     try:
         # Turn path (_ensure_acp_session)
@@ -775,5 +782,45 @@ async def test_every_acp_spawn_rebuilds_old_custom_agent_profile_layout(tmp_path
             await handle.client.close(force=True)
 
         assert (gemini / "GEMINI.md").read_text(encoding="utf-8") == "You are the supervisor."
+    finally:
+        await agent_svc.shutdown_all_sessions()
+
+
+async def test_global_system_prompt_mode_controls_acp_agent_flag(tmp_path: Path) -> None:
+    """Global system_prompt_mode toggles `--agent <id>` on newly spawned ACP clients."""
+    store, _bus, _profiles, _preset_svc, agent_svc, _gemini, proj = _make_env(tmp_path)
+    agent = agent_svc.create_agent(
+        CreateAgentRequest(name="ModeAgent", cwd=str(proj), system_prompt="Custom persona.")
+    )
+    empty_agent = agent_svc.create_agent(
+        CreateAgentRequest(name="EmptyAgent", cwd=str(proj), system_prompt="")
+    )
+    rec = store.get_agent_with_secrets(agent.agent_id)
+    empty_rec = store.get_agent_with_secrets(empty_agent.agent_id)
+    assert rec is not None and empty_rec is not None
+
+    try:
+        # Global replace -> non-empty prompt spawns with `--agent <id>`, empty prompt omits it
+        store.set_system_prompt_mode(SystemPromptMode.REPLACE)
+        client_rep = await agent_svc.spawn_and_prewarm_acp(agent.agent_id, rec)
+        try:
+            argv_rep = client_rep.build_argv()
+            assert argv_rep[-2:] == ["--agent", agent.agent_id]
+        finally:
+            await client_rep.close(force=True)
+
+        client_empty = await agent_svc.spawn_and_prewarm_acp(empty_agent.agent_id, empty_rec)
+        try:
+            assert "--agent" not in client_empty.build_argv()
+        finally:
+            await client_empty.close(force=True)
+
+        # Switch back to append -> next spawn omits `--agent`
+        store.set_system_prompt_mode(SystemPromptMode.APPEND)
+        client_app = await agent_svc.spawn_and_prewarm_acp(agent.agent_id, rec)
+        try:
+            assert "--agent" not in client_app.build_argv()
+        finally:
+            await client_app.close(force=True)
     finally:
         await agent_svc.shutdown_all_sessions()

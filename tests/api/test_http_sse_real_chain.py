@@ -217,6 +217,8 @@ def test_route_mount_table_and_endpoint_signatures(tmp_path: Path) -> None:
         ("GET", "/api/usage"),
         ("GET", "/api/models"),
         ("GET", "/api/help"),
+        ("GET", "/api/settings"),
+        ("PUT", "/api/settings"),
         ("GET", "/api/events"),
         ("GET", "/api/runtime"),
         ("POST", "/api/runtime/update"),
@@ -1495,3 +1497,72 @@ async def test_mcp_lifecycle_and_batch_reconnect_http_sse_real_chain(tmp_path: P
             for m in ev["payload"]["agent_mcps"]["mcps"]
         }
         assert {"reconnecting", "stopped", "enabled", "error"} <= mcp_states
+
+
+async def test_settings_real_chain_get_put_sse_and_validation(tmp_path: Path) -> None:
+    """Real HTTP + SSE verification for GET/PUT /api/settings, persistence, and 422 validation."""
+    async with (
+        _live_server(tmp_path / "settings_chain") as (base_url, _gemini, _proj),
+        httpx.AsyncClient(base_url=base_url) as client,
+    ):
+        r_default = await client.get("/api/settings")
+        assert r_default.status_code == 200
+        assert r_default.json() == {"system_prompt_mode": "append"}
+
+        sse_ready = asyncio.Event()
+        settings_updated = asyncio.Event()
+        seen_payloads: list[dict[str, Any]] = []
+
+        async def _watch_settings_sse() -> None:
+            async with client.stream("GET", "/api/events", timeout=httpx.Timeout(10.0)) as resp:
+                cur_ev: str | None = None
+                async for line in resp.aiter_lines():
+                    if line.startswith(": connected"):
+                        sse_ready.set()
+                    elif line.startswith("event: "):
+                        cur_ev = line[7:].strip()
+                    elif line.startswith("data: ") and cur_ev is not None:
+                        if cur_ev == "settings.updated":
+                            seen_payloads.append(json.loads(line[6:]))
+                            settings_updated.set()
+                        cur_ev = None
+
+        watcher = asyncio.create_task(_watch_settings_sse())
+        try:
+            await asyncio.wait_for(sse_ready.wait(), timeout=5.0)
+
+            r_put = await client.put("/api/settings", json={"system_prompt_mode": "replace"})
+            assert r_put.status_code == 200
+            assert r_put.json() == {"system_prompt_mode": "replace"}
+
+            await asyncio.wait_for(settings_updated.wait(), timeout=5.0)
+            assert seen_payloads[0]["type"] == "settings.updated"
+            assert seen_payloads[0]["agent_id"] is None
+            assert seen_payloads[0]["payload"] == {
+                "settings": {"system_prompt_mode": "replace"}
+            }
+
+            r_get = await client.get("/api/settings")
+            assert r_get.status_code == 200
+            assert r_get.json() == {"system_prompt_mode": "replace"}
+
+            # Invalid enum value and extra field fail loud with unified 422 VALIDATION_ERROR
+            r_bad_val = await client.put("/api/settings", json={"system_prompt_mode": "invalid"})
+            assert r_bad_val.status_code == 422
+            assert r_bad_val.json()["error"]["code"] == "VALIDATION_ERROR"
+
+            r_extra = await client.put(
+                "/api/settings", json={"system_prompt_mode": "append", "extra": True}
+            )
+            assert r_extra.status_code == 422
+            assert r_extra.json()["error"]["code"] == "VALIDATION_ERROR"
+
+            # Round-trip back to append
+            r_back = await client.put("/api/settings", json={"system_prompt_mode": "append"})
+            assert r_back.status_code == 200
+            assert r_back.json() == {"system_prompt_mode": "append"}
+            assert (await client.get("/api/settings")).json() == {"system_prompt_mode": "append"}
+        finally:
+            watcher.cancel()
+            with suppress(asyncio.CancelledError, httpx.HTTPError):
+                await watcher

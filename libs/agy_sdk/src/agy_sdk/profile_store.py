@@ -15,7 +15,7 @@ from agy_sdk.mcp_catalog import (
     list_workspace_agy_server_names,
     resolve_agent_mcp_mounts,
 )
-from agy_sdk.types import McpCatalogRef, McpServerConfig, McpTransport
+from agy_sdk.types import McpCatalogRef, McpServerConfig, McpTransport, SystemPromptMode
 
 SAFE_AGENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SHADOW_DISABLED_ENTRY: dict[str, Any] = {"command": "/bin/false", "disabled": True}
@@ -28,6 +28,26 @@ PROFILE_RULES_FILENAME = "GEMINI.md"
 # `config/` is the per-Agent customization root, and GEMINI.md / AGENTS.md are the user's own
 # global rules (agy would load them as rules of every Agent).
 _PROFILE_OWNED_ROOT_ENTRIES = frozenset({"config", PROFILE_RULES_FILENAME, "AGENTS.md"})
+
+# Default-agent tools of agy 1.5.19 minus `swarm` (decoded from a real request; `swarm` is not
+# registrable for custom agents). A custom agent must list its tools: without `tools` agy grants
+# only a small default set.
+_CUSTOM_AGENT_TOOLS: tuple[str, ...] = (
+    "read_file",
+    "run_command",
+    "manage_task",
+    "update_steps",
+    "send_message",
+    "schedule",
+    "invoke_subagent",
+    "define_subagent",
+    "manage_subagents",
+    "write_file",
+    "edit_file",
+    "search_web",
+    "run_workflow",
+    "ask_question",
+)
 
 
 def validate_system_prompt(system_prompt: str) -> str:
@@ -42,6 +62,36 @@ def validate_system_prompt(system_prompt: str) -> str:
             details={"received_bytes": size, "max_bytes": MAX_SYSTEM_PROMPT_BYTES},
         )
     return body
+
+
+def launch_custom_agent(
+    agent_id: str, system_prompt: str, mode: SystemPromptMode
+) -> str | None:
+    """Custom agent name to pass as `--agent`, or None to launch agy's default agent."""
+    has_body = bool(validate_system_prompt(system_prompt))
+    return agent_id if mode is SystemPromptMode.REPLACE and has_body else None
+
+
+def _render_custom_agent(agent_id: str, body: str, inherit_mcp: bool) -> str:
+    safe_desc = json.dumps(agent_id, ensure_ascii=False)
+    tools_inline = ", ".join(_CUSTOM_AGENT_TOOLS)
+    frontmatter = "\n".join(
+        [
+            "---",
+            f"name: {agent_id}",
+            f"description: {safe_desc}",
+            "hidden: true",
+            "mainAgent: true",
+            "subagent: false",
+            "excludeDefaultComponents: true",
+            "inheritCustomizations: false",
+            f"inheritMcp: {'true' if inherit_mcp else 'false'}",
+            f"tools: [{tools_inline}]",
+            "---",
+            "",
+        ]
+    )
+    return f"{frontmatter}{body}\n"
 
 
 def _atomic_write_text(path: Path, content: str, *, mode: int = 0o644) -> None:
@@ -92,8 +142,9 @@ def _serialize_mcp_server(spec: McpServerConfig) -> dict[str, Any]:
 class ProfileStore:
     """Materializes and cleans isolated --gemini-dir profiles without touching global config.
 
-    Agents always run as agy's default agent (no `--agent`), so the native system prompt stays
-    intact and the Agent's own system prompt is layered on top via `<profile>/GEMINI.md`.
+    Profile materialization is mode-independent: when `system_prompt` is non-empty, both
+    `<profile>/GEMINI.md` (for `append` mode) and `<profile>/config/agents/<id>.md` (for `replace`
+    mode) are written atomically; `launch_custom_agent(...)` decides whether `--agent` is passed.
     """
 
     def __init__(self, profiles_dir: Path, global_gemini_dir: Path) -> None:
@@ -164,8 +215,15 @@ class ProfileStore:
 
         cfg_dir = prof_dir / "config"
         cfg_dir.mkdir(parents=True, exist_ok=True)
-        # Custom agent definitions are obsolete: `--agent` launches bill at a higher quota rate.
-        _remove_entry(cfg_dir / "agents")
+        agents_dir = cfg_dir / "agents"
+        _remove_entry(agents_dir)
+        if rules_body:
+            agents_dir.mkdir(parents=True, exist_ok=True)
+            _atomic_write_text(
+                agents_dir / f"{agent_id}.md",
+                _render_custom_agent(agent_id, rules_body, bool(effective_servers)),
+                mode=0o644,
+            )
 
         global_cfg_dir = self._global_gemini_dir / "config"
         for shared_cfg_name in ("config.json", "projects"):

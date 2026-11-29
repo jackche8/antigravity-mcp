@@ -60,7 +60,7 @@ from agy_sdk.acp_client import AcpClient, apply_usage_snapshot, parse_acp_update
 from agy_sdk.catalog import DEFAULT_MODEL
 from agy_sdk.errors import AcpError, AcpProcessExitedError, AcpRpcError, AgySdkError
 from agy_sdk.mcp_catalog import dedupe_catalog_refs, resolve_mcp_server_names
-from agy_sdk.profile_store import ProfileStore
+from agy_sdk.profile_store import ProfileStore, launch_custom_agent
 
 _TERMINAL_TURN_STATUSES: frozenset[TurnStatus] = frozenset(
     {TurnStatus.COMPLETED, TurnStatus.CANCELLED, TurnStatus.ERROR}
@@ -358,13 +358,19 @@ class AgentService:
         """Rebuild `rec`'s profile and return an unstarted `AcpClient` bound to it.
 
         Every `agy acp` spawn goes through here, so no process ever starts from a stale profile
-        layout (e.g. one written before Agents ran as agy's default agent).
+        layout or stale global `system_prompt_mode`.
         """
         profile_dir = self.rebuild_profile_for_agent(rec)
+        custom_agent = launch_custom_agent(
+            rec.summary.agent_id,
+            rec.summary.system_prompt,
+            self._store.get_system_prompt_mode(),
+        )
         return AcpClient(
             agy_bin=self._agy_bin,
             profile_dir=profile_dir,
             agent_id=rec.summary.agent_id,
+            custom_agent=custom_agent,
             control_rpc_timeout_sec=self._control_rpc_timeout_sec,
             terminate_grace_sec=self._terminate_grace_sec,
             command_override=self._acp_command_override,

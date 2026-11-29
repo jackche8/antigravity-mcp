@@ -20,6 +20,7 @@ from agy_hub.api import (
     routes_projects,
     routes_runtime,
     routes_sessions,
+    routes_settings,
 )
 from agy_hub.biz.agent_service import AgentService
 from agy_hub.biz.compact_service import CompactService
@@ -28,6 +29,7 @@ from agy_hub.biz.preset_service import PresetService
 from agy_hub.biz.project_service import ProjectService
 from agy_hub.biz.runtime_service import RuntimeService
 from agy_hub.biz.session_service import SessionService
+from agy_hub.biz.settings_service import SettingsService
 from agy_hub.config import HubConfig
 from agy_hub.logic.event_bus import EventBus
 from agy_hub.logic.models import ErrorBody, ErrorEnvelope, HubError, utc_now_iso
@@ -69,6 +71,7 @@ class HubAppState:
     compact_service: CompactService
     mcp_service: McpService
     runtime_service: RuntimeService
+    settings_service: SettingsService
     started_at: str
     web_dir: Path
     heartbeat_sec: float
@@ -134,6 +137,7 @@ def create_app(
         global_gemini_dir=cfg.global_gemini_dir,
     )
     project_service = ProjectService(store=store, event_bus=event_bus)
+    settings_service = SettingsService(store=store, event_bus=event_bus)
     agent_service = AgentService(
         store=store,
         profile_store=profile_store,
@@ -192,6 +196,7 @@ def create_app(
         compact_service=compact_service,
         mcp_service=mcp_service,
         runtime_service=runtime_service,
+        settings_service=settings_service,
         started_at=utc_now_iso(),
         web_dir=resolved_web_dir,
         heartbeat_sec=heartbeat_sec,
@@ -253,6 +258,7 @@ def create_app(
     # Mount all API & page routers (single registration source)
     app.include_router(routes_meta.router)
     app.include_router(routes_meta.page_router)
+    app.include_router(routes_settings.router)
     app.include_router(routes_runtime.router)
     app.include_router(routes_projects.router)
     app.include_router(routes_agents.router)
