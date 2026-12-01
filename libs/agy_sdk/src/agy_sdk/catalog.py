@@ -44,7 +44,7 @@ FALLBACK_MODELS: tuple[ModelOption, ...] = (
 )
 
 ANSI_ESCAPE_RE = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
-_MODEL_LINE_RE = re.compile(r"^([a-zA-Z0-9][a-zA-Z0-9._-]*)\s{2,}(.+)$")
+_MODEL_LINE_RE = re.compile(r"^([a-zA-Z0-9][a-zA-Z0-9._-]*)(?:\t+|\s{2,})(.+)$")
 
 CommandRunner = Callable[[Sequence[str], float], subprocess.CompletedProcess[str]]
 

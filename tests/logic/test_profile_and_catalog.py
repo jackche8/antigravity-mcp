@@ -244,6 +244,19 @@ def test_parse_agy_models_strips_ansi_cr_and_ttl_caches() -> None:
     assert parsed[0].is_default is True
     assert parsed[1].is_default is False
 
+    # Piped non-TTY `agy models` emits single-tab TSV (`<id>\t<label>`)
+    tsv_raw = (
+        "gemini-4-neon-high\tGemini 4 Neon (High)\n"
+        "gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\n"
+        "claude-opus-5-5-high\tClaude Opus 5.5 (High)\n"
+    )
+    tsv_parsed = parse_agy_models_output(tsv_raw)
+    assert [(m.id, m.label, m.is_default) for m in tsv_parsed] == [
+        ("gemini-4-neon-xhigh", "Gemini 4 Neon (XHigh)", True),
+        ("gemini-4-neon-high", "Gemini 4 Neon (High)", False),
+        ("claude-opus-5-5-high", "Claude Opus 5.5 (High)", False),
+    ]
+
     # TTL cache + failure fallback surfacing models_error
     now = [100.0]
     calls = [0]
