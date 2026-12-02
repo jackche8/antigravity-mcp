@@ -4,6 +4,7 @@
  * Zero network calls, zero localStorage access.
  */
 
+import { DEFAULT_LOCALE, t } from './i18n.js';
 import { ICONS, shortProjectName } from './icons.js';
 import { esc } from './markdown.js';
 
@@ -24,8 +25,9 @@ function getFsModel(state) {
 }
 
 export function renderFsDrawerBody(state) {
+  const locale = state.locale ?? DEFAULT_LOCALE;
   const fs = getFsModel(state);
-  const suggestedName = fs.currentPath ? shortProjectName(fs.currentPath) : '';
+  const suggestedName = fs.currentPath ? shortProjectName(fs.currentPath, locale) : '';
 
   const navHtml = `
     <div class="fs-nav-bar">
@@ -34,8 +36,8 @@ export function renderFsDrawerBody(state) {
         type="button"
         data-action="fs-parent"
         data-parent-path="${esc(fs.parentPath || '')}"
-        title="返回上一级目录"
-        aria-label="上一级目录"
+        title="${esc(t('fs.parentTitle', {}, locale))}"
+        aria-label="${esc(t('fs.parentAria', {}, locale))}"
         ${!fs.parentPath || fs.loading ? 'disabled' : ''}
       >
         ${ICONS.arrowUp}<span>..</span>
@@ -46,15 +48,15 @@ export function renderFsDrawerBody(state) {
         data-field-key="fs-path-input"
         type="text"
         value="${esc(fs.pathInput)}"
-        placeholder="/绝对路径/项目目录"
-        aria-label="目录绝对路径"
+        placeholder="${esc(t('fs.pathPlaceholder', {}, locale))}"
+        aria-label="${esc(t('fs.pathAria', {}, locale))}"
       />
       <button
         class="btn btn-outline btn-sm"
         type="button"
         data-action="fs-go"
         ${fs.loading ? 'disabled' : ''}
-      >前往</button>
+      >${esc(t('fs.go', {}, locale))}</button>
     </div>
   `;
 
@@ -65,11 +67,11 @@ export function renderFsDrawerBody(state) {
           <span class="error-icon-wrap">${ICONS.alert}</span>
           <div>
             ${fs.error.code ? `<span class="mono error-code-label">${esc(fs.error.code)}</span> ` : ''}
-            <span>${esc(fs.error.message || '读取目录失败')}</span>
+            <span>${esc(fs.error.message || t('fs.readDirFailed', {}, locale))}</span>
           </div>
         </div>
         <button class="btn btn-outline btn-xs" type="button" data-action="fs-refresh">
-          ${ICONS.refresh}<span>重试</span>
+          ${ICONS.refresh}<span>${esc(t('common.retry', {}, locale))}</span>
         </button>
       </div>
     `
@@ -87,12 +89,12 @@ export function renderFsDrawerBody(state) {
   } else if (fs.entries.length === 0) {
     listHtml = `
       <div class="empty-inline-box">
-        <span>当前目录下没有可进入的子目录，可直接将当前目录添加为项目。</span>
+        <span>${esc(t('fs.emptySubdirs', {}, locale))}</span>
       </div>
     `;
   } else {
     listHtml = `
-      <div class="list-box fs-entry-list" role="list" aria-label="子目录列表">
+      <div class="list-box fs-entry-list" role="list" aria-label="${esc(t('fs.subdirsAria', {}, locale))}">
         ${fs.entries
           .map(
             (entry) => `
@@ -101,7 +103,7 @@ export function renderFsDrawerBody(state) {
             type="button"
             role="listitem"
             data-fs-enter="${esc(entry.path)}"
-            title="进入 ${esc(entry.path)}"
+            title="${esc(t('fs.enterDirTitle', { path: entry.path }, locale))}"
           >
             <span class="fs-entry-left truncate">
               <span class="tree-folder-ico">${ICONS.folder}</span>
@@ -127,7 +129,7 @@ export function renderFsDrawerBody(state) {
           <span class="error-icon-wrap">${ICONS.alert}</span>
           <div>
             ${fs.submitError.code ? `<span class="mono error-code-label">${esc(fs.submitError.code)}</span> ` : ''}
-            <span>${esc(fs.submitError.message || '添加项目失败')}</span>
+            <span>${esc(fs.submitError.message || t('fs.addProjectFailed', {}, locale))}</span>
           </div>
         </div>
       </div>
@@ -139,7 +141,7 @@ export function renderFsDrawerBody(state) {
     ${errorHtml}
     ${listHtml}
     <div class="field-group">
-      <label class="field-label" for="fsCurrentCwd">当前选中目录 (cwd)</label>
+      <label class="field-label" for="fsCurrentCwd">${esc(t('fs.currentCwdLabel', {}, locale))}</label>
       <input
         class="input-control input-sm mono input-readonly"
         id="fsCurrentCwd"
@@ -151,8 +153,8 @@ export function renderFsDrawerBody(state) {
     </div>
     <div class="field-group">
       <label class="field-label" for="fsProjectName">
-        <span>项目显示名称</span>
-        <span class="field-hint">可选，重命名不会修改底层路径</span>
+        <span>${esc(t('fs.projectNameLabel', {}, locale))}</span>
+        <span class="field-hint">${esc(t('fs.projectNameHint', {}, locale))}</span>
       </label>
       <input
         class="input-control input-sm"
@@ -161,7 +163,7 @@ export function renderFsDrawerBody(state) {
         data-field-key="fs-project-name"
         type="text"
         value="${esc(fs.projectName)}"
-        placeholder="${esc(suggestedName || '自动使用目录名')}"
+        placeholder="${esc(suggestedName || t('fs.projectNameAutoPlaceholder', {}, locale))}"
       />
     </div>
     ${submitErrHtml}
@@ -169,17 +171,18 @@ export function renderFsDrawerBody(state) {
 }
 
 export function renderFsDrawerFooter(state) {
+  const locale = state.locale ?? DEFAULT_LOCALE;
   const fs = getFsModel(state);
   const canConfirm = Boolean(fs.currentPath) && !fs.loading && !fs.submitting;
   return `
-    <button class="btn btn-outline btn-sm" data-action="close-drawer" type="button" ${fs.submitting ? 'disabled' : ''}>取消</button>
+    <button class="btn btn-outline btn-sm" data-action="close-drawer" type="button" ${fs.submitting ? 'disabled' : ''}>${esc(t('common.cancel', {}, locale))}</button>
     <button
       class="btn btn-primary btn-sm"
       data-action="fs-confirm-project"
       type="button"
       ${canConfirm ? '' : 'disabled'}
     >
-      ${ICONS.plus}<span>${fs.submitting ? '添加中…' : '选择当前目录添加项目'}</span>
+      ${ICONS.plus}<span>${esc(fs.submitting ? t('fs.adding', {}, locale) : t('fs.confirmAddProject', {}, locale))}</span>
     </button>
   `;
 }
@@ -207,7 +210,7 @@ export function handleFsDrawerClick(btn, state, callbacks) {
   if (btn.dataset.action === 'fs-confirm-project') {
     const cwd = fs.currentPath.trim();
     if (!cwd) return true;
-    const name = fs.projectName.trim() || shortProjectName(cwd);
+    const name = fs.projectName.trim() || shortProjectName(cwd, state.locale ?? DEFAULT_LOCALE);
     callbacks.onConfirmAddProject?.({ cwd, name });
     return true;
   }

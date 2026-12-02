@@ -9,6 +9,7 @@
  */
 
 import { handleBatchMcpClick, renderBatchMcpSection } from './drawer_mcps.js';
+import { DEFAULT_LOCALE, t } from './i18n.js';
 import {
   ICONS,
   formatCompactElapsed,
@@ -27,48 +28,54 @@ function isAgentPending(pendingAgents, agentId) {
   return Boolean(pendingAgents[agentId]);
 }
 
-function renderRuntimeStatusBadge(updateStatus, diskVer, prevVer) {
+function renderRuntimeStatusBadge(updateStatus, diskVer, prevVer, locale = DEFAULT_LOCALE) {
   if (updateStatus === 'updating') {
-    return '<span class="status-badge running" data-el="runtime-status-badge"><span class="pulse-dot" aria-hidden="true"></span><span>更新中…</span></span>';
+    return `<span class="status-badge running" data-el="runtime-status-badge"><span class="pulse-dot" aria-hidden="true"></span><span>${esc(t('quota.statusUpdating', {}, locale))}</span></span>`;
   }
   if (updateStatus === 'error') {
-    return `<span class="status-badge error" data-el="runtime-status-badge">${ICONS.alert}<span>更新失败</span></span>`;
+    return `<span class="status-badge error" data-el="runtime-status-badge">${ICONS.alert}<span>${esc(t('quota.statusUpdateFailed', {}, locale))}</span></span>`;
   }
   if (updateStatus === 'updated') {
     const label =
       prevVer && diskVer
-        ? `已更新 ${prevVer} → ${diskVer}`
+        ? t('quota.statusUpdatedRange', { prev: prevVer, cur: diskVer }, locale)
         : diskVer
-          ? `已更新至 ${diskVer}`
-          : '已更新';
+          ? t('quota.statusUpdatedTo', { cur: diskVer }, locale)
+          : t('quota.statusUpdated', {}, locale);
     return `<span class="status-badge idle" data-el="runtime-status-badge">${ICONS.check}<span>${esc(label)}</span></span>`;
   }
   if (updateStatus === 'up_to_date') {
-    const label = diskVer ? `已是最新 ${diskVer}` : '已是最新';
+    const label = diskVer
+      ? t('quota.statusUpToDateVer', { ver: diskVer }, locale)
+      : t('quota.statusUpToDate', {}, locale);
     return `<span class="status-badge idle" data-el="runtime-status-badge">${ICONS.check}<span>${esc(label)}</span></span>`;
   }
   if (updateStatus === 'idle') {
-    return `<span class="status-badge" data-el="runtime-status-badge">${ICONS.terminal}<span>尚未检查更新</span></span>`;
+    return `<span class="status-badge" data-el="runtime-status-badge">${ICONS.terminal}<span>${esc(t('quota.statusNotChecked', {}, locale))}</span></span>`;
   }
   return `<span class="status-badge" data-el="runtime-status-badge"><span>${esc(String(updateStatus))}</span></span>`;
 }
 
-function formatRuntimeCheckLabel(rt, isUpdating) {
+function formatRuntimeCheckLabel(rt, isUpdating, locale = DEFAULT_LOCALE) {
   if (rt?.last_check_at) {
     const timeStr = formatShortTime(rt.last_check_at);
-    const triggerLabel = formatRuntimeTrigger(rt.last_check_trigger);
+    const triggerLabel = formatRuntimeTrigger(rt.last_check_trigger, locale);
     return triggerLabel ? `${timeStr} · ${triggerLabel}` : timeStr;
   }
   if (isUpdating) {
-    return '正在执行检查…';
+    return t('quota.checkRunning', {}, locale);
   }
   if (rt?.updater_state?.updated_at) {
-    return `${formatShortTime(rt.updater_state.updated_at)} · 上次更新记录`;
+    return t(
+      'quota.checkLastUpdated',
+      { time: formatShortTime(rt.updater_state.updated_at) },
+      locale,
+    );
   }
-  return '尚未检查';
+  return t('quota.checkNever', {}, locale);
 }
 
-function renderRuntimeSection(runtimeState, meta) {
+function renderRuntimeSection(runtimeState, meta, locale = DEFAULT_LOCALE) {
   const loading = Boolean(runtimeState?.loading);
   const rt = runtimeState?.data || null;
   const isUpdating = Boolean(runtimeState?.updating) || rt?.update_status === 'updating';
@@ -76,15 +83,16 @@ function renderRuntimeSection(runtimeState, meta) {
   const diskVersion = rt?.disk_version || meta?.agy_version || '';
   const prevVersion = rt?.previous_version || '';
   const diskTag = formatVersionTag(diskVersion);
+  const cliTitle = t('quota.cliTitle', {}, locale);
   const sectionSub =
     rt?.auto_update_on_startup === true
-      ? '守护进程启动时后台自动检查，可随时手动触发更新'
-      : '默认仅读本地版本，可随时手动触发检查并更新';
+      ? t('quota.cliSubAuto', {}, locale)
+      : t('quota.cliSubManual', {}, locale);
 
   const headHtml = `
     <div class="drawer-section-head">
       <div class="drawer-section-title-col">
-        <h3 class="drawer-section-title">agy CLI 版本与更新</h3>
+        <h3 class="drawer-section-title">${esc(cliTitle)}</h3>
         <span class="field-hint">${esc(sectionSub)}</span>
       </div>
     </div>
@@ -92,7 +100,7 @@ function renderRuntimeSection(runtimeState, meta) {
 
   if (loading && !rt) {
     return `
-      <section class="drawer-section" data-section="runtime-cli" aria-label="agy CLI 版本与更新">
+      <section class="drawer-section" data-section="runtime-cli" aria-label="${esc(cliTitle)}">
         ${headHtml}
         <div class="skel skel-block-lg"></div>
       </section>
@@ -104,10 +112,10 @@ function renderRuntimeSection(runtimeState, meta) {
       <div class="runtime-progress-strip" data-el="runtime-progress" role="status">
         <div class="runtime-progress-head">
           <span class="pulse-dot" aria-hidden="true"></span>
-          <span>正在执行 agy update 下载并校验二进制…</span>
+          <span>${esc(t('quota.updateProgressText', {}, locale))}</span>
         </div>
         <div class="runtime-progress-track"><div class="runtime-progress-bar"></div></div>
-        <span class="field-hint">更新仅替换磁盘 CLI，不会自动强杀运行中的 ACP 任务。</span>
+        <span class="field-hint">${esc(t('quota.updateProgressHint', {}, locale))}</span>
       </div>
     `
     : '';
@@ -123,11 +131,11 @@ function renderRuntimeSection(runtimeState, meta) {
           <span class="error-icon-wrap">${ICONS.alert}</span>
           <div>
             ${updateError.code ? `<span class="mono error-code-label">${esc(updateError.code)}</span> ` : ''}
-            <span>${esc(updateError.message || '执行 agy update 失败')}</span>
+            <span>${esc(updateError.message || t('quota.updateErrorFallback', {}, locale))}</span>
           </div>
         </div>
         <button class="btn btn-outline btn-xs" data-action="runtime-update" type="button">
-          ${ICONS.refresh}<span>重试</span>
+          ${ICONS.refresh}<span>${esc(t('common.retry', {}, locale))}</span>
         </button>
       </div>
     `;
@@ -138,27 +146,27 @@ function renderRuntimeSection(runtimeState, meta) {
           <span class="error-icon-wrap">${ICONS.alert}</span>
           <div>
             ${fetchError.code ? `<span class="mono error-code-label">${esc(fetchError.code)}</span> ` : ''}
-            <span>${esc(fetchError.message || '查询 agy 运行环境失败')}</span>
+            <span>${esc(fetchError.message || t('quota.fetchErrorFallback', {}, locale))}</span>
           </div>
         </div>
         <button class="btn btn-outline btn-xs" data-action="refresh-runtime" type="button">
-          ${ICONS.refresh}<span>重试</span>
+          ${ICONS.refresh}<span>${esc(t('common.retry', {}, locale))}</span>
         </button>
       </div>
     `;
   }
 
   const execPath = rt?.executable_path || '—';
-  const checkLabel = formatRuntimeCheckLabel(rt, isUpdating);
+  const checkLabel = formatRuntimeCheckLabel(rt, isUpdating, locale);
 
   return `
-    <section class="drawer-section" data-section="runtime-cli" aria-label="agy CLI 版本与更新">
+    <section class="drawer-section" data-section="runtime-cli" aria-label="${esc(cliTitle)}">
       ${headHtml}
       <div class="runtime-card">
         <div class="runtime-card-head">
           <div class="runtime-ver-group">
-            <span class="runtime-ver-value mono" data-el="runtime-disk-version">${esc(diskTag || '未检测到')}</span>
-            ${renderRuntimeStatusBadge(updateStatus, diskVersion, prevVersion)}
+            <span class="runtime-ver-value mono" data-el="runtime-disk-version">${esc(diskTag || t('quota.notDetected', {}, locale))}</span>
+            ${renderRuntimeStatusBadge(updateStatus, diskVersion, prevVersion, locale)}
           </div>
           <button
             class="btn btn-primary btn-xs ${isUpdating ? 'spin' : ''}"
@@ -167,17 +175,17 @@ function renderRuntimeSection(runtimeState, meta) {
             ${isUpdating ? 'disabled' : ''}
           >
             ${ICONS.refresh}
-            <span>${isUpdating ? '更新中…' : '检查并更新 (agy update)'}</span>
+            <span>${esc(isUpdating ? t('quota.statusUpdating', {}, locale) : t('quota.checkAndUpdate', {}, locale))}</span>
           </button>
         </div>
 
         <div class="runtime-meta-list">
           <div class="runtime-meta-row">
-            <span class="runtime-meta-key">磁盘路径</span>
+            <span class="runtime-meta-key">${esc(t('quota.diskPath', {}, locale))}</span>
             <span class="runtime-meta-val mono truncate" title="${esc(execPath)}">${esc(execPath)}</span>
           </div>
           <div class="runtime-meta-row">
-            <span class="runtime-meta-key">最近检查</span>
+            <span class="runtime-meta-key">${esc(t('quota.lastCheck', {}, locale))}</span>
             <span class="runtime-meta-val mono truncate">${esc(checkLabel)}</span>
           </div>
         </div>
@@ -189,18 +197,18 @@ function renderRuntimeSection(runtimeState, meta) {
   `;
 }
 
-function formatProcessActivityLabel(proc) {
+function formatProcessActivityLabel(proc, locale = DEFAULT_LOCALE) {
   if (proc.status === 'running') {
-    return `执行中 ${formatCompactElapsed(proc.elapsed_ms)}`;
+    return t('quota.procRunning', { elapsed: formatCompactElapsed(proc.elapsed_ms) }, locale);
   }
   if (proc.status === 'idle') {
-    const rel = formatCompactRelativeTime(proc.last_activity_at);
-    return rel ? `空闲 ${rel}` : '空闲';
+    const rel = formatCompactRelativeTime(proc.last_activity_at, locale);
+    return rel ? t('quota.procIdleRel', { rel }, locale) : t('quota.procIdle', {}, locale);
   }
   return String(proc.status || '—');
 }
 
-function renderProcessesSection(runtimeState, meta) {
+function renderProcessesSection(runtimeState, meta, locale = DEFAULT_LOCALE) {
   const loading = Boolean(runtimeState?.loading);
   const rt = runtimeState?.data || null;
   const isUpdating = Boolean(runtimeState?.updating) || rt?.update_status === 'updating';
@@ -216,22 +224,29 @@ function renderProcessesSection(runtimeState, meta) {
   const outdatedRunningCount = Number(rt?.outdated_running_count) || 0;
   const diskVersion = rt?.disk_version || meta?.agy_version || '';
   const diskTag = formatVersionTag(diskVersion);
+  const currentVerFallback = diskTag || t('quota.currentVersion', {}, locale);
+  const newVerFallback = diskTag || t('quota.newVersion', {}, locale);
 
-  let subtitle = '等待加载活跃 ACP 进程状态';
+  let subtitle = t('quota.procSubLoading', {}, locale);
   if (rt) {
     if (total === 0) {
-      subtitle = '当前无活跃常驻子进程';
+      subtitle = t('quota.procSubNone', {}, locale);
     } else if (outdatedCount > 0) {
-      subtitle = `共 ${total} 个活跃 · ${outdatedCount} 个与磁盘 ${diskTag || '当前版本'} 不一致`;
+      subtitle = t(
+        'quota.procSubOutdated',
+        { total, outdated: outdatedCount, ver: currentVerFallback },
+        locale,
+      );
     } else {
-      subtitle = `共 ${total} 个活跃 · 全部与磁盘 ${diskTag || '当前版本'} 一致`;
+      subtitle = t('quota.procSubSynced', { total, ver: currentVerFallback }, locale);
     }
   }
 
+  const procTitle = t('quota.procTitle', {}, locale);
   const headHtml = `
     <div class="drawer-section-head">
       <div class="drawer-section-title-col">
-        <h3 class="drawer-section-title">活跃 agy acp 进程</h3>
+        <h3 class="drawer-section-title">${esc(procTitle)}</h3>
         <span class="field-hint mono">${esc(subtitle)}</span>
       </div>
     </div>
@@ -239,7 +254,7 @@ function renderProcessesSection(runtimeState, meta) {
 
   if (loading && !rt) {
     return `
-      <section class="drawer-section" data-section="runtime-processes" aria-label="活跃 agy acp 进程">
+      <section class="drawer-section" data-section="runtime-processes" aria-label="${esc(procTitle)}">
         ${headHtml}
         <div class="stack-col-sm">
           <div class="skel skel-catalog-row"></div>
@@ -257,28 +272,28 @@ function renderProcessesSection(runtimeState, meta) {
       <div class="proc-batch-bar" data-el="runtime-batch-bar" role="status">
         <span class="proc-batch-summary">
           ${ICONS.alert}
-          <span>发现 ${outdatedCount} 个旧版 ACP 进程（空闲 ${outdatedIdleCount} / 运行中 ${outdatedRunningCount}）</span>
+          <span>${esc(t('quota.procBatchSummary', { outdated: outdatedCount, idle: outdatedIdleCount, running: outdatedRunningCount }, locale))}</span>
         </span>
         <div class="proc-batch-actions">
           <button
             class="btn btn-outline btn-xs"
             data-action="runtime-recycle-idle"
             type="button"
-            title="优雅关闭所有空闲旧进程，下次交互自动拉起新版"
+            title="${esc(t('quota.recycleIdleTitle', {}, locale))}"
             ${idleBusy ? 'disabled' : ''}
           >
             ${ICONS.power}
-            <span>${pendingBatch === 'recycle-idle' ? '回收中…' : `回收全部空闲旧进程 (${outdatedIdleCount})`}</span>
+            <span>${esc(pendingBatch === 'recycle-idle' ? t('quota.recycling', {}, locale) : t('quota.recycleIdleBtn', { count: outdatedIdleCount }, locale))}</span>
           </button>
           <button
             class="btn btn-warning-outline btn-xs"
             data-action="runtime-resume-running"
             type="button"
-            title="打断运行中的旧版回合，切换至磁盘新版进程后沿原会话续跑"
+            title="${esc(t('quota.resumeRunningTitle', {}, locale))}"
             ${runBusy ? 'disabled' : ''}
           >
             ${ICONS.fastForward}
-            <span>${pendingBatch === 'resume-running' ? '切新版续跑中…' : `打断并切新版续跑 (${outdatedRunningCount})`}</span>
+            <span>${esc(pendingBatch === 'resume-running' ? t('quota.resuming', {}, locale) : t('quota.resumeRunningBtn', { count: outdatedRunningCount }, locale))}</span>
           </button>
         </div>
       </div>
@@ -288,7 +303,7 @@ function renderProcessesSection(runtimeState, meta) {
       <div class="proc-batch-bar is-ok" data-el="runtime-batch-bar" role="status">
         <span class="proc-batch-summary">
           ${ICONS.check}
-          <span>全部 ${total} 个活跃 ACP 进程均已运行磁盘版本 ${esc(diskTag || '当前版本')}</span>
+          <span>${esc(t('quota.procAllSynced', { total, ver: currentVerFallback }, locale))}</span>
         </span>
       </div>
     `;
@@ -301,10 +316,10 @@ function renderProcessesSection(runtimeState, meta) {
           <span class="error-icon-wrap">${ICONS.alert}</span>
           <div>
             ${actionError.code ? `<span class="mono error-code-label">${esc(actionError.code)}</span> ` : ''}
-            <span>${esc(actionError.message || '切换 ACP 进程失败')}</span>
+            <span>${esc(actionError.message || t('quota.procSwitchFailed', {}, locale))}</span>
           </div>
         </div>
-        <button class="btn btn-ghost btn-xs" data-action="dismiss-runtime-error" type="button" aria-label="关闭进程错误提示">
+        <button class="btn btn-ghost btn-xs" data-action="dismiss-runtime-error" type="button" aria-label="${esc(t('quota.dismissProcErrorAria', {}, locale))}">
           ${ICONS.close}
         </button>
       </div>
@@ -315,14 +330,14 @@ function renderProcessesSection(runtimeState, meta) {
     ? `
       <div class="proc-notice-line" data-el="runtime-action-notice" role="status">
         <span>${esc(actionNotice)}</span>
-        <button class="btn btn-ghost btn-xs" data-action="dismiss-runtime-notice" type="button">知道了</button>
+        <button class="btn btn-ghost btn-xs" data-action="dismiss-runtime-notice" type="button">${esc(t('common.gotIt', {}, locale))}</button>
       </div>
     `
     : '';
 
   const rowsHtml =
     processes.length === 0
-      ? `<div class="empty-inline-box"><span>当前无常驻运行中的 agy acp 子进程；发送消息时将自动按磁盘 ${esc(diskTag || '当前版本')} 拉起。</span></div>`
+      ? `<div class="empty-inline-box"><span>${esc(t('quota.procEmpty', { ver: currentVerFallback }, locale))}</span></div>`
       : `
         <div class="list-box" data-el="runtime-process-list">
           ${processes
@@ -335,27 +350,27 @@ function renderProcessesSection(runtimeState, meta) {
                 (pendingBatch === 'recycle-idle' && isOutdated && isIdle) ||
                 (pendingBatch === 'resume-running' && isOutdated && isRunning);
 
-              const procVerTag = formatVersionTag(proc.acp_version) || '未知版本';
+              const procVerTag = formatVersionTag(proc.acp_version) || t('quota.unknownVersion', {}, locale);
               const verBadge = isOutdated
-                ? `<span class="ver-diff-tag is-stale mono">${esc(procVerTag)} → ${esc(diskTag || '新版')}</span>`
-                : `<span class="ver-diff-tag is-current mono">${esc(procVerTag)}${proc.acp_version ? ' · 最新' : ''}</span>`;
+                ? `<span class="ver-diff-tag is-stale mono">${esc(procVerTag)} → ${esc(newVerFallback)}</span>`
+                : `<span class="ver-diff-tag is-current mono">${esc(procVerTag)}${proc.acp_version ? esc(t('quota.latestTag', {}, locale)) : ''}</span>`;
 
               const metaParts = [
                 proc.project_name || '',
                 proc.pid != null ? `PID ${proc.pid}` : '',
-                formatProcessActivityLabel(proc),
+                formatProcessActivityLabel(proc, locale),
               ].filter(Boolean);
 
-              let actionHtml = `<span class="proc-ok-label">${ICONS.check}<span>已同步</span></span>`;
+              let actionHtml = `<span class="proc-ok-label">${ICONS.check}<span>${esc(t('quota.synced', {}, locale))}</span></span>`;
               if (isOutdated && isIdle) {
                 actionHtml = `
                   <button
                     class="btn btn-outline btn-xs"
                     data-runtime-recycle-agent="${esc(proc.agent_id)}"
                     type="button"
-                    title="回收空闲旧进程，下次交互自动以 ${esc(diskTag || '新版')} 拉起"
+                    title="${esc(t('quota.recycleAgentTitle', { ver: newVerFallback }, locale))}"
                     ${isUpdating || isPending ? 'disabled' : ''}
-                  >${isPending ? '回收中…' : '回收切新版'}</button>
+                  >${esc(isPending ? t('quota.recycling', {}, locale) : t('quota.recycleAgentBtn', {}, locale))}</button>
                 `;
               } else if (isOutdated && isRunning) {
                 actionHtml = `
@@ -363,9 +378,9 @@ function renderProcessesSection(runtimeState, meta) {
                     class="btn btn-warning-outline btn-xs"
                     data-runtime-resume-agent="${esc(proc.agent_id)}"
                     type="button"
-                    title="打断当前回合、切换至 ${esc(diskTag || '新版')} 进程并自动续跑"
+                    title="${esc(t('quota.resumeAgentTitle', { ver: newVerFallback }, locale))}"
                     ${isUpdating || isPending ? 'disabled' : ''}
-                  >${isPending ? '切新版中…' : '打断续跑'}</button>
+                  >${esc(isPending ? t('quota.switching', {}, locale) : t('quota.resumeAgentBtn', {}, locale))}</button>
                 `;
               } else if (isOutdated) {
                 actionHtml = `<span class="field-hint">${esc(String(proc.status || ''))}</span>`;
@@ -377,7 +392,7 @@ function renderProcessesSection(runtimeState, meta) {
                   <div class="list-row-main">
                     <div class="list-row-title-line">
                       <span class="list-row-title truncate" title="${esc(displayName)}">${esc(displayName)}</span>
-                      ${renderStatusBadge(proc.status)}
+                      ${renderStatusBadge(proc.status, locale)}
                       ${verBadge}
                     </div>
                     <span class="list-row-sub mono truncate">${esc(metaParts.join(' · '))}</span>
@@ -391,7 +406,7 @@ function renderProcessesSection(runtimeState, meta) {
       `;
 
   return `
-    <section class="drawer-section" data-section="runtime-processes" aria-label="活跃 agy acp 进程">
+    <section class="drawer-section" data-section="runtime-processes" aria-label="${esc(procTitle)}">
       ${headHtml}
       ${batchBarHtml}
       ${actionErrorHtml}
@@ -401,13 +416,13 @@ function renderProcessesSection(runtimeState, meta) {
   `;
 }
 
-function renderWindowBar(title, win) {
+function renderWindowBar(title, win, locale = DEFAULT_LOCALE) {
   if (!win) {
     return `
       <div class="quota-row">
         <div class="quota-row-head">
           <span>${esc(title)}</span>
-          <span class="mono field-hint">暂无数据</span>
+          <span class="mono field-hint">${esc(t('quota.noData', {}, locale))}</span>
         </div>
         <div class="quota-bar-lg"><div class="quota-fill quota-fill-empty"></div></div>
       </div>
@@ -416,12 +431,12 @@ function renderWindowBar(title, win) {
   const pct = Math.max(0, Math.min(100, Number(win.remaining_pct) || 0));
   const depleted = Boolean(win.depleted) || pct === 0;
   const fillCls = depleted ? 'is-danger' : pct < 25 ? 'is-warn' : '';
-  const resetsLabel = win.resets_at ? `（重置：${esc(win.resets_at)}）` : '';
+  const resetsLabel = win.resets_at ? t('quota.resetsAt', { time: win.resets_at }, locale) : '';
 
   return `
     <div class="quota-row">
       <div class="quota-row-head">
-        <span>${esc(title)}${resetsLabel}</span>
+        <span>${esc(title)}${esc(resetsLabel)}</span>
         <span class="mono quota-pct ${depleted ? 'is-depleted' : ''}">${pct}%</span>
       </div>
       <div class="quota-bar-lg">
@@ -431,22 +446,29 @@ function renderWindowBar(title, win) {
   `;
 }
 
-function renderUsageSection(usageState) {
+function renderUsageSection(usageState, locale = DEFAULT_LOCALE) {
   const loading = Boolean(usageState?.loading);
   const error = usageState?.error || null;
   const data = usageState?.data || null;
   const buckets = Array.isArray(data?.buckets) ? data.buckets : [];
 
   const fetchedLabel = data?.fetched_at
-    ? `刷新于 ${formatShortTime(data.fetched_at)}${data.cached ? ' · 缓存' : ''}`
+    ? t(
+        'quota.fetchedAt',
+        {
+          time: formatShortTime(data.fetched_at),
+          cached: data.cached ? t('quota.cachedTag', {}, locale) : '',
+        },
+        locale,
+      )
     : loading
-      ? '正在查询 agy -p /usage…'
-      : '尚未查询';
+      ? t('quota.usageQuerying', {}, locale)
+      : t('quota.usageNever', {}, locale);
 
   const headHtml = `
     <div class="drawer-section-head">
       <div class="drawer-section-title-col">
-        <h3 class="drawer-section-title">账号实时额度 (agy -p /usage)</h3>
+        <h3 class="drawer-section-title">${esc(t('quota.usageTitle', {}, locale))}</h3>
         <span class="field-hint mono">${esc(fetchedLabel)}</span>
       </div>
       <button
@@ -455,7 +477,7 @@ function renderUsageSection(usageState) {
         type="button"
         ${loading ? 'disabled' : ''}
       >
-        ${ICONS.refresh}<span>${loading ? '刷新中…' : '刷新'}</span>
+        ${ICONS.refresh}<span>${esc(loading ? t('common.refreshing', {}, locale) : t('common.refresh', {}, locale))}</span>
       </button>
     </div>
   `;
@@ -479,11 +501,11 @@ function renderUsageSection(usageState) {
           <span class="error-icon-wrap">${ICONS.alert}</span>
           <div>
             ${error.code ? `<span class="mono error-code-label">${esc(error.code)}</span> ` : ''}
-            <span>${esc(error.message || '查询 agy 额度失败')}</span>
+            <span>${esc(error.message || t('quota.usageErrorFallback', {}, locale))}</span>
           </div>
         </div>
         <button class="btn btn-outline btn-xs" data-action="refresh-quota" type="button">
-          ${ICONS.refresh}<span>重试</span>
+          ${ICONS.refresh}<span>${esc(t('common.retry', {}, locale))}</span>
         </button>
       </div>
     `
@@ -503,12 +525,12 @@ function renderUsageSection(usageState) {
                   <strong class="quota-group-name truncate" title="${esc(bucket.group)}">${esc(bucket.group)}</strong>
                   ${
                     depleted
-                      ? `<span class="status-badge error">${ICONS.alert}<span>5h 已耗尽</span></span>`
-                      : `<span class="status-badge idle">${ICONS.check}<span>可用</span></span>`
+                      ? `<span class="status-badge error">${ICONS.alert}<span>${esc(t('quota.depleted5h', {}, locale))}</span></span>`
+                      : `<span class="status-badge idle">${ICONS.check}<span>${esc(t('quota.available', {}, locale))}</span></span>`
                   }
                 </div>
-                ${renderWindowBar('5 小时窗口', w5)}
-                ${renderWindowBar('周窗口', bucket.window_weekly || null)}
+                ${renderWindowBar(t('quota.window5h', {}, locale), w5, locale)}
+                ${renderWindowBar(t('quota.windowWeekly', {}, locale), bucket.window_weekly || null, locale)}
               </div>
             `;
           })
@@ -518,7 +540,7 @@ function renderUsageSection(usageState) {
   } else if (!error) {
     bucketsHtml = `
       <div class="empty-inline-box">
-        <span>未解析到额度桶，请点击右上角「刷新」重新查询。</span>
+        <span>${esc(t('quota.usageEmpty', {}, locale))}</span>
       </div>
     `;
   }
@@ -533,6 +555,7 @@ function renderUsageSection(usageState) {
 }
 
 function renderModelsSection(state) {
+  const locale = state.locale ?? DEFAULT_LOCALE;
   const modelsState = state.modelsCatalog || {};
   const data = modelsState.data || null;
   const models = Array.isArray(data?.models)
@@ -558,18 +581,18 @@ function renderModelsSection(state) {
   const agent = state.agent || null;
   const agentBusy = !agent || agent.status === 'running' || agent.status === 'closed';
   const busyHint = !agent
-    ? '当前未选中 Agent'
+    ? t('quota.busyNoAgent', {}, locale)
     : agent.status === 'running'
-      ? 'Agent 运行中不可切换模型'
+      ? t('quota.busyRunning', {}, locale)
       : agent.status === 'closed'
-        ? 'Agent 已关闭，需先重新激活'
+        ? t('quota.busyClosed', {}, locale)
         : '';
 
   return `
     <section class="drawer-section">
       <div class="drawer-section-head">
         <div class="drawer-section-title-col">
-          <h3 class="drawer-section-title">可用模型目录 (agy models)</h3>
+          <h3 class="drawer-section-title">${esc(t('quota.modelsTitle', {}, locale))}</h3>
           <span class="field-hint mono">${filtered.length} / ${models.length}</span>
         </div>
         <button
@@ -578,7 +601,7 @@ function renderModelsSection(state) {
           type="button"
           ${modelsState.loading ? 'disabled' : ''}
         >
-          ${ICONS.refresh}<span>刷新模型</span>
+          ${ICONS.refresh}<span>${esc(t('quota.refreshModels', {}, locale))}</span>
         </button>
       </div>
 
@@ -590,8 +613,8 @@ function renderModelsSection(state) {
           data-field-key="quota-model-search"
           type="search"
           value="${esc(query)}"
-          placeholder="按模型 ID 或显示名筛选…"
-          aria-label="筛选可用模型"
+          placeholder="${esc(t('quota.modelsSearchPlaceholder', {}, locale))}"
+          aria-label="${esc(t('quota.modelsSearchAria', {}, locale))}"
         />
       </div>
 
@@ -609,7 +632,7 @@ function renderModelsSection(state) {
         loading
           ? `<div class="stack-col-sm"><div class="skel skel-catalog-row"></div><div class="skel skel-catalog-row"></div></div>`
           : filtered.length === 0
-            ? `<div class="empty-inline-box"><span>${models.length === 0 ? '尚未获取到可用模型列表' : '无匹配的模型'}</span></div>`
+            ? `<div class="empty-inline-box"><span>${esc(models.length === 0 ? t('quota.modelsEmpty', {}, locale) : t('quota.modelsNoMatch', {}, locale))}</span></div>`
             : `
         <div class="list-box">
           ${filtered
@@ -618,16 +641,16 @@ function renderModelsSection(state) {
               const isCurrent = Boolean(agent && agent.model === m.id);
               const switchDisabled = agentBusy || isCurrent;
               const disabledTitle = isCurrent
-                ? '当前 Agent 正在使用该模型'
-                : busyHint || `将当前 Agent 切换至 ${m.id}`;
+                ? t('quota.currentModelTitle', {}, locale)
+                : busyHint || t('quota.switchToModelTitle', { model: m.id }, locale);
 
               return `
                 <div class="list-row ${isCurrent ? 'is-active' : ''}">
                   <div class="list-row-main">
                     <div class="list-row-title-line">
                       <span class="list-row-title mono truncate" title="${esc(m.id)}">${esc(m.id)}</span>
-                      ${isDefault ? `<span class="source-tag catalog-project_agy">默认</span>` : ''}
-                      ${isCurrent ? `<span class="source-tag">当前</span>` : ''}
+                      ${isDefault ? `<span class="source-tag catalog-project_agy">${esc(t('common.default', {}, locale))}</span>` : ''}
+                      ${isCurrent ? `<span class="source-tag">${esc(t('common.current', {}, locale))}</span>` : ''}
                     </div>
                     ${m.label && m.label !== m.id ? `<span class="list-row-sub truncate" title="${esc(m.label)}">${esc(m.label)}</span>` : ''}
                   </div>
@@ -638,7 +661,7 @@ function renderModelsSection(state) {
                     title="${esc(disabledTitle)}"
                     ${switchDisabled ? 'disabled' : ''}
                   >
-                    ${isCurrent ? '已使用' : '切当前 Agent'}
+                    ${esc(isCurrent ? t('quota.inUse', {}, locale) : t('quota.switchCurrentAgent', {}, locale))}
                   </button>
                 </div>
               `;
@@ -652,26 +675,28 @@ function renderModelsSection(state) {
 }
 
 export function renderQuotaDrawerBody(state) {
+  const locale = state.locale ?? DEFAULT_LOCALE;
   return `
-    ${renderRuntimeSection(state.runtime, state.meta)}
-    ${renderProcessesSection(state.runtime, state.meta)}
-    ${renderBatchMcpSection(state.mcpsRuntime, state.mcpPending)}
-    ${renderUsageSection(state.usage)}
+    ${renderRuntimeSection(state.runtime, state.meta, locale)}
+    ${renderProcessesSection(state.runtime, state.meta, locale)}
+    ${renderBatchMcpSection(state.mcpsRuntime, state.mcpPending, locale)}
+    ${renderUsageSection(state.usage, locale)}
     ${renderModelsSection(state)}
   `;
 }
 
 export function renderQuotaDrawerFooter(state) {
+  const locale = state.locale ?? DEFAULT_LOCALE;
   const defaultModel =
     state.modelsCatalog?.data?.default_model || state.meta?.default_model || '—';
   const diskVersion = state.runtime?.data?.disk_version || state.meta?.agy_version || '';
   const verTag = formatVersionTag(diskVersion);
   const summaryText = verTag
-    ? `agy ${verTag} · 默认模型：${defaultModel}`
-    : `默认模型：${defaultModel}`;
+    ? t('quota.footerWithVer', { ver: verTag, model: defaultModel }, locale)
+    : t('quota.footerNoVer', { model: defaultModel }, locale);
   return `
     <span class="field-hint mono truncate" title="${esc(summaryText)}">${esc(summaryText)}</span>
-    <button class="btn btn-outline btn-sm" data-action="close-drawer" type="button">关闭</button>
+    <button class="btn btn-outline btn-sm" data-action="close-drawer" type="button">${esc(t('common.close', {}, locale))}</button>
   `;
 }
 

@@ -72,7 +72,7 @@ claude mcp add --scope project agy-hub -- \
 | **异步派发 + Shell 零 Token 阻塞等待** | `agent(op="send")` 默认非阻塞派发并返回 `turn_id` 与 `wait_command`（`agy-agent wait <agent_id> --turn <turn_id>`），调用方在终端阻塞等待结果，彻底告别消耗 Token 的轮询循环。 |
 | **全局 `system_prompt_mode` 倍率切换** | 通过 `GET/PUT /api/settings` 或控制台顶栏控制**新建会话**模式：默认 **`append`（追加，标准倍率）**走 `agy` 默认 Agent 将提示词叠加在原生提示词之后；可选 **`replace`（替换）**带 `--agent <id>` 整份替换原生提示词。 |
 | **5 文件 MCP 发现与在线热重连** | 自动扫描全局与项目 5 处配置文件，支持按单 Agent 或按名称批量 `start` / `stop` / `reconnect`，重连后立即预热新 `agy acp` 并完整保留 `conversation_id` 对话历史。 |
-| **实时 Web 控制台与运行环境管理** | 实时 SSE 流式渲染思考与工具追踪、可折叠项目→Agent 树、每 Agent 多会话抽屉、6 条斜杠命令（`/new`、`/compact`、`/model`、`/history`、`/usage`、`/help`）、免重开热切模型、沙箱 HTML 预览、5h/Weekly 实时额度与 `agy` 版本/旧进程回收管理。 |
+| **实时双语 Web 控制台（`EN / 中文`）与运行环境管理** | 默认英文界面，顶栏一键切换 `EN / 中文` 并自动持久化；支持实时 SSE 流式渲染思考与工具追踪、可折叠项目→Agent 树、每 Agent 多会话抽屉、6 条斜杠命令（`/new`、`/compact`、`/model`、`/history`、`/usage`、`/help`）、免重开热切模型、沙箱 HTML 预览、5h/Weekly 实时额度与 `agy` 版本/旧进程回收管理。 |
 
 ---
 
@@ -188,6 +188,6 @@ uv run python scripts/gate.py
 
 ## 参与贡献与开源协议
 
-欢迎提交 Issue、文档改进与 Web 控制台英文国际化 PR，详见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+欢迎提交 Issue、文档改进与更多语种国际化 PR，详见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 本项目基于 [MIT License](LICENSE) 开源。

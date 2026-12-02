@@ -5,6 +5,7 @@
  */
 
 import { hasAnyBatchMcpPending } from './drawer_mcps.js';
+import { DEFAULT_LOCALE, t } from './i18n.js';
 import {
   ICONS,
   ORIGIN_META,
@@ -16,22 +17,27 @@ import {
 } from './icons.js';
 import { esc } from './markdown.js';
 
-const ORIGIN_FILTER_OPTIONS = Object.freeze([
-  { id: 'all', label: '全部' },
-  ...Object.entries(ORIGIN_META).map(([id, meta]) => ({ id, label: meta.label })),
-]);
-
 const mountedCtx = new WeakMap();
 
-function getHubPillDisplay(hubStatus, meta) {
+function buildOriginFilterOptions(locale = DEFAULT_LOCALE) {
+  return [
+    { id: 'all', label: t('origin.all', {}, locale) },
+    ...Object.entries(ORIGIN_META).map(([id, meta]) => ({
+      id,
+      label: t(meta.labelKey, {}, locale),
+    })),
+  ];
+}
+
+function getHubPillDisplay(hubStatus, meta, locale = DEFAULT_LOCALE) {
   const endpoint = String(meta?.hub_endpoint || '');
   const portMatch = endpoint.match(/:(\d+)(?:\/|$)/);
-  const label = portMatch ? portMatch[1] : '在线';
+  const label = portMatch ? portMatch[1] : t('rail.hubOnline', {}, locale);
   if (hubStatus === 'error') {
-    return { cls: 'hub-pill is-error mono', text: '断连' };
+    return { cls: 'hub-pill is-error mono', text: t('rail.hubOffline', {}, locale) };
   }
   if (hubStatus === 'connecting' || hubStatus === 'reconnecting') {
-    return { cls: 'hub-pill is-connecting mono', text: '连接中' };
+    return { cls: 'hub-pill is-connecting mono', text: t('rail.hubSyncing', {}, locale) };
   }
   return { cls: 'hub-pill mono', text: label };
 }
@@ -48,6 +54,7 @@ function isProjectCollapsed(collapsedProjectIds, projectId) {
  * entries only for orphan agents whose project record is not yet present.
  */
 function buildProjectEntries(state) {
+  const locale = state.locale ?? DEFAULT_LOCALE;
   const projects = [];
   const byId = new Map();
   const byCwd = new Map();
@@ -58,7 +65,7 @@ function buildProjectEntries(state) {
       typeof item === 'string'
         ? {
             project_id: `cwd:${item}`,
-            name: shortProjectName(item),
+            name: shortProjectName(item, locale),
             cwd: item,
             agent_count: 0,
             running_count: 0,
@@ -66,7 +73,7 @@ function buildProjectEntries(state) {
           }
         : {
             project_id: String(item.project_id || `cwd:${item.cwd || ''}`),
-            name: String(item.name || shortProjectName(item.cwd)),
+            name: String(item.name || shortProjectName(item.cwd, locale)),
             cwd: String(item.cwd || ''),
             agent_count: Number(item.agent_count) || 0,
             running_count: Number(item.running_count) || 0,
@@ -87,7 +94,7 @@ function buildProjectEntries(state) {
     if (byId.has(synthId)) continue;
     const synth = {
       project_id: synthId,
-      name: shortProjectName(cwd),
+      name: shortProjectName(cwd, locale),
       cwd,
       agent_count: 0,
       running_count: 0,
@@ -135,7 +142,7 @@ function extractDroppedPath(dataTransfer) {
   return '';
 }
 
-function mountRailShell(container) {
+function mountRailShell(container, locale = DEFAULT_LOCALE) {
   container.innerHTML = `
     <div class="rail-header">
       <div class="brand-row">
@@ -143,25 +150,50 @@ function mountRailShell(container) {
           <span class="brand-mark">${ICONS.layers}</span>
           <span class="brand-title truncate">Antigravity Hub</span>
         </div>
-        <div class="brand-actions">
-          <span class="hub-pill mono" data-el="hub-pill" title="本地实时状态连接">
+        <div class="brand-status">
+          <span class="hub-pill mono" data-el="hub-pill" title="${esc(t('rail.hubTitle', {}, locale))}">
             <span class="hub-dot" aria-hidden="true"></span>
-            <span data-el="hub-status-text">在线</span>
+            <span data-el="hub-status-text">${esc(t('rail.hubOnline', {}, locale))}</span>
           </span>
-          <select
-            class="prompt-mode-select"
-            data-el="system-prompt-mode"
-            aria-label="系统提示模式"
-            title="全局系统提示模式，仅影响之后新建的会话。追加：保留 agy 原生提示词（标准倍率，改提示下一轮生效）；替换·高倍率：整份替换系统提示词（高倍率扣费，改提示需新建会话生效）。"
-            disabled
+          <button
+            class="btn btn-outline btn-xs rail-locale-btn"
+            data-el="locale-toggle"
+            data-action="toggle-locale"
+            type="button"
+            title="${esc(t('rail.localeToggleTitle', {}, locale))}"
+            aria-label="${esc(t('rail.localeToggleAria', {}, locale))}"
+          >${esc(t('rail.localeToggle', {}, locale))}</button>
+        </div>
+      </div>
+
+      <div class="brand-actions">
+        <select
+          class="prompt-mode-select"
+          data-el="system-prompt-mode"
+          aria-label="${esc(t('rail.promptModeAria', {}, locale))}"
+          title="${esc(t('rail.promptModeTitle', {}, locale))}"
+          disabled
+        >
+          <option value="" disabled hidden>${esc(t('rail.promptModeEmpty', {}, locale))}</option>
+          <option value="append">${esc(t('rail.promptModeAppend', {}, locale))}</option>
+          <option value="replace">${esc(t('rail.promptModeReplace', {}, locale))}</option>
+        </select>
+        <div class="brand-actions-right">
+          <a
+            class="btn btn-ghost btn-xs rail-help-link"
+            data-el="help-link"
+            href="/help"
+            target="_blank"
+            rel="noopener"
+            title="${esc(t('rail.helpTitle', {}, locale))}"
+          >${esc(t('rail.help', {}, locale))}</a>
+          <button
+            class="btn btn-outline btn-xs"
+            data-action="open-presets"
+            type="button"
+            title="${esc(t('rail.presetsTitle', {}, locale))}"
           >
-            <option value="" disabled hidden>提示：—</option>
-            <option value="append">追加</option>
-            <option value="replace">替换·高倍率</option>
-          </select>
-          <a class="btn btn-ghost btn-xs rail-help-link" data-el="help-link" href="/help" target="_blank" rel="noopener">帮助</a>
-          <button class="btn btn-outline btn-xs" data-action="open-presets" type="button" title="角色预设管理">
-            <span>预设</span>
+            <span data-el="presets-btn-label">${esc(t('rail.presets', {}, locale))}</span>
           </button>
         </div>
       </div>
@@ -172,12 +204,12 @@ function mountRailShell(container) {
           class="input-control input-sm"
           data-el="search-input"
           type="search"
-          placeholder="搜索项目、Agent 或模型…"
-          aria-label="搜索项目或 Agent"
+          placeholder="${esc(t('rail.searchPlaceholder', {}, locale))}"
+          aria-label="${esc(t('rail.searchAria', {}, locale))}"
         />
       </div>
 
-      <div class="origin-filter-row" data-el="origin-filters" role="group" aria-label="按来源筛选"></div>
+      <div class="origin-filter-row" data-el="origin-filters" role="group" aria-label="${esc(t('rail.originFilterAria', {}, locale))}"></div>
     </div>
 
     <div class="rail-scroll">
@@ -187,16 +219,16 @@ function mountRailShell(container) {
         data-el="project-dropzone"
         role="button"
         tabindex="0"
-        aria-label="拖入项目目录或点击打开本地目录浏览器"
+        aria-label="${esc(t('rail.dropzoneAria', {}, locale))}"
       >
         <span class="dropzone-left truncate">
           ${ICONS.folderPlus}
-          <span class="truncate">拖入目录或点击添加项目</span>
+          <span class="truncate" data-el="dropzone-label">${esc(t('rail.dropzoneText', {}, locale))}</span>
         </span>
-        <span class="dropzone-tag">+ 添加项目</span>
+        <span class="dropzone-tag" data-el="dropzone-tag">${esc(t('rail.dropzoneTag', {}, locale))}</span>
       </div>
 
-      <div class="mx-tree" data-el="project-tree" role="tree" aria-label="项目与 Agent 目录树"></div>
+      <div class="mx-tree" data-el="project-tree" role="tree" aria-label="${esc(t('rail.treeAria', {}, locale))}"></div>
     </div>
 
     <div class="rail-footer" data-el="rail-footer"></div>
@@ -218,6 +250,10 @@ function mountRailShell(container) {
     const btn = event.target.closest('button');
     if (!btn) return;
 
+    if (btn.dataset.action === 'toggle-locale') {
+      callbacks.onToggleLocale?.();
+      return;
+    }
     if (btn.dataset.action === 'open-presets') {
       callbacks.onOpenPresets?.();
       return;
@@ -369,16 +405,17 @@ function renderProjectTreeHtml(state) {
     return renderLoadingTree();
   }
 
+  const locale = state.locale ?? DEFAULT_LOCALE;
   const allAgents = state.agents || [];
   const projects = buildProjectEntries(state);
 
   if (state.error && projects.length === 0 && allAgents.length === 0) {
     return `
       <div class="rail-empty-note" role="alert">
-        <span>无法加载项目与 Agent 树</span>
-        <span class="field-hint">${esc(state.error.message || '请检查本地守护进程状态')}</span>
+        <span>${esc(t('rail.loadErrorTitle', {}, locale))}</span>
+        <span class="field-hint">${esc(state.error.message || t('rail.loadErrorFallback', {}, locale))}</span>
         <button class="btn btn-outline btn-xs" data-action="reconnect" type="button">
-          ${ICONS.refresh}<span>重试</span>
+          ${ICONS.refresh}<span>${esc(t('common.retry', {}, locale))}</span>
         </button>
       </div>
     `;
@@ -387,7 +424,7 @@ function renderProjectTreeHtml(state) {
   if (projects.length === 0 && allAgents.length === 0) {
     return `
       <div class="rail-empty-note">
-        <span>暂无绑定项目，拖入目录或点击上方「+ 添加项目」开始</span>
+        <span>${esc(t('rail.emptyProjects', {}, locale))}</span>
       </div>
     `;
   }
@@ -438,8 +475,14 @@ function renderProjectTreeHtml(state) {
 
       const trailHtml =
         runningCount > 0
-          ? `<span class="proj-trail"><span class="proj-trail-run mono">${runningCount} 在跑</span></span>`
+          ? `<span class="proj-trail"><span class="proj-trail-run mono">${esc(t('rail.runningCount', { count: runningCount }, locale))}</span></span>`
           : `<span class="proj-trail mono">${totalCount}</span>`;
+
+      const addAgentTitle = t('rail.addAgentTitle', {}, locale);
+      const addAgentAria = t('rail.addAgentAria', {}, locale);
+      const renameTitle = t('rail.renameProjectTitle', {}, locale);
+      const renameAria = t('rail.renameProjectAria', {}, locale);
+      const deleteEmptyLabel = t('rail.deleteEmptyProject', {}, locale);
 
       const opsHtml = proj.synthetic
         ? `
@@ -450,8 +493,8 @@ function renderProjectTreeHtml(state) {
               data-add-agent-project="${esc(proj.project_id)}"
               data-project-cwd="${esc(proj.cwd)}"
               data-project-name="${esc(proj.name)}"
-              title="在此项目新建 Agent"
-              aria-label="在此项目新建 Agent"
+              title="${esc(addAgentTitle)}"
+              aria-label="${esc(addAgentAria)}"
             >${ICONS.plus}</button>
           </div>
         `
@@ -463,15 +506,15 @@ function renderProjectTreeHtml(state) {
               data-add-agent-project="${esc(proj.project_id)}"
               data-project-cwd="${esc(proj.cwd)}"
               data-project-name="${esc(proj.name)}"
-              title="在此项目新建 Agent"
-              aria-label="在此项目新建 Agent"
+              title="${esc(addAgentTitle)}"
+              aria-label="${esc(addAgentAria)}"
             >${ICONS.plus}</button>
             <button
               type="button"
               class="proj-op-btn"
               data-rename-project="${esc(proj.project_id)}"
-              title="重命名项目显示名称"
-              aria-label="重命名项目"
+              title="${esc(renameTitle)}"
+              aria-label="${esc(renameAria)}"
             >${ICONS.edit}</button>
             ${
               totalCount === 0
@@ -479,8 +522,8 @@ function renderProjectTreeHtml(state) {
                     type="button"
                     class="proj-op-btn is-danger"
                     data-delete-project="${esc(proj.project_id)}"
-                    title="删除空项目"
-                    aria-label="删除空项目"
+                    title="${esc(deleteEmptyLabel)}"
+                    aria-label="${esc(deleteEmptyLabel)}"
                   >${ICONS.trash}</button>`
                 : ''
             }
@@ -493,14 +536,14 @@ function renderProjectTreeHtml(state) {
             ${
               filteredAgents.length === 0
                 ? `<div class="tree-children-empty">
-                    <span>${totalCount === 0 ? '暂无 Agent' : '无匹配 Agent'}</span>
+                    <span>${esc(totalCount === 0 ? t('rail.noAgents', {}, locale) : t('rail.noMatchingAgents', {}, locale))}</span>
                     <button
                       type="button"
                       class="tree-empty-add"
                       data-add-agent-project="${esc(proj.project_id)}"
                       data-project-cwd="${esc(proj.cwd)}"
                       data-project-name="${esc(proj.name)}"
-                    >+ 添加</button>
+                    >${esc(t('rail.addShort', {}, locale))}</button>
                   </div>`
                 : filteredAgents
                     .map((agent) => {
@@ -510,7 +553,10 @@ function renderProjectTreeHtml(state) {
                       const initial = String(agent.name || '?').slice(0, 1);
                       const timeText = isRunning
                         ? formatCompactElapsed(agent.elapsed_ms)
-                        : formatCompactRelativeTime(agent.last_activity_at || agent.created_at);
+                        : formatCompactRelativeTime(
+                            agent.last_activity_at || agent.created_at,
+                            locale,
+                          );
 
                       return `
                         <button
@@ -524,7 +570,7 @@ function renderProjectTreeHtml(state) {
                         >
                           <span class="tree-agent-ava" aria-hidden="true">${esc(initial)}</span>
                           <span class="tree-agent-name">${esc(agent.name)}</span>
-                          ${renderCompactOriginTag(agent.created_by)}
+                          ${renderCompactOriginTag(agent.created_by, locale)}
                           <span class="tree-agent-time ${isRunning ? 'is-run' : ''} ${isError ? 'is-err' : ''}">${esc(timeText)}</span>
                         </button>
                       `;
@@ -548,7 +594,7 @@ function renderProjectTreeHtml(state) {
               type="button"
               class="tree-twisty"
               data-toggle-project="${esc(proj.project_id)}"
-              aria-label="${isExpanded ? '收起项目' : '展开项目'}"
+              aria-label="${esc(isExpanded ? t('rail.collapseProject', {}, locale) : t('rail.expandProject', {}, locale))}"
             >${isExpanded ? ICONS.chevronDown : ICONS.chevronRight}</button>
 
             ${
@@ -561,7 +607,7 @@ function renderProjectTreeHtml(state) {
                       data-rename-project-id="${esc(proj.project_id)}"
                       type="text"
                       value="${esc(proj.name)}"
-                      aria-label="编辑项目显示名称"
+                      aria-label="${esc(t('rail.editProjectNameAria', {}, locale))}"
                     />
                   </div>`
                 : `<button
@@ -588,10 +634,10 @@ function renderProjectTreeHtml(state) {
   if (!nodesHtml) {
     return `
       <div class="rail-empty-note">
-        <span>无匹配的项目或 Agent</span>
+        <span>${esc(t('rail.noMatches', {}, locale))}</span>
         ${
           hasFilter
-            ? '<button class="btn btn-ghost btn-xs" data-action="reset-filters" type="button">清空筛选条件</button>'
+            ? `<button class="btn btn-ghost btn-xs" data-action="reset-filters" type="button">${esc(t('rail.resetFilters', {}, locale))}</button>`
             : ''
         }
       </div>
@@ -642,7 +688,7 @@ function resolveRailMcpSignals(state) {
   return { total, reconnecting, hasError };
 }
 
-function resolveRailRuntimeDisplay(state, mcpSignals) {
+function resolveRailRuntimeDisplay(state, mcpSignals, locale = DEFAULT_LOCALE) {
   const runtimeState = state.runtime || null;
   const rt = runtimeState?.data || null;
   const diskVersion = rt?.disk_version || state.meta?.agy_version || '';
@@ -650,9 +696,11 @@ function resolveRailRuntimeDisplay(state, mcpSignals) {
   const verLabel = verTag
     ? `agy ${verTag}`
     : runtimeState?.loading
-      ? 'agy 检测中…'
+      ? t('rail.cliVerChecking', {}, locale)
       : 'agy CLI';
-  const verTitle = verTag ? `磁盘 agy CLI 版本：${verTag}` : '本机 agy CLI 运行环境';
+  const verTitle = verTag
+    ? t('rail.cliVerTitle', { ver: verTag }, locale)
+    : t('rail.cliVerTitleDefault', {}, locale);
 
   const updateStatus = runtimeState?.updating ? 'updating' : rt?.update_status || 'idle';
   const outdatedCount = Number(rt?.outdated_count) || 0;
@@ -668,7 +716,7 @@ function resolveRailRuntimeDisplay(state, mcpSignals) {
       verTitle,
       badgeCls: 'is-updating',
       badgeIcon: '<span class="pulse-dot" aria-hidden="true"></span>',
-      badgeText: '更新中',
+      badgeText: t('rail.cliUpdating', {}, locale),
       triggerCls: '',
     };
   }
@@ -678,7 +726,7 @@ function resolveRailRuntimeDisplay(state, mcpSignals) {
       verTitle,
       badgeCls: 'is-error',
       badgeIcon: ICONS.alert,
-      badgeText: '更新失败',
+      badgeText: t('rail.cliUpdateFailed', {}, locale),
       triggerCls: 'has-error',
     };
   }
@@ -688,7 +736,7 @@ function resolveRailRuntimeDisplay(state, mcpSignals) {
       verTitle,
       badgeCls: 'is-stale',
       badgeIcon: ICONS.alert,
-      badgeText: `${outdatedCount} 旧版`,
+      badgeText: t('rail.cliOutdated', { count: outdatedCount }, locale),
       triggerCls: 'has-alert',
     };
   }
@@ -698,7 +746,7 @@ function resolveRailRuntimeDisplay(state, mcpSignals) {
       verTitle,
       badgeCls: 'is-updating',
       badgeIcon: '<span class="pulse-dot" aria-hidden="true"></span>',
-      badgeText: 'MCP 重连中',
+      badgeText: t('rail.cliMcpSyncing', {}, locale),
       triggerCls: '',
     };
   }
@@ -708,7 +756,7 @@ function resolveRailRuntimeDisplay(state, mcpSignals) {
       verTitle,
       badgeCls: 'is-error',
       badgeIcon: ICONS.alert,
-      badgeText: 'MCP 异常',
+      badgeText: t('rail.cliMcpError', {}, locale),
       triggerCls: 'has-error',
     };
   }
@@ -718,7 +766,7 @@ function resolveRailRuntimeDisplay(state, mcpSignals) {
       verTitle,
       badgeCls: 'is-latest',
       badgeIcon: ICONS.check,
-      badgeText: '已最新',
+      badgeText: t('rail.cliUpToDate', {}, locale),
       triggerCls: '',
     };
   }
@@ -728,7 +776,7 @@ function resolveRailRuntimeDisplay(state, mcpSignals) {
       verTitle,
       badgeCls: '',
       badgeIcon: '',
-      badgeText: '检测中…',
+      badgeText: t('rail.cliChecking', {}, locale),
       triggerCls: '',
     };
   }
@@ -738,7 +786,7 @@ function resolveRailRuntimeDisplay(state, mcpSignals) {
       verTitle,
       badgeCls: '',
       badgeIcon: ICONS.check,
-      badgeText: '就绪',
+      badgeText: t('rail.cliReady', {}, locale),
       triggerCls: '',
     };
   }
@@ -753,19 +801,20 @@ function resolveRailRuntimeDisplay(state, mcpSignals) {
 }
 
 function renderRailFooterHtml(state) {
+  const locale = state.locale ?? DEFAULT_LOCALE;
   const modelsCount =
     state.modelsCatalog?.data?.models?.length ?? state.meta?.models?.length ?? 0;
   const usageData = state.usage?.data || null;
   const buckets = Array.isArray(usageData?.buckets) ? usageData.buckets.slice(0, 2) : [];
   const mcpSignals = resolveRailMcpSignals(state);
-  const runtimeDisplay = resolveRailRuntimeDisplay(state, mcpSignals);
+  const runtimeDisplay = resolveRailRuntimeDisplay(state, mcpSignals, locale);
   const mcpPrefix = mcpSignals.total > 0 ? `${mcpSignals.total} MCP · ` : '';
   const countLabel =
     modelsCount > 0
-      ? `${mcpPrefix}${modelsCount} 模型 ›`
+      ? t('rail.footerCountModels', { mcpPrefix, count: modelsCount }, locale)
       : mcpSignals.total > 0
-        ? `${mcpSignals.total} MCP ›`
-        : '查看 ›';
+        ? t('rail.footerCountMcpOnly', { count: mcpSignals.total }, locale)
+        : t('rail.footerView', {}, locale);
 
   let miniBarsHtml = '';
   if (buckets.length > 0) {
@@ -794,11 +843,11 @@ function renderRailFooterHtml(state) {
       </div>
     `;
   } else if (state.usage?.loading) {
-    miniBarsHtml = `<div class="quota-mini-hint">正在读取 agy 额度…</div>`;
+    miniBarsHtml = `<div class="quota-mini-hint">${esc(t('rail.usageLoading', {}, locale))}</div>`;
   } else if (state.usage?.error) {
-    miniBarsHtml = `<div class="quota-mini-hint is-err truncate">${esc(state.usage.error.message || '额度查询失败')}</div>`;
+    miniBarsHtml = `<div class="quota-mini-hint is-err truncate">${esc(state.usage.error.message || t('rail.usageErrorFallback', {}, locale))}</div>`;
   } else {
-    miniBarsHtml = `<div class="quota-mini-hint">点击查看运行环境、实时额度与模型</div>`;
+    miniBarsHtml = `<div class="quota-mini-hint">${esc(t('rail.usageHint', {}, locale))}</div>`;
   }
 
   return `
@@ -807,12 +856,12 @@ function renderRailFooterHtml(state) {
       class="quota-trigger ${runtimeDisplay.triggerCls}"
       data-action="open-quota"
       type="button"
-      aria-label="打开运行环境与额度抽屉"
+      aria-label="${esc(t('rail.openQuotaAria', {}, locale))}"
     >
       <div class="quota-trigger-top">
         <span class="quota-trigger-title truncate">
           ${ICONS.barChart}
-          <span class="truncate">运行环境与额度</span>
+          <span class="truncate">${esc(t('rail.runtimeQuotaTitle', {}, locale))}</span>
         </span>
         <span class="quota-trigger-count mono">${esc(countLabel)}</span>
       </div>
@@ -833,9 +882,9 @@ function renderRailFooterHtml(state) {
       state.hubStatus === 'error'
         ? `
       <div class="rail-reconnect-row">
-        <span class="field-hint truncate">实时事件流已断开</span>
+        <span class="field-hint truncate">${esc(t('rail.streamDisconnected', {}, locale))}</span>
         <button class="btn btn-outline btn-xs" data-action="reconnect" type="button">
-          ${ICONS.refresh}<span>重连</span>
+          ${ICONS.refresh}<span>${esc(t('rail.reconnect', {}, locale))}</span>
         </button>
       </div>
     `
@@ -844,11 +893,110 @@ function renderRailFooterHtml(state) {
   `;
 }
 
+function patchRailShellLabels(container, locale = DEFAULT_LOCALE) {
+  const hubPill = container.querySelector('[data-el="hub-pill"]');
+  if (hubPill) {
+    const hubTitle = t('rail.hubTitle', {}, locale);
+    if (hubPill.title !== hubTitle) hubPill.title = hubTitle;
+  }
+
+  const localeBtn = container.querySelector('[data-el="locale-toggle"]');
+  if (localeBtn) {
+    const text = t('rail.localeToggle', {}, locale);
+    const title = t('rail.localeToggleTitle', {}, locale);
+    const aria = t('rail.localeToggleAria', {}, locale);
+    if (localeBtn.textContent !== text) localeBtn.textContent = text;
+    if (localeBtn.title !== title) localeBtn.title = title;
+    if (localeBtn.getAttribute('aria-label') !== aria) localeBtn.setAttribute('aria-label', aria);
+  }
+
+  const promptModeSelect = container.querySelector('[data-el="system-prompt-mode"]');
+  if (promptModeSelect) {
+    const aria = t('rail.promptModeAria', {}, locale);
+    const title = t('rail.promptModeTitle', {}, locale);
+    if (promptModeSelect.getAttribute('aria-label') !== aria) {
+      promptModeSelect.setAttribute('aria-label', aria);
+    }
+    if (promptModeSelect.title !== title) promptModeSelect.title = title;
+    const optEmpty = promptModeSelect.querySelector('option[value=""]');
+    const optAppend = promptModeSelect.querySelector('option[value="append"]');
+    const optReplace = promptModeSelect.querySelector('option[value="replace"]');
+    if (optEmpty) {
+      const lbl = t('rail.promptModeEmpty', {}, locale);
+      if (optEmpty.textContent !== lbl) optEmpty.textContent = lbl;
+    }
+    if (optAppend) {
+      const lbl = t('rail.promptModeAppend', {}, locale);
+      if (optAppend.textContent !== lbl) optAppend.textContent = lbl;
+    }
+    if (optReplace) {
+      const lbl = t('rail.promptModeReplace', {}, locale);
+      if (optReplace.textContent !== lbl) optReplace.textContent = lbl;
+    }
+  }
+
+  const helpLink = container.querySelector('[data-el="help-link"]');
+  if (helpLink) {
+    const text = t('rail.help', {}, locale);
+    const title = t('rail.helpTitle', {}, locale);
+    if (helpLink.textContent !== text) helpLink.textContent = text;
+    if (helpLink.title !== title) helpLink.title = title;
+  }
+
+  const presetsBtn = container.querySelector('[data-action="open-presets"]');
+  if (presetsBtn) {
+    const title = t('rail.presetsTitle', {}, locale);
+    if (presetsBtn.title !== title) presetsBtn.title = title;
+    const presetsLabel = presetsBtn.querySelector('[data-el="presets-btn-label"]') || presetsBtn.querySelector('span');
+    if (presetsLabel) {
+      const text = t('rail.presets', {}, locale);
+      if (presetsLabel.textContent !== text) presetsLabel.textContent = text;
+    }
+  }
+
+  const searchInput = container.querySelector('[data-el="search-input"]');
+  if (searchInput) {
+    const placeholder = t('rail.searchPlaceholder', {}, locale);
+    const aria = t('rail.searchAria', {}, locale);
+    if (searchInput.placeholder !== placeholder) searchInput.placeholder = placeholder;
+    if (searchInput.getAttribute('aria-label') !== aria) searchInput.setAttribute('aria-label', aria);
+  }
+
+  const originWrap = container.querySelector('[data-el="origin-filters"]');
+  if (originWrap) {
+    const aria = t('rail.originFilterAria', {}, locale);
+    if (originWrap.getAttribute('aria-label') !== aria) originWrap.setAttribute('aria-label', aria);
+  }
+
+  const dropzone = container.querySelector('[data-el="project-dropzone"]');
+  if (dropzone) {
+    const aria = t('rail.dropzoneAria', {}, locale);
+    if (dropzone.getAttribute('aria-label') !== aria) dropzone.setAttribute('aria-label', aria);
+    const dropLabel = dropzone.querySelector('[data-el="dropzone-label"]');
+    if (dropLabel) {
+      const text = t('rail.dropzoneText', {}, locale);
+      if (dropLabel.textContent !== text) dropLabel.textContent = text;
+    }
+    const dropTag = dropzone.querySelector('[data-el="dropzone-tag"]');
+    if (dropTag) {
+      const text = t('rail.dropzoneTag', {}, locale);
+      if (dropTag.textContent !== text) dropTag.textContent = text;
+    }
+  }
+
+  const treeEl = container.querySelector('[data-el="project-tree"]');
+  if (treeEl) {
+    const aria = t('rail.treeAria', {}, locale);
+    if (treeEl.getAttribute('aria-label') !== aria) treeEl.setAttribute('aria-label', aria);
+  }
+}
+
 export function renderRail(container, state, callbacks = {}) {
   if (!container) return;
+  const locale = state.locale ?? DEFAULT_LOCALE;
 
   if (!mountedCtx.has(container)) {
-    mountRailShell(container);
+    mountRailShell(container, locale);
   }
   const prevFooterHtml = mountedCtx.get(container)?.footerHtml ?? null;
   const nextCtx = { state, callbacks, footerHtml: prevFooterHtml };
@@ -856,8 +1004,11 @@ export function renderRail(container, state, callbacks = {}) {
 
   container.classList.toggle('mobile-open', Boolean(state.mobileOpen));
 
+  // Patch all static shell labels in-place (preserves search-input focus & IME)
+  patchRailShellLabels(container, locale);
+
   // Hub status pill
-  const hubInfo = getHubPillDisplay(state.hubStatus, state.meta);
+  const hubInfo = getHubPillDisplay(state.hubStatus, state.meta, locale);
   const hubPill = container.querySelector('[data-el="hub-pill"]');
   const hubText = container.querySelector('[data-el="hub-status-text"]');
   if (hubPill) hubPill.className = hubInfo.cls;
@@ -886,8 +1037,10 @@ export function renderRail(container, state, callbacks = {}) {
   const originWrap = container.querySelector('[data-el="origin-filters"]');
   if (originWrap) {
     const activeOrigin = state.filters?.origin || 'all';
-    originWrap.innerHTML = ORIGIN_FILTER_OPTIONS.map(
-      (opt) => `
+    const originOptions = buildOriginFilterOptions(locale);
+    originWrap.innerHTML = originOptions
+      .map(
+        (opt) => `
         <button
           class="filter-pill ${activeOrigin === opt.id ? 'active' : ''}"
           data-origin-filter="${esc(opt.id)}"
@@ -895,7 +1048,8 @@ export function renderRail(container, state, callbacks = {}) {
           type="button"
         >${esc(opt.label)}</button>
       `,
-    ).join('');
+      )
+      .join('');
   }
 
   // Collapsible MYAI Project -> Agent tree

@@ -11,18 +11,29 @@
  * Zero network, zero EventSource, zero localStorage, zero biz imports.
  */
 
+import { DEFAULT_LOCALE, t } from './i18n.js';
 import { ICONS } from './icons.js';
 import { esc } from './markdown.js';
 
 export const SLASH_FIRST_TOKEN_RE = /^\/[a-zA-Z]*$/;
 
 export const SLASH_COMMANDS = Object.freeze([
-  Object.freeze({ name: '/new', arg: '[标题]', desc: '开启新对话', mutating: true }),
-  Object.freeze({ name: '/compact', arg: '[侧重点]', desc: '压缩当前会话上下文', mutating: true }),
-  Object.freeze({ name: '/model', arg: '[关键词]', desc: '快速切换模型', mutating: true }),
-  Object.freeze({ name: '/history', arg: '', desc: '打开历史对话抽屉', mutating: false }),
-  Object.freeze({ name: '/usage', arg: '', desc: '查看运行环境与额度', mutating: false }),
-  Object.freeze({ name: '/help', arg: '', desc: '显示斜杠命令速查', mutating: false }),
+  Object.freeze({ name: '/new', argKey: 'slash.newArg', descKey: 'slash.newDesc', mutating: true }),
+  Object.freeze({
+    name: '/compact',
+    argKey: 'slash.compactArg',
+    descKey: 'slash.compactDesc',
+    mutating: true,
+  }),
+  Object.freeze({
+    name: '/model',
+    argKey: 'slash.modelArg',
+    descKey: 'slash.modelDesc',
+    mutating: true,
+  }),
+  Object.freeze({ name: '/history', argKey: '', descKey: 'slash.historyDesc', mutating: false }),
+  Object.freeze({ name: '/usage', argKey: '', descKey: 'slash.usageDesc', mutating: false }),
+  Object.freeze({ name: '/help', argKey: '', descKey: 'slash.helpDesc', mutating: false }),
 ]);
 
 const STANDARD_EFFORT_ORDER = Object.freeze({
@@ -86,7 +97,7 @@ export function resolveAvailableModels(agent, state) {
   return raw;
 }
 
-function parseModelFamilyAndEffort(model) {
+function parseModelFamilyAndEffort(model, locale = DEFAULT_LOCALE) {
   const id = String(model?.id || '').trim();
   const label = String(model?.label || id).trim();
   const parenMatch = label.match(/^(.+?)\s*\(([^)]+)\)\s*$/);
@@ -120,19 +131,19 @@ function parseModelFamilyAndEffort(model) {
   return {
     family: label || id,
     effortRaw: id,
-    effortShort: '默认',
+    effortShort: t('common.default', {}, locale),
     sortOrder: 100,
   };
 }
 
-export function groupModelsByFamily(models, defaultModel = '') {
+export function groupModelsByFamily(models, defaultModel = '', locale = DEFAULT_LOCALE) {
   const groups = [];
   const byFamily = new Map();
 
   for (let idx = 0; idx < (models || []).length; idx += 1) {
     const item = models[idx];
     if (!item || !item.id) continue;
-    const parsed = parseModelFamilyAndEffort(item);
+    const parsed = parseModelFamilyAndEffort(item, locale);
     const isDefault = Boolean(item.is_default) || Boolean(defaultModel && item.id === defaultModel);
     let grp = byFamily.get(parsed.family);
     if (!grp) {
@@ -176,12 +187,12 @@ function matchesModelQuery(entry, queryLower) {
   );
 }
 
-function renderModelNoticeHtml(agent, switchingModel) {
+function renderModelNoticeHtml(agent, switchingModel, locale = DEFAULT_LOCALE) {
   if (agent?.status === 'running') {
     return `
       <div class="popover-notice-bar" role="status">
         <span class="pulse-dot" aria-hidden="true"></span>
-        <span>Agent 运行中，停止后方可热切模型</span>
+        <span>${esc(t('popover.modelLockedRunning', {}, locale))}</span>
       </div>
     `;
   }
@@ -189,7 +200,7 @@ function renderModelNoticeHtml(agent, switchingModel) {
     return `
       <div class="popover-notice-bar is-closed" role="status">
         ${ICONS.power}
-        <span>Agent 已关闭，请先重新激活后再切换模型</span>
+        <span>${esc(t('popover.modelLockedClosed', {}, locale))}</span>
       </div>
     `;
   }
@@ -197,14 +208,14 @@ function renderModelNoticeHtml(agent, switchingModel) {
     return `
       <div class="popover-notice-bar" role="status">
         <span class="pulse-dot" aria-hidden="true"></span>
-        <span>正在热切换模型，请稍候…</span>
+        <span>${esc(t('popover.modelSwitching', {}, locale))}</span>
       </div>
     `;
   }
   return '';
 }
 
-function renderModelPopoverBodyHtml(agent, state) {
+function renderModelPopoverBodyHtml(agent, state, locale = state?.locale ?? DEFAULT_LOCALE) {
   const modelsCatalog = state?.modelsCatalog || {};
   const catalogData = modelsCatalog.data || null;
   const models = resolveAvailableModels(agent, state);
@@ -241,7 +252,7 @@ function renderModelPopoverBodyHtml(agent, state) {
           </div>
         </div>
         <button class="btn btn-outline btn-xs" data-action="refresh-models-popover" type="button">
-          ${ICONS.refresh}<span>重试</span>
+          ${ICONS.refresh}<span>${esc(t('common.retry', {}, locale))}</span>
         </button>
       </div>
     `
@@ -253,7 +264,7 @@ function renderModelPopoverBodyHtml(agent, state) {
     .map((id) => {
       const m = modelById.get(id);
       if (!m) return null;
-      const parsed = parseModelFamilyAndEffort(m);
+      const parsed = parseModelFamilyAndEffort(m, locale);
       return {
         id: m.id,
         label: m.label || m.id,
@@ -268,7 +279,7 @@ function renderModelPopoverBodyHtml(agent, state) {
       ? `
       <div class="popover-section">
         <div class="popover-section-label">
-          <span>最近使用</span>
+          <span>${esc(t('popover.recentTitle', {}, locale))}</span>
           <span class="mono">${recentItems.length}</span>
         </div>
         <div class="recent-model-row">
@@ -294,7 +305,7 @@ function renderModelPopoverBodyHtml(agent, state) {
     `
       : '';
 
-  const allGroups = groupModelsByFamily(models, defaultModel);
+  const allGroups = groupModelsByFamily(models, defaultModel, locale);
   const filteredGroups = allGroups
     .map((grp) => {
       const familyMatch = queryLower && grp.family.toLowerCase().includes(queryLower);
@@ -311,19 +322,19 @@ function renderModelPopoverBodyHtml(agent, state) {
     filteredGroups.length === 0
       ? `
       <div class="empty-inline-box">
-        <span>${models.length === 0 ? '尚未获取到可用模型列表' : `未找到匹配「${esc(query)}」的模型`}</span>
+        <span>${esc(models.length === 0 ? t('popover.emptyNoModels', {}, locale) : t('popover.emptyNoMatch', { query }, locale))}</span>
         ${
           query
-            ? '<button class="btn btn-outline btn-xs" data-action="clear-model-search" type="button">清空搜索</button>'
-            : '<button class="btn btn-outline btn-xs" data-action="refresh-models-popover" type="button">刷新模型目录</button>'
+            ? `<button class="btn btn-outline btn-xs" data-action="clear-model-search" type="button">${esc(t('popover.clearSearch', {}, locale))}</button>`
+            : `<button class="btn btn-outline btn-xs" data-action="refresh-models-popover" type="button">${esc(t('popover.refreshCatalog', {}, locale))}</button>`
         }
       </div>
     `
       : `
       <div class="popover-section">
         <div class="popover-section-label">
-          <span>按系列与档位选择</span>
-          <span class="mono">${totalMatches} 项</span>
+          <span>${esc(t('popover.familiesTitle', {}, locale))}</span>
+          <span class="mono">${esc(t('popover.familiesCount', { count: totalMatches }, locale))}</span>
         </div>
         <div class="model-family-list">
           ${filteredGroups
@@ -333,7 +344,7 @@ function renderModelPopoverBodyHtml(agent, state) {
                 <div class="model-family-row ${isActiveFamily ? 'is-active-family' : ''}">
                   <div class="model-family-meta">
                     <span class="model-family-name truncate" title="${esc(grp.family)}">${esc(grp.family)}</span>
-                    ${grp.hasDefault ? '<span class="mini-tag is-default">默认</span>' : ''}
+                    ${grp.hasDefault ? `<span class="mini-tag is-default">${esc(t('common.default', {}, locale))}</span>` : ''}
                   </div>
                   <div class="effort-chip-group">
                     ${grp.variants
@@ -365,13 +376,16 @@ function renderModelPopoverBodyHtml(agent, state) {
   return `${errorBannerHtml}${recentHtml}${familiesHtml}`;
 }
 
-function renderSlashPopoverHtml(agent, state) {
+function renderSlashPopoverHtml(agent, state, locale = state?.locale ?? DEFAULT_LOCALE) {
   const draft = String(state?.composer?.draft || '');
   const list = filterSlashCommands(draft);
   const rawIdx = Number(state?.popover?.slashSelectedIdx) || 0;
   const selectedIdx = list.length > 0 ? Math.max(0, Math.min(rawIdx, list.length - 1)) : 0;
   const isLocked = !agent || agent.status === 'running' || agent.status === 'closed';
-  const lockText = agent?.status === 'running' ? '运行中禁用' : '已关闭禁用';
+  const lockText =
+    agent?.status === 'running'
+      ? t('popover.slashLockedRunning', {}, locale)
+      : t('popover.slashLockedClosed', {}, locale);
   const typedToken = draft.trim().split(/\s+/)[0] || '/';
 
   const rowsHtml =
@@ -379,17 +393,19 @@ function renderSlashPopoverHtml(agent, state) {
       ? `
       <div class="slash-empty-wrap">
         <div class="empty-inline-box">
-          <span>未匹配到斜杠命令「${esc(typedToken)}」</span>
-          <button class="btn btn-outline btn-xs" data-run-slash="/help" type="button">查看 /help 速查</button>
+          <span>${esc(t('popover.slashNoMatch', { token: typedToken }, locale))}</span>
+          <button class="btn btn-outline btn-xs" data-run-slash="/help" type="button">${esc(t('popover.viewHelp', {}, locale))}</button>
         </div>
       </div>
     `
       : `
-      <div class="slash-list" role="listbox" aria-label="斜杠命令列表">
+      <div class="slash-list" role="listbox" aria-label="${esc(t('popover.slashListAria', {}, locale))}">
         ${list
           .map((cmd, idx) => {
             const selected = idx === selectedIdx;
             const disabled = isLocked && cmd.mutating;
+            const argLabel = cmd.argKey ? t(cmd.argKey, {}, locale) : '';
+            const descLabel = t(cmd.descKey, {}, locale);
             return `
               <button
                 class="slash-item ${selected ? 'is-selected' : ''}"
@@ -401,8 +417,8 @@ function renderSlashPopoverHtml(agent, state) {
               >
                 <span class="slash-item-left truncate">
                   <span class="slash-cmd-name mono">${esc(cmd.name)}</span>
-                  ${cmd.arg ? `<span class="slash-cmd-arg mono">${esc(cmd.arg)}</span>` : ''}
-                  <span class="slash-cmd-desc truncate">${esc(cmd.desc)}</span>
+                  ${argLabel ? `<span class="slash-cmd-arg mono">${esc(argLabel)}</span>` : ''}
+                  <span class="slash-cmd-desc truncate">${esc(descLabel)}</span>
                 </span>
                 <span class="slash-item-right">
                   ${disabled ? `<span class="mini-tag">${esc(lockText)}</span>` : selected ? '<span class="kbd">Enter</span>' : ''}
@@ -415,61 +431,63 @@ function renderSlashPopoverHtml(agent, state) {
     `;
 
   return `
-    <div class="composer-popover slash-popover" data-el="slash-popover" role="region" aria-label="斜杠命令自动补全">
+    <div class="composer-popover slash-popover" data-el="slash-popover" role="region" aria-label="${esc(t('popover.slashRegionAria', {}, locale))}">
       ${rowsHtml}
       <div class="popover-footer">
-        <span><span class="kbd">↑</span> <span class="kbd">↓</span> 选择 · <span class="kbd">Tab</span> 补全 · <span class="kbd">Enter</span> 执行 · <span class="kbd">Esc</span> 关闭</span>
+        <span><span class="kbd">↑</span> <span class="kbd">↓</span> ${esc(t('popover.kbdSelect', {}, locale))} · <span class="kbd">Tab</span> ${esc(t('popover.kbdComplete', {}, locale))} · <span class="kbd">Enter</span> ${esc(t('popover.kbdRun', {}, locale))} · <span class="kbd">Esc</span> ${esc(t('popover.kbdClose', {}, locale))}</span>
         <span class="mono">${list.length} / ${SLASH_COMMANDS.length}</span>
       </div>
     </div>
   `;
 }
 
-function renderHelpPopoverHtml() {
+function renderHelpPopoverHtml(locale = DEFAULT_LOCALE) {
   return `
-    <div class="composer-popover help-popover" data-el="help-popover" role="dialog" aria-label="斜杠命令速查">
+    <div class="composer-popover help-popover" data-el="help-popover" role="dialog" aria-label="${esc(t('popover.helpAria', {}, locale))}">
       <div class="help-head">
         <span class="help-head-title">
           ${ICONS.book}
-          <span>斜杠命令速查</span>
-          <span class="mini-tag">${SLASH_COMMANDS.length} 项核心命令</span>
+          <span>${esc(t('popover.helpTitle', {}, locale))}</span>
+          <span class="mini-tag">${esc(t('popover.helpCountTag', { count: SLASH_COMMANDS.length }, locale))}</span>
         </span>
-        <button class="icon-btn" data-action="close-popover" type="button" aria-label="关闭速查">
+        <button class="icon-btn" data-action="close-popover" type="button" aria-label="${esc(t('popover.closeHelpAria', {}, locale))}">
           ${ICONS.close}
         </button>
       </div>
       <div class="help-rows">
-        ${SLASH_COMMANDS.map(
-          (cmd) => `
+        ${SLASH_COMMANDS.map((cmd) => {
+          const argLabel = cmd.argKey ? t(cmd.argKey, {}, locale) : '';
+          const descLabel = t(cmd.descKey, {}, locale);
+          return `
             <div class="help-row">
               <div class="help-row-main">
                 <span class="help-cmd-col mono">
                   <strong class="slash-cmd-name">${esc(cmd.name)}</strong>
-                  ${cmd.arg ? `<span class="slash-cmd-arg">${esc(cmd.arg)}</span>` : ''}
+                  ${argLabel ? `<span class="slash-cmd-arg">${esc(argLabel)}</span>` : ''}
                 </span>
-                <span class="slash-cmd-desc">${esc(cmd.desc)}</span>
+                <span class="slash-cmd-desc">${esc(descLabel)}</span>
               </div>
               <button
                 class="btn btn-outline btn-xs"
                 data-insert-slash="${esc(cmd.name)}"
                 type="button"
-              >填入</button>
+              >${esc(t('popover.insertSlash', {}, locale))}</button>
             </div>
-          `,
-        ).join('')}
+          `;
+        }).join('')}
       </div>
       <div class="popover-footer">
-        <span>本速查卡不修改对话流，按 <span class="kbd">Esc</span> 或右上角按钮即可收起</span>
+        <span>${esc(t('popover.helpFooterBefore', {}, locale))}<span class="kbd">Esc</span>${esc(t('popover.helpFooterAfter', {}, locale))}</span>
         <span class="mono">/help</span>
       </div>
     </div>
   `;
 }
 
-function mountModelPopoverShell(anchorEl) {
+function mountModelPopoverShell(anchorEl, locale = DEFAULT_LOCALE) {
   anchorEl.dataset.mountedPopover = 'model';
   anchorEl.innerHTML = `
-    <div class="composer-popover model-popover" data-el="model-popover" role="dialog" aria-label="快速切换模型">
+    <div class="composer-popover model-popover" data-el="model-popover" role="dialog" aria-label="${esc(t('popover.modelAria', {}, locale))}">
       <div class="popover-search-head">
         <div class="search-box">
           ${ICONS.search}
@@ -478,8 +496,8 @@ function mountModelPopoverShell(anchorEl) {
             class="input-control input-sm"
             data-el="model-search-input"
             type="search"
-            placeholder="搜索模型 ID、系列或档位（如 opus / xhigh / flash）…"
-            aria-label="搜索模型"
+            placeholder="${esc(t('popover.modelSearchPlaceholder', {}, locale))}"
+            aria-label="${esc(t('popover.modelSearchAria', {}, locale))}"
           />
         </div>
         <button
@@ -487,10 +505,16 @@ function mountModelPopoverShell(anchorEl) {
           data-action="refresh-models-popover"
           data-el="model-popover-refresh"
           type="button"
-          title="刷新可用模型目录"
-          aria-label="刷新模型目录"
+          title="${esc(t('popover.refreshCatalogTitle', {}, locale))}"
+          aria-label="${esc(t('popover.refreshCatalogAria', {}, locale))}"
         >${ICONS.refresh}</button>
-        <button class="icon-btn" data-action="close-popover" type="button" aria-label="关闭模型选择">
+        <button
+          class="icon-btn"
+          data-action="close-popover"
+          data-el="model-popover-close"
+          type="button"
+          aria-label="${esc(t('popover.closeModelAria', {}, locale))}"
+        >
           ${ICONS.close}
         </button>
       </div>
@@ -501,6 +525,33 @@ function mountModelPopoverShell(anchorEl) {
   `;
 }
 
+function patchModelPopoverShellLabels(anchorEl, locale = DEFAULT_LOCALE) {
+  const dialog = anchorEl.querySelector('[data-el="model-popover"]');
+  if (dialog) {
+    const aria = t('popover.modelAria', {}, locale);
+    if (dialog.getAttribute('aria-label') !== aria) dialog.setAttribute('aria-label', aria);
+  }
+  const searchInput = anchorEl.querySelector('[data-el="model-search-input"]');
+  if (searchInput) {
+    const placeholder = t('popover.modelSearchPlaceholder', {}, locale);
+    const aria = t('popover.modelSearchAria', {}, locale);
+    if (searchInput.placeholder !== placeholder) searchInput.placeholder = placeholder;
+    if (searchInput.getAttribute('aria-label') !== aria) searchInput.setAttribute('aria-label', aria);
+  }
+  const refreshBtn = anchorEl.querySelector('[data-el="model-popover-refresh"]');
+  if (refreshBtn) {
+    const title = t('popover.refreshCatalogTitle', {}, locale);
+    const aria = t('popover.refreshCatalogAria', {}, locale);
+    if (refreshBtn.title !== title) refreshBtn.title = title;
+    if (refreshBtn.getAttribute('aria-label') !== aria) refreshBtn.setAttribute('aria-label', aria);
+  }
+  const closeBtn = anchorEl.querySelector('[data-el="model-popover-close"]');
+  if (closeBtn) {
+    const aria = t('popover.closeModelAria', {}, locale);
+    if (closeBtn.getAttribute('aria-label') !== aria) closeBtn.setAttribute('aria-label', aria);
+  }
+}
+
 /**
  * Render or incrementally update the anchored composer popover.
  * Keeps #modelSearchInput persistently mounted to preserve focus and IME composition.
@@ -508,6 +559,7 @@ function mountModelPopoverShell(anchorEl) {
 export function renderComposerPopover(anchorEl, state) {
   if (!anchorEl) return;
   const popoverType = state?.popover?.type || null;
+  const locale = state?.locale ?? DEFAULT_LOCALE;
 
   if (!popoverType) {
     if (anchorEl.dataset.mountedPopover) {
@@ -524,7 +576,9 @@ export function renderComposerPopover(anchorEl, state) {
     const newlyMounted = anchorEl.dataset.mountedPopover !== 'model';
     if (newlyMounted) {
       delete anchorEl.dataset.lastHtml;
-      mountModelPopoverShell(anchorEl);
+      mountModelPopoverShell(anchorEl, locale);
+    } else {
+      patchModelPopoverShellLabels(anchorEl, locale);
     }
 
     const searchInput = anchorEl.querySelector('[data-el="model-search-input"]');
@@ -550,7 +604,11 @@ export function renderComposerPopover(anchorEl, state) {
 
     const noticeEl = anchorEl.querySelector('[data-region="model-popover-notice"]');
     if (noticeEl) {
-      const noticeHtml = renderModelNoticeHtml(agent, Boolean(state?.composer?.switchingModel));
+      const noticeHtml = renderModelNoticeHtml(
+        agent,
+        Boolean(state?.composer?.switchingModel),
+        locale,
+      );
       if (noticeEl.dataset.lastHtml !== noticeHtml) {
         noticeEl.innerHTML = noticeHtml;
         noticeEl.dataset.lastHtml = noticeHtml;
@@ -559,7 +617,7 @@ export function renderComposerPopover(anchorEl, state) {
 
     const bodyEl = anchorEl.querySelector('[data-region="model-popover-body"]');
     if (bodyEl) {
-      const bodyHtml = renderModelPopoverBodyHtml(agent, state);
+      const bodyHtml = renderModelPopoverBodyHtml(agent, state, locale);
       if (bodyEl.dataset.lastHtml !== bodyHtml) {
         bodyEl.innerHTML = bodyHtml;
         bodyEl.dataset.lastHtml = bodyHtml;
@@ -569,7 +627,7 @@ export function renderComposerPopover(anchorEl, state) {
     const footerEl = anchorEl.querySelector('[data-region="model-popover-footer"]');
     if (footerEl) {
       const footerHtml = `
-        <span class="truncate">热切换仅作用于后续轮次，不重传历史消息</span>
+        <span class="truncate">${esc(t('popover.modelFooterHint', {}, locale))}</span>
         <span class="mono truncate" title="${esc(agent?.model || '')}">${esc(agent?.model || '—')}</span>
       `;
       if (footerEl.dataset.lastHtml !== footerHtml) {
@@ -583,7 +641,7 @@ export function renderComposerPopover(anchorEl, state) {
   if (popoverType === 'slash') {
     const typeChanged = anchorEl.dataset.mountedPopover !== 'slash';
     anchorEl.dataset.mountedPopover = 'slash';
-    const nextHtml = renderSlashPopoverHtml(agent, state);
+    const nextHtml = renderSlashPopoverHtml(agent, state, locale);
     if (typeChanged || anchorEl.dataset.lastHtml !== nextHtml) {
       anchorEl.innerHTML = nextHtml;
       anchorEl.dataset.lastHtml = nextHtml;
@@ -594,7 +652,7 @@ export function renderComposerPopover(anchorEl, state) {
   if (popoverType === 'help') {
     const typeChanged = anchorEl.dataset.mountedPopover !== 'help';
     anchorEl.dataset.mountedPopover = 'help';
-    const nextHtml = renderHelpPopoverHtml();
+    const nextHtml = renderHelpPopoverHtml(locale);
     if (typeChanged || anchorEl.dataset.lastHtml !== nextHtml) {
       anchorEl.innerHTML = nextHtml;
       anchorEl.dataset.lastHtml = nextHtml;

@@ -12,6 +12,7 @@ import {
   renderComposerPopover,
 } from './composer_popovers.js';
 import { resolveAgentMcpsEntry, resolveSingleMcpPending } from './drawer_mcps.js';
+import { DEFAULT_LOCALE, t } from './i18n.js';
 import {
   ICONS,
   formatCompactTokens,
@@ -73,7 +74,7 @@ function syncRegionHtml(el, nextHtml) {
   el.dataset.lastHtml = nextHtml;
 }
 
-function resolveProjectForAgent(agent, projects) {
+function resolveProjectForAgent(agent, projects, locale = DEFAULT_LOCALE) {
   if (!agent) return null;
   for (const item of projects || []) {
     if (!item || typeof item === 'string') continue;
@@ -86,7 +87,7 @@ function resolveProjectForAgent(agent, projects) {
   }
   return {
     project_id: agent.project_id || `cwd:${agent.cwd || ''}`,
-    name: shortProjectName(agent.cwd),
+    name: shortProjectName(agent.cwd, locale),
     cwd: agent.cwd || '',
   };
 }
@@ -271,7 +272,10 @@ function bindWorkspaceEvents(container) {
       return;
     }
     if (btn.dataset.copyText !== undefined) {
-      callbacks.onCopyText?.(btn.dataset.copyText, btn.dataset.copyLabel || '命令');
+      callbacks.onCopyText?.(
+        btn.dataset.copyText,
+        btn.dataset.copyLabel || t('common.copyCommand', {}, state.locale ?? DEFAULT_LOCALE),
+      );
       return;
     }
     if (btn.dataset.toggleThinking) {
@@ -543,26 +547,26 @@ function renderLoadingWorkspace() {
   `;
 }
 
-function renderEmptyWorkspace() {
+function renderEmptyWorkspace(locale = DEFAULT_LOCALE) {
   return `
     <header class="ws-topbar">
       <div class="ws-topbar-row">
         <div class="ws-topbar-left">
-          <button class="icon-btn mobile-menu-btn" data-action="toggle-rail" type="button" aria-label="展开项目树">${ICONS.menu}</button>
-          <h1 class="agent-heading">常驻 Agent 工作台</h1>
+          <button class="icon-btn mobile-menu-btn" data-action="toggle-rail" type="button" aria-label="${esc(t('workspace.expandTreeAria', {}, locale))}">${ICONS.menu}</button>
+          <h1 class="agent-heading">${esc(t('workspace.heading', {}, locale))}</h1>
         </div>
       </div>
     </header>
     <div class="center-state">
       <div class="state-icon-box">${ICONS.folder}</div>
-      <h2 class="state-title">尚未选择项目或常驻 Agent</h2>
-      <p class="state-desc">将本地项目目录拖入左侧，或点击下方按钮添加项目目录并启动常驻 Agent；上层 MCP 客户端创建的 Agent 也会实时同步显示。</p>
+      <h2 class="state-title">${esc(t('workspace.emptyTitle', {}, locale))}</h2>
+      <p class="state-desc">${esc(t('workspace.emptyDesc', {}, locale))}</p>
       <div class="center-actions">
         <button class="btn btn-primary" data-action="open-fs-browser" type="button">
-          ${ICONS.plus}<span>浏览并添加项目</span>
+          ${ICONS.plus}<span>${esc(t('workspace.browseAddProject', {}, locale))}</span>
         </button>
         <button class="btn btn-outline" data-action="open-create" type="button">
-          <span>直接新建 Agent</span>
+          <span>${esc(t('workspace.newAgentDirect', {}, locale))}</span>
         </button>
       </div>
     </div>
@@ -570,16 +574,17 @@ function renderEmptyWorkspace() {
 }
 
 function renderErrorWorkspace(state) {
+  const locale = state.locale ?? DEFAULT_LOCALE;
   const endpoint = state.meta?.hub_endpoint || 'http://127.0.0.1:4319';
-  const msg = state.error?.message || '无法连接到本地 antigravity-mcp 守护进程。';
+  const msg = state.error?.message || t('workspace.errorFallback', {}, locale);
   const code = state.error?.code ? `[${state.error.code}] ` : '';
 
   return `
     <header class="ws-topbar">
       <div class="ws-topbar-row">
         <div class="ws-topbar-left">
-          <button class="icon-btn mobile-menu-btn" data-action="toggle-rail" type="button" aria-label="展开项目树">${ICONS.menu}</button>
-          <h1 class="agent-heading">本地 Hub 事件流连接异常</h1>
+          <button class="icon-btn mobile-menu-btn" data-action="toggle-rail" type="button" aria-label="${esc(t('workspace.expandTreeAria', {}, locale))}">${ICONS.menu}</button>
+          <h1 class="agent-heading">${esc(t('workspace.errorHeading', {}, locale))}</h1>
         </div>
       </div>
       <div class="ws-meta-row">
@@ -588,14 +593,14 @@ function renderErrorWorkspace(state) {
     </header>
     <div class="center-state">
       <div class="state-icon-box error">${ICONS.alert}</div>
-      <h2 class="state-title">无法连接到 antigravity-mcp 本地守护进程</h2>
-      <p class="state-desc">${esc(code + msg)}（不会中断已在后台运行的 agy 子进程。）</p>
+      <h2 class="state-title">${esc(t('workspace.errorTitle', {}, locale))}</h2>
+      <p class="state-desc">${esc(code + msg + t('workspace.errorSuffix', {}, locale))}</p>
       <div class="center-actions">
         <button class="btn btn-primary" data-action="reconnect" type="button">
-          ${ICONS.refresh}<span>重新连接 Hub</span>
+          ${ICONS.refresh}<span>${esc(t('workspace.reconnectHub', {}, locale))}</span>
         </button>
-        <button class="btn btn-outline" data-copy-text="agy-agent hub status" data-copy-label="诊断命令" type="button">
-          ${ICONS.copy}<span>复制诊断命令</span>
+        <button class="btn btn-outline" data-copy-text="agy-agent hub status" data-copy-label="${esc(t('common.copyDiagnostic', {}, locale))}" type="button">
+          ${ICONS.copy}<span>${esc(t('workspace.copyDiagnostic', {}, locale))}</span>
         </button>
       </div>
     </div>
@@ -603,6 +608,7 @@ function renderErrorWorkspace(state) {
 }
 
 function resolveTopbarMcpDisplay(agent, state) {
+  const locale = state.locale ?? DEFAULT_LOCALE;
   const entry = resolveAgentMcpsEntry(state, agent.agent_id);
   const pending = resolveSingleMcpPending(state.mcpPending, agent.agent_id);
   const data = entry?.data || null;
@@ -633,28 +639,35 @@ function resolveTopbarMcpDisplay(agent, state) {
     return {
       cls: 'is-reconnecting',
       icon: '<span class="pulse-dot" aria-hidden="true"></span>',
-      label: 'MCP 重连中…',
+      label: t('workspace.mcpSyncing', {}, locale),
     };
   }
   if (errCount > 0 || hasError) {
     return {
       cls: 'is-error',
       icon: ICONS.alert,
-      label: errCount > 0 ? `MCP ${errCount} 异常` : 'MCP 异常',
+      label:
+        errCount > 0
+          ? t('workspace.mcpErrorCount', { count: errCount }, locale)
+          : t('workspace.mcpError', {}, locale),
     };
   }
   return {
     cls: '',
     icon: ICONS.plug,
-    label: total === 0 ? '0 MCP' : `MCP ${enabledCount}/${total}`,
+    label:
+      total === 0
+        ? t('workspace.mcpZero', {}, locale)
+        : t('workspace.mcpCount', { enabled: enabledCount, total }, locale),
   };
 }
 
 function renderTopbarHtml(agent, state) {
-  const proj = resolveProjectForAgent(agent, state.projects);
+  const locale = state.locale ?? DEFAULT_LOCALE;
+  const proj = resolveProjectForAgent(agent, state.projects, locale);
   const mcpDisplay = resolveTopbarMcpDisplay(agent, state);
   const isLocked = agent.status === 'running' || agent.status === 'closed';
-  const sessionTitle = agent.active_session_title || '当前对话';
+  const sessionTitle = agent.active_session_title || t('workspace.currentSession', {}, locale);
   const meter = computeTokenMeter(agent.token_usage);
   const turns = Array.isArray(agent.turns) ? agent.turns : [];
   const latestTurn = turns.length > 0 ? turns[turns.length - 1] : null;
@@ -666,7 +679,15 @@ function renderTopbarHtml(agent, state) {
       : `agy-agent wait ${agent.agent_id}`);
   const isCopied = Boolean(state.copiedWaitCommand && state.copiedWaitCommand === waitCmd);
 
-  const breakdownTitle = `输入 ${formatNumber(meter.input)} / 输出 ${formatNumber(meter.output)} / 思考 ${formatNumber(meter.thinking)}`;
+  const breakdownTitle = t(
+    'workspace.tokenBreakdown',
+    {
+      input: formatNumber(meter.input, locale),
+      output: formatNumber(meter.output, locale),
+      thinking: formatNumber(meter.thinking, locale),
+    },
+    locale,
+  );
   const meterText = meter.hasLimit
     ? `${formatCompactTokens(meter.total)} / ${formatCompactTokens(meter.limit)}`
     : `${formatCompactTokens(meter.total)} tok`;
@@ -674,9 +695,9 @@ function renderTopbarHtml(agent, state) {
   return `
     <div class="ws-topbar-row">
       <div class="ws-topbar-left">
-        <button class="icon-btn mobile-menu-btn" data-action="toggle-rail" type="button" aria-label="展开项目树">${ICONS.menu}</button>
+        <button class="icon-btn mobile-menu-btn" data-action="toggle-rail" type="button" aria-label="${esc(t('workspace.expandTreeAria', {}, locale))}">${ICONS.menu}</button>
 
-        <nav class="mx-crumbs" aria-label="当前位置">
+        <nav class="mx-crumbs" aria-label="${esc(t('workspace.breadcrumbsAria', {}, locale))}">
           <button
             class="mx-crumb"
             type="button"
@@ -691,7 +712,7 @@ function renderTopbarHtml(agent, state) {
             class="mx-crumb"
             type="button"
             data-open-inspector="${esc(agent.agent_id)}"
-            title="查看 Agent 配置与 MCP"
+            title="${esc(t('workspace.viewAgentConfigTitle', {}, locale))}"
           >
             <span class="mx-crumb-ava" aria-hidden="true">${esc(String(agent.name || '?').slice(0, 1))}</span>
             <span class="mx-crumb-label">${esc(agent.name)}</span>
@@ -702,7 +723,7 @@ function renderTopbarHtml(agent, state) {
             class="mx-crumb is-session"
             type="button"
             data-open-history="${esc(agent.agent_id)}"
-            title="搜索并切换当前 Agent 的历史对话"
+            title="${esc(t('workspace.openHistoryTitle', {}, locale))}"
           >
             <span class="mx-crumb-label">${esc(sessionTitle)}</span>
             ${ICONS.chevronDown}
@@ -714,33 +735,33 @@ function renderTopbarHtml(agent, state) {
           class="btn btn-outline btn-xs"
           type="button"
           data-new-session="${esc(agent.agent_id)}"
-          title="为当前 Agent 开启新对话"
+          title="${esc(t('workspace.newSessionTitle', {}, locale))}"
           ${isLocked ? 'disabled' : ''}
         >
-          ${ICONS.plus}<span>新对话</span>
+          ${ICONS.plus}<span>${esc(t('workspace.newSession', {}, locale))}</span>
         </button>
       </div>
 
       <div class="ws-topbar-right">
-        ${renderStatusBadge(agent.status)}
-        ${renderOriginBadge(agent.created_by)}
+        ${renderStatusBadge(agent.status, locale)}
+        ${renderOriginBadge(agent.created_by, locale)}
         <button
           id="btnOpenInspector"
           class="btn btn-outline btn-xs"
           data-open-inspector="${esc(agent.agent_id)}"
           type="button"
-          title="查看 Agent 配置、提示词与 MCP"
+          title="${esc(t('workspace.openConfigTitle', {}, locale))}"
         >
-          ${ICONS.sliders}<span>配置</span>
+          ${ICONS.sliders}<span>${esc(t('workspace.config', {}, locale))}</span>
         </button>
       </div>
     </div>
 
     <div class="ws-meta-row">
       <div class="ws-meta-facts">
-        <span class="meta-chip mono truncate" data-el="topbar-model" title="模型：${esc(agent.model)}">${esc(agent.model)}</span>
+        <span class="meta-chip mono truncate" data-el="topbar-model" title="${esc(t('workspace.modelTitle', { model: agent.model }, locale))}">${esc(agent.model)}</span>
         <span class="meta-sep" aria-hidden="true">·</span>
-        <span class="meta-chip mono truncate" title="工作目录：${esc(agent.cwd)}">${esc(agent.cwd)}</span>
+        <span class="meta-chip mono truncate" title="${esc(t('workspace.cwdTitle', { cwd: agent.cwd }, locale))}">${esc(agent.cwd)}</span>
         <span class="meta-sep" aria-hidden="true">·</span>
         <button
           id="btnOpenInspectorMcps"
@@ -748,7 +769,7 @@ function renderTopbarHtml(agent, state) {
           data-el="topbar-mcp-link"
           data-open-inspector-mcps="${esc(agent.agent_id)}"
           type="button"
-          title="直达当前 Agent 的 MCP 启停与重连控制"
+          title="${esc(t('workspace.openMcpsTitle', {}, locale))}"
         >
           ${mcpDisplay.icon}
           <span>${esc(mcpDisplay.label)}</span>
@@ -764,57 +785,57 @@ function renderTopbarHtml(agent, state) {
           id="btnCopyWait"
           class="wait-copy-btn mono ${isCopied ? 'is-copied' : ''}"
           data-copy-text="${esc(waitCmd)}"
-          data-copy-label="等待命令"
+          data-copy-label="${esc(t('common.copyWaitCommand', {}, locale))}"
           type="button"
-          title="复制阻塞等待命令：${esc(waitCmd)}"
+          title="${esc(t('workspace.copyWaitTitle', { cmd: waitCmd }, locale))}"
         >
           ${isCopied ? ICONS.check : ICONS.copy}
-          <span class="truncate">${isCopied ? '已复制 wait 命令' : esc(waitCmd)}</span>
+          <span class="truncate">${isCopied ? esc(t('workspace.copiedWait', {}, locale)) : esc(waitCmd)}</span>
         </button>
       </div>
     </div>
   `;
 }
 
-function renderClosedBannerHtml(agent) {
+function renderClosedBannerHtml(agent, locale = DEFAULT_LOCALE) {
   if (agent.status !== 'closed') return '';
   return `
     <div class="closed-banner" role="status">
       <span class="closed-banner-text">
         ${ICONS.power}
-        <span>该 Agent 已关闭（直接发送消息会返回 409 AGENT_CLOSED）。重新激活后可继续多轮对话。</span>
+        <span>${esc(t('workspace.closedBannerText', {}, locale))}</span>
       </span>
       <button class="btn btn-outline btn-sm" data-reopen-agent="${esc(agent.agent_id)}" type="button">
-        ${ICONS.refresh}<span>重新激活 Agent</span>
+        ${ICONS.refresh}<span>${esc(t('workspace.reopenAgent', {}, locale))}</span>
       </button>
     </div>
   `;
 }
 
-function renderComposerErrorHtml(composerError) {
+function renderComposerErrorHtml(composerError, locale = DEFAULT_LOCALE) {
   if (!composerError) return '';
   const code = composerError.code
     ? `<span class="mono error-code-label">${esc(composerError.code)}</span> `
     : '';
-  const message = esc(composerError.message || '发送失败');
+  const message = esc(composerError.message || t('workspace.sendFailed', {}, locale));
   return `
     <div class="inline-error-box inline-error-compact" role="alert">
       <div class="inline-error-text">
         <span class="error-icon-wrap">${ICONS.alert}</span>
         <div>${code}<span>${message}</span></div>
       </div>
-      <button class="btn btn-ghost btn-xs" data-action="dismiss-composer-error" type="button" aria-label="关闭错误提示">
+      <button class="btn btn-ghost btn-xs" data-action="dismiss-composer-error" type="button" aria-label="${esc(t('workspace.dismissErrorAria', {}, locale))}">
         ${ICONS.close}
       </button>
     </div>
   `;
 }
 
-function mountAgentWorkspaceShell(container) {
+function mountAgentWorkspaceShell(container, locale = DEFAULT_LOCALE) {
   container.dataset.viewMode = 'agent';
   container.innerHTML = `
     <header class="ws-topbar" data-region="topbar"></header>
-    <section class="stream-scroll" data-region="stream" aria-label="实时对话流"></section>
+    <section class="stream-scroll" data-region="stream" aria-label="${esc(t('workspace.streamAria', {}, locale))}"></section>
     <div data-region="closed-banner"></div>
     <footer class="composer-wrap">
       <div class="composer-inner">
@@ -823,7 +844,7 @@ function mountAgentWorkspaceShell(container) {
         <div id="composerBox" class="composer-box" data-el="composer-box">
           <div class="composer-drop-overlay" aria-hidden="true">
             ${ICONS.upload}
-            <span>松开上传附件至临时目录，自动转为本地路径</span>
+            <span>${esc(t('workspace.dropOverlayText', {}, locale))}</span>
           </div>
 
           <textarea
@@ -831,7 +852,7 @@ function mountAgentWorkspaceShell(container) {
             class="composer-textarea"
             data-el="composer-input"
             rows="2"
-            aria-label="向当前常驻 Agent 发送指令或输入 / 唤起斜杠命令"
+            aria-label="${esc(t('workspace.composerAria', {}, locale))}"
           ></textarea>
 
           <input
@@ -855,10 +876,29 @@ function mountAgentWorkspaceShell(container) {
   `;
 }
 
+function patchAgentWorkspaceShellLabels(container, locale = DEFAULT_LOCALE) {
+  const streamEl = container.querySelector('[data-region="stream"]');
+  if (streamEl) {
+    const aria = t('workspace.streamAria', {}, locale);
+    if (streamEl.getAttribute('aria-label') !== aria) streamEl.setAttribute('aria-label', aria);
+  }
+  const dropSpan = container.querySelector('.composer-drop-overlay span');
+  if (dropSpan) {
+    const text = t('workspace.dropOverlayText', {}, locale);
+    if (dropSpan.textContent !== text) dropSpan.textContent = text;
+  }
+  const textarea = container.querySelector('#composerInput');
+  if (textarea) {
+    const aria = t('workspace.composerAria', {}, locale);
+    if (textarea.getAttribute('aria-label') !== aria) textarea.setAttribute('aria-label', aria);
+  }
+}
+
 function updateComposerRegion(container, agent, state, switchedContext) {
+  const locale = state.locale ?? DEFAULT_LOCALE;
   syncRegionHtml(
     container.querySelector('[data-region="composer-error"]'),
-    renderComposerErrorHtml(state.composer?.error),
+    renderComposerErrorHtml(state.composer?.error, locale),
   );
 
   const isRunning = agent.status === 'running';
@@ -884,11 +924,11 @@ function updateComposerRegion(container, agent, state, switchedContext) {
     textarea.disabled = isLocked || sending;
     textarea.placeholder = isRunning
       ? compacting
-        ? '正在压缩当前会话上下文，点击右侧「停止」可安全取消…'
-        : '当前 Agent 正在执行，请先点击右侧「停止」后再发送下一条消息…'
+        ? t('workspace.placeholderCompacting', {}, locale)
+        : t('workspace.placeholderRunning', {}, locale)
       : isClosed
-        ? '当前 Agent 已关闭，请先点击上方「重新激活 Agent」…'
-        : `向 ${agent.name} 发送指令，或以 / 开头唤起斜杠命令（/new /compact /model /history /usage /help）…`;
+        ? t('workspace.placeholderClosed', {}, locale)
+        : t('workspace.placeholderIdle', { name: agent.name }, locale);
 
     const forceSync = Boolean(draftSyncSeq && textarea.dataset.lastSyncSeq !== draftSyncSeq);
     if (forceSync) {
@@ -911,39 +951,44 @@ function updateComposerRegion(container, agent, state, switchedContext) {
   }
 
   const slashOpen = state.popover?.type === 'slash';
-  const uploadLabel = uploadingCount > 1 ? `上传中 (${uploadingCount})…` : '上传中…';
+  const uploadLabel =
+    uploadingCount > 1
+      ? t('workspace.uploadingMulti', { count: uploadingCount }, locale)
+      : t('workspace.uploadingSingle', {}, locale);
   const leftHtml = `
     <button
       id="btnAttachFile"
       class="composer-ctl-btn"
       data-action="attach-file"
       type="button"
-      title="选择或拖拽文件上传至临时目录，自动插入本地路径"
-      aria-label="添加附件"
+      title="${esc(t('workspace.attachTitle', {}, locale))}"
+      aria-label="${esc(t('workspace.attachAria', {}, locale))}"
       ${isLocked || uploading ? 'disabled' : ''}
-    >${ICONS.paperclip}<span>附件</span></button>
+    >${ICONS.paperclip}<span>${esc(t('workspace.attach', {}, locale))}</span></button>
     <button
       id="btnSlashMenu"
       class="composer-ctl-btn ${slashOpen ? 'is-open' : ''}"
       data-action="toggle-slash-menu"
       type="button"
-      title="打开斜杠命令菜单 (/new /compact /model /history /usage /help)"
+      title="${esc(t('workspace.slashMenuTitle', {}, locale))}"
       aria-expanded="${slashOpen ? 'true' : 'false'}"
-    ><span>/ 命令</span></button>
+    ><span>${esc(t('workspace.slashMenu', {}, locale))}</span></button>
     ${
       uploading
         ? `<span class="composer-upload-status" role="status"><span class="pulse-dot" aria-hidden="true"></span><span>${esc(uploadLabel)}</span></span>`
         : isRunning
-          ? `<span class="composer-hint is-running truncate"><span class="pulse-dot" aria-hidden="true"></span><span class="truncate">${compacting ? '上下文压缩中 · 可点击停止安全取消' : '执行中 · 停止后方可发送或切换模型'}</span></span>`
+          ? `<span class="composer-hint is-running truncate"><span class="pulse-dot" aria-hidden="true"></span><span class="truncate">${esc(compacting ? t('workspace.hintCompacting', {}, locale) : t('workspace.hintRunning', {}, locale))}</span></span>`
           : isClosed
-            ? `<span class="composer-hint truncate">会话已关闭 · 仅开放只读命令与模型查看</span>`
-            : `<span class="composer-hint composer-hint-kbd"><span class="kbd">/</span><span>命令</span><span class="kbd">Enter</span><span>发送</span></span>`
+            ? `<span class="composer-hint truncate">${esc(t('workspace.hintClosed', {}, locale))}</span>`
+            : `<span class="composer-hint composer-hint-kbd"><span class="kbd">/</span><span>${esc(t('workspace.hintCmd', {}, locale))}</span><span class="kbd">Enter</span><span>${esc(t('workspace.hintSend', {}, locale))}</span></span>`
     }
   `;
   syncRegionHtml(container.querySelector('[data-region="composer-left"]'), leftHtml);
 
   const modelOpen = state.popover?.type === 'model';
-  const modelLabel = switchingModel ? '切换中…' : agent.model || '未配置模型';
+  const modelLabel = switchingModel
+    ? t('workspace.switchingModel', {}, locale)
+    : agent.model || t('workspace.modelNotConfigured', {}, locale);
   const modelBtnHtml = `
     <button
       id="btnModelPicker"
@@ -952,7 +997,7 @@ function updateComposerRegion(container, agent, state, switchedContext) {
       data-el="composer-model-btn"
       type="button"
       aria-expanded="${modelOpen ? 'true' : 'false'}"
-      title="${isLocked ? '查看模型目录（运行中/已关闭不可热切换）' : '点击快速切换模型 (/model)'}"
+      title="${esc(isLocked ? t('workspace.modelPickerLockedTitle', {}, locale) : t('workspace.modelPickerTitle', {}, locale))}"
     >
       ${switchingModel ? '<span class="pulse-dot" aria-hidden="true"></span>' : ICONS.cpu}
       <span class="truncate">${esc(modelLabel)}</span>
@@ -962,8 +1007,8 @@ function updateComposerRegion(container, agent, state, switchedContext) {
   syncRegionHtml(container.querySelector('[data-region="composer-model"]'), modelBtnHtml);
 
   const primaryHtml = isRunning
-    ? `<button id="btnStop" class="btn btn-danger-outline btn-sm" data-cancel-agent="${esc(agent.agent_id)}" type="button">${ICONS.stop}<span>停止</span></button>`
-    : `<button id="btnSend" class="btn btn-primary btn-sm" data-action="send-message" type="button" ${isClosed || sending || uploading ? 'disabled' : ''}>${ICONS.send}<span>${sending ? '发送中…' : '发送'}</span></button>`;
+    ? `<button id="btnStop" class="btn btn-danger-outline btn-sm" data-cancel-agent="${esc(agent.agent_id)}" type="button">${ICONS.stop}<span>${esc(t('common.stop', {}, locale))}</span></button>`
+    : `<button id="btnSend" class="btn btn-primary btn-sm" data-action="send-message" type="button" ${isClosed || sending || uploading ? 'disabled' : ''}>${ICONS.send}<span>${esc(sending ? t('workspace.sending', {}, locale) : t('workspace.send', {}, locale))}</span></button>`;
   syncRegionHtml(container.querySelector('[data-region="composer-primary"]'), primaryHtml);
 
   const popoverAnchor = container.querySelector('[data-region="composer-popover"]');
@@ -978,6 +1023,7 @@ export function renderWorkspace(container, state, callbacks = {}, options = {}) 
   }
   mountedCtx.set(container, { state, callbacks });
 
+  const locale = state.locale ?? DEFAULT_LOCALE;
   const agents = state.agents || [];
   const agent = state.selectedAgent || null;
 
@@ -998,7 +1044,7 @@ export function renderWorkspace(container, state, callbacks = {}, options = {}) 
   // State 3: Empty (zero agents)
   if (!agent && agents.length === 0) {
     container.dataset.viewMode = 'empty';
-    container.innerHTML = renderEmptyWorkspace();
+    container.innerHTML = renderEmptyWorkspace(locale);
     return;
   }
 
@@ -1009,15 +1055,15 @@ export function renderWorkspace(container, state, callbacks = {}, options = {}) 
       <header class="ws-topbar">
         <div class="ws-topbar-row">
           <div class="ws-topbar-left">
-            <button class="icon-btn mobile-menu-btn" data-action="toggle-rail" type="button" aria-label="展开项目树">${ICONS.menu}</button>
-            <h1 class="agent-heading">常驻 Agent 工作台</h1>
+            <button class="icon-btn mobile-menu-btn" data-action="toggle-rail" type="button" aria-label="${esc(t('workspace.expandTreeAria', {}, locale))}">${ICONS.menu}</button>
+            <h1 class="agent-heading">${esc(t('workspace.heading', {}, locale))}</h1>
           </div>
         </div>
       </header>
       <div class="center-state">
         <div class="state-icon-box">${ICONS.spark}</div>
-        <h2 class="state-title">未选中常驻 Agent</h2>
-        <p class="state-desc">请展开左侧项目树并选择一个 Agent 查看实时流与对话。</p>
+        <h2 class="state-title">${esc(t('workspace.unselectedTitle', {}, locale))}</h2>
+        <p class="state-desc">${esc(t('workspace.unselectedDesc', {}, locale))}</p>
       </div>
     `;
     return;
@@ -1025,7 +1071,9 @@ export function renderWorkspace(container, state, callbacks = {}, options = {}) 
 
   // State 4: Active Agent workspace (stable shell keeps composer & search input IME intact)
   if (container.dataset.viewMode !== 'agent') {
-    mountAgentWorkspaceShell(container);
+    mountAgentWorkspaceShell(container, locale);
+  } else {
+    patchAgentWorkspaceShellLabels(container, locale);
   }
 
   const prevAgentId = container.dataset.activeAgentId || '';
@@ -1061,7 +1109,7 @@ export function renderWorkspace(container, state, callbacks = {}, options = {}) 
       syncRegionHtml(container.querySelector('[data-region="topbar"]'), renderTopbarHtml(agent, state));
       syncRegionHtml(
         container.querySelector('[data-region="closed-banner"]'),
-        renderClosedBannerHtml(agent),
+        renderClosedBannerHtml(agent, locale),
       );
       updateComposerRegion(container, agent, state, false);
       return;
@@ -1092,7 +1140,7 @@ export function renderWorkspace(container, state, callbacks = {}, options = {}) 
   });
   syncRegionHtml(
     container.querySelector('[data-region="closed-banner"]'),
-    renderClosedBannerHtml(agent),
+    renderClosedBannerHtml(agent, locale),
   );
   updateComposerRegion(container, agent, state, switchedContext);
 }

@@ -6,11 +6,12 @@
 
 import { SLASH_COMMANDS, resolveAvailableModels } from '../ui/composer_popovers.js';
 import { formatArgsValue, renderDrawer } from '../ui/drawer.js';
+import { t } from '../ui/i18n.js';
 import { ICONS } from '../ui/icons.js';
 import { esc } from '../ui/markdown.js';
 import { renderRail } from '../ui/rail.js';
 import { renderWorkspace } from '../ui/workspace.js';
-import { api } from './api.js';
+import { createApi } from './api.js';
 import { dispatchSlashCommand } from './slash_commands.js';
 import { createSseClient } from './sse.js';
 import { createStore } from './store.js';
@@ -22,6 +23,22 @@ const drawerBackdropEl = document.getElementById('drawerBackdrop');
 const errorToastEl = document.getElementById('errorToast');
 
 const store = createStore();
+const currentLocale = () => store.getState().locale;
+const api = createApi({ getLocale: currentLocale });
+
+function syncDocumentLocale(locale) {
+  const lang = locale === 'zh' ? 'zh-CN' : 'en';
+  if (document.documentElement.lang !== lang) {
+    document.documentElement.lang = lang;
+  }
+  document.title = t('doc.title', {}, locale);
+  if (railEl) {
+    railEl.setAttribute('aria-label', t('doc.railAriaLabel', {}, locale));
+  }
+  if (drawerBackdropEl) {
+    drawerBackdropEl.setAttribute('aria-label', t('doc.drawerAriaLabel', {}, locale));
+  }
+}
 
 let detailReqSeq = 0;
 let loadOlderReqSeq = 0;
@@ -83,9 +100,10 @@ function toEditableMcpRows(servers) {
 }
 
 function formatErrorBrief(err) {
-  if (!err) return '操作失败';
+  const fallback = t('common.operationFailed', {}, currentLocale());
+  if (!err) return fallback;
   const code = err.code ? `[${err.code}] ` : '';
-  return `${code}${err.message || '操作失败'}`;
+  return `${code}${err.message || fallback}`;
 }
 
 function isRealProjectId(projectId) {
@@ -103,9 +121,10 @@ function markCopiedWait(value) {
   }, 1600);
 }
 
-function copyText(text, label = '内容') {
+function copyText(text, label) {
   const value = String(text ?? '');
   if (!value) return;
+  const resolvedLabel = label || t('common.copyContent', {}, currentLocale());
   const onSuccess = () => {
     // Zero success toast: inline checkmark feedback for wait command, quiet for snippets.
     if (value.startsWith('agy-agent wait')) {
@@ -116,9 +135,9 @@ function copyText(text, label = '内容') {
     navigator.clipboard
       .writeText(value)
       .then(onSuccess)
-      .catch(() => fallbackCopy(value, label, onSuccess));
+      .catch(() => fallbackCopy(value, resolvedLabel, onSuccess));
   } else {
-    fallbackCopy(value, label, onSuccess);
+    fallbackCopy(value, resolvedLabel, onSuccess);
   }
 }
 
@@ -133,7 +152,7 @@ function fallbackCopy(value, label, onSuccess) {
     document.execCommand('copy');
     onSuccess();
   } catch (_err) {
-    store.showErrorToast(`复制${label}失败，请手动复制`);
+    store.showErrorToast(t('biz.copyFailed', { label }, currentLocale()));
   } finally {
     document.body.removeChild(ta);
   }
@@ -161,7 +180,9 @@ async function loadAgentDetail(agentId, { silentLoading = false } = {}) {
     if (reqId !== detailReqSeq) return;
     store.setDetailLoading(false);
     store.setComposerError(err);
-    store.showErrorToast(`加载会话失败：${formatErrorBrief(err)}`);
+    store.showErrorToast(
+      t('biz.loadSessionFailed', { error: formatErrorBrief(err) }, currentLocale()),
+    );
   }
 }
 
@@ -239,7 +260,7 @@ async function handleFetchTurnTrace(agentId, turnId) {
     if (!fullTurn) {
       store.setTraceFetchState(turnId, {
         loading: false,
-        error: { code: 'TURN_NOT_FOUND', message: '未找到该轮次完整详情' },
+        error: { code: 'TURN_NOT_FOUND', message: t('biz.turnNotFound', {}, currentLocale()) },
       });
       return;
     }
@@ -365,7 +386,9 @@ function applySettingsOutcome(reqId, outcome, { silentError = false } = {}) {
     settingsEditable: repairable,
   });
   if (!silentError || repairable) {
-    store.showErrorToast(`读取系统提示模式失败：${formatErrorBrief(outcome.err)}`);
+    store.showErrorToast(
+      t('biz.loadPromptModeFailed', { error: formatErrorBrief(outcome.err) }, currentLocale()),
+    );
   }
 }
 
@@ -398,11 +421,14 @@ async function handleSystemPromptModeChange(nextMode) {
   } catch (err) {
     if (putId !== settingsPutSeq) return;
     store.setSettingsState({ settingsSaving: false });
-    store.showErrorToast(`切换系统提示模式失败：${formatErrorBrief(err)}`);
+    store.showErrorToast(
+      t('biz.switchPromptModeFailed', { error: formatErrorBrief(err) }, currentLocale()),
+    );
   }
 }
 
 function summarizeProcessActionResult(kind, res) {
+  const locale = currentLocale();
   const results = Array.isArray(res?.results) ? res.results : [];
   const recycled = Number(res?.recycled_count) || 0;
   const resumed = Number(res?.resumed_count) || 0;
@@ -415,25 +441,25 @@ function summarizeProcessActionResult(kind, res) {
           message:
             firstFailed?.error?.message ||
             firstFailed?.reason ||
-            `有 ${failed} 个进程切换失败`,
+            t('biz.procFailedCount', { count: failed }, locale),
         }
       : null;
 
   let actionNotice = '';
   if (kind === 'recycle') {
     if (recycled > 0) {
-      actionNotice = `已回收 ${recycled} 个空闲旧进程，下次交互将自动拉起新版。`;
+      actionNotice = t('biz.recycledIdleNotice', { count: recycled }, locale);
     } else if (failed === 0) {
-      actionNotice = '当前没有需要回收的空闲旧进程。';
+      actionNotice = t('biz.noIdleOutdatedNotice', {}, locale);
     }
   } else if (resumed > 0 && recycled > 0) {
-    actionNotice = `已打断并切新版续跑 ${resumed} 个运行中进程，另回收 ${recycled} 个已转为空闲的旧进程。`;
+    actionNotice = t('biz.resumedAndRecycledNotice', { resumed, recycled }, locale);
   } else if (resumed > 0) {
-    actionNotice = `已打断并切换 ${resumed} 个运行中进程至新版自动续跑。`;
+    actionNotice = t('biz.resumedRunningNotice', { resumed }, locale);
   } else if (recycled > 0) {
-    actionNotice = `已回收 ${recycled} 个旧进程（原任务已结束或处于压缩态，未派发多余对话）。`;
+    actionNotice = t('biz.recycledCompletedNotice', { recycled }, locale);
   } else if (failed === 0) {
-    actionNotice = '当前没有需要打断续跑的旧版运行中进程。';
+    actionNotice = t('biz.noRunningOutdatedNotice', {}, locale);
   }
 
   return { actionNotice, actionError };
@@ -451,7 +477,7 @@ async function handleUpdateRuntime() {
     runtimeReqSeq += 1;
     const recycled = Number(res?.recycled_count) || 0;
     const notice =
-      recycled > 0 ? `更新完成，已自动回收 ${recycled} 个空闲旧进程。` : '';
+      recycled > 0 ? t('biz.updateAutoRecycledNotice', { count: recycled }, currentLocale()) : '';
     store.setRuntime({
       loading: false,
       updating: res?.runtime?.update_status === 'updating',
@@ -614,22 +640,27 @@ async function loadMcpsRuntime({ silent = false } = {}) {
 }
 
 function summarizeSingleMcpNotice(kind, name, res) {
-  const pidPart = res?.acp_pid != null ? `（ACP PID ${res.acp_pid}，对话历史已保留）` : '';
+  const locale = currentLocale();
+  const pidPart =
+    res?.acp_pid != null ? t('biz.mcpPidPart', { pid: res.acp_pid }, locale) : '';
   if (kind === 'start') {
-    return `已启动 MCP「${name}」${pidPart}`;
+    return t('biz.mcpStartedNotice', { name, pidPart }, locale);
   }
   if (kind === 'stop') {
-    const stopPid = res?.acp_pid != null ? `，ACP PID ${res.acp_pid}` : '';
-    return `已停用 MCP「${name}」（配置已保留${stopPid}）`;
+    const stopPid =
+      res?.acp_pid != null ? t('biz.mcpStopPidPart', { pid: res.acp_pid }, locale) : '';
+    return t('biz.mcpStoppedNotice', { name, stopPid }, locale);
   }
   if (res?.resumed_turn_id) {
-    const label = name ? `MCP「${name}」` : '全部 MCP';
-    return `已打断并续跑：${label}重连完成${pidPart}`;
+    const label = name
+      ? t('biz.mcpSingleLabel', { name }, locale)
+      : t('biz.mcpAllLabel', {}, locale);
+    return t('biz.mcpInterruptReconnectNotice', { label, pidPart }, locale);
   }
   if (name) {
-    return `已重连 MCP「${name}」${pidPart}`;
+    return t('biz.mcpReconnectedNotice', { name, pidPart }, locale);
   }
-  return `已重连并预热全部启用 MCP${pidPart}`;
+  return t('biz.mcpReconnectedAllNotice', { pidPart }, locale);
 }
 
 async function runSingleAgentMcpAction(agentId, { kind, name = null, interrupt = false }) {
@@ -676,6 +707,7 @@ async function runSingleAgentMcpAction(agentId, { kind, name = null, interrupt =
 }
 
 function summarizeBatchMcpNotice(mcpName, res) {
+  const locale = currentLocale();
   const reconnected = Array.isArray(res?.reconnected_ids) ? res.reconnected_ids.length : 0;
   const resumed = Array.isArray(res?.resumed_ids) ? res.resumed_ids.length : 0;
   const totalReconnected = reconnected + resumed;
@@ -689,22 +721,25 @@ function summarizeBatchMcpNotice(mcpName, res) {
 
   const parts = [];
   if (resumed > 0 && reconnected > 0) {
-    parts.push(`已重连 ${totalReconnected} 个 Agent（含 ${resumed} 个打断续跑）`);
+    parts.push(
+      t('biz.batchReconnectedWithResumed', { total: totalReconnected, resumed }, locale),
+    );
   } else if (resumed > 0) {
-    parts.push(`已打断并续跑 ${resumed} 个运行中 Agent`);
+    parts.push(t('biz.batchResumedRunning', { resumed }, locale));
   } else {
-    parts.push(`已重连 ${totalReconnected} 个空闲 Agent`);
+    parts.push(t('biz.batchReconnectedIdle', { total: totalReconnected }, locale));
   }
   if (skippedRunning > 0) {
-    parts.push(`跳过 ${skippedRunning} 个运行中 (409 AGENT_BUSY)`);
+    parts.push(t('biz.batchSkippedRunning', { count: skippedRunning }, locale));
   }
   if (skippedClosed > 0) {
-    parts.push(`跳过 ${skippedClosed} 个已关闭`);
+    parts.push(t('biz.batchSkippedClosed', { count: skippedClosed }, locale));
   }
   if (failedCount > 0) {
-    parts.push(`失败 ${failedCount} 个`);
+    parts.push(t('biz.batchFailedCount', { count: failedCount }, locale));
   }
-  return `MCP「${mcpName}」：${parts.join('，')}。`;
+  const summary = parts.join(t('biz.listComma', {}, locale));
+  return t('biz.batchNoticeWrap', { name: mcpName, summary }, locale);
 }
 
 async function handleBatchReconnectMcp(mcpName, { interrupt = false, onlyRunning = false } = {}) {
@@ -839,7 +874,7 @@ function openEditAgentDrawer(agentId) {
       : st.agents.find((a) => a.agent_id === agentId);
   if (!agent) return;
   if (agent.status === 'closed') {
-    store.showErrorToast('已关闭的 Agent 需先重新激活才可编辑配置');
+    store.showErrorToast(t('biz.editClosedToast', {}, currentLocale()));
     return;
   }
 
@@ -997,7 +1032,9 @@ async function resyncSnapshot({ includeMeta = false } = {}) {
       if (store.getState().agents.length === 0 && store.getState().projects.length === 0) {
         store.setBootstrapError(err);
       } else {
-        store.showErrorToast(`刷新快照失败：${formatErrorBrief(err)}`);
+        store.showErrorToast(
+          t('biz.refreshSnapshotFailed', { error: formatErrorBrief(err) }, currentLocale()),
+        );
       }
     } finally {
       resyncInFlight = null;
@@ -1130,7 +1167,9 @@ async function handleDropProjectPath(cwd) {
       store.expandProject(res.project.project_id);
     }
   } catch (err) {
-    store.showErrorToast(`添加项目失败：${formatErrorBrief(err)}`);
+    store.showErrorToast(
+      t('biz.addProjectFailed', { error: formatErrorBrief(err) }, currentLocale()),
+    );
   }
 }
 
@@ -1149,7 +1188,9 @@ async function handleConfirmAddProject({ cwd, name }) {
       submitting: false,
       submitError: { code: err.code, message: err.message },
     });
-    store.showErrorToast(`添加项目失败：${formatErrorBrief(err)}`);
+    store.showErrorToast(
+      t('biz.addProjectFailed', { error: formatErrorBrief(err) }, currentLocale()),
+    );
   }
 }
 
@@ -1163,7 +1204,9 @@ async function handleCommitRenameProject(projectId, nextName) {
     const updated = await api.updateProject(projectId, { name: trimmed });
     store.upsertProjectRecord(updated);
   } catch (err) {
-    store.showErrorToast(`重命名项目失败：${formatErrorBrief(err)}`);
+    store.showErrorToast(
+      t('biz.renameProjectFailed', { error: formatErrorBrief(err) }, currentLocale()),
+    );
   }
 }
 
@@ -1173,7 +1216,9 @@ async function handleDeleteProject(projectId) {
     await api.deleteProject(projectId);
     store.removeProjectRecord(projectId);
   } catch (err) {
-    store.showErrorToast(`删除项目失败：${formatErrorBrief(err)}`);
+    store.showErrorToast(
+      t('biz.deleteProjectFailed', { error: formatErrorBrief(err) }, currentLocale()),
+    );
   }
 }
 
@@ -1184,7 +1229,10 @@ async function handleDeleteProject(projectId) {
 async function handleSendMessage(agentId, { prompt }) {
   const cleaned = String(prompt || '').trim();
   if (!cleaned) {
-    store.setComposerError({ code: 'EMPTY_PROMPT', message: '请先输入指令内容。' });
+    store.setComposerError({
+      code: 'EMPTY_PROMPT',
+      message: t('biz.emptyPrompt', {}, currentLocale()),
+    });
     return;
   }
   store.setComposerError(null);
@@ -1196,7 +1244,7 @@ async function handleSendMessage(agentId, { prompt }) {
     store.recordDispatchedTurn(agentId, res);
   } catch (err) {
     store.setComposerError(err);
-    store.showErrorToast(`发送失败：${formatErrorBrief(err)}`);
+    store.showErrorToast(t('biz.sendFailed', { error: formatErrorBrief(err) }, currentLocale()));
   } finally {
     store.setComposerSending(false);
   }
@@ -1204,10 +1252,10 @@ async function handleSendMessage(agentId, { prompt }) {
 
 async function handleCancelAgent(agentId) {
   try {
-    await api.cancelAgent(agentId, '用户在控制台点击停止');
+    await api.cancelAgent(agentId, t('biz.cancelReason', {}, currentLocale()));
   } catch (err) {
     store.setComposerError(err);
-    store.showErrorToast(`停止失败：${formatErrorBrief(err)}`);
+    store.showErrorToast(t('biz.stopFailed', { error: formatErrorBrief(err) }, currentLocale()));
   }
 }
 
@@ -1220,7 +1268,7 @@ async function handleRetryTurn(agentId, turnId) {
     store.recordDispatchedTurn(agentId, res);
   } catch (err) {
     store.setComposerError(err);
-    store.showErrorToast(`重试失败：${formatErrorBrief(err)}`);
+    store.showErrorToast(t('biz.retryFailed', { error: formatErrorBrief(err) }, currentLocale()));
   } finally {
     store.setComposerSending(false);
   }
@@ -1248,7 +1296,9 @@ async function handleSwitchAgentModel(agentId, modelId) {
     store.closePopover();
   } catch (err) {
     store.setComposerError(err);
-    store.showErrorToast(`切换模型失败：${formatErrorBrief(err)}`);
+    store.showErrorToast(
+      t('biz.switchModelFailed', { error: formatErrorBrief(err) }, currentLocale()),
+    );
   } finally {
     store.setSwitchingModel(agentId, false);
   }
@@ -1274,8 +1324,16 @@ async function handleUploadFiles(agentId, rawFiles, selection) {
           uploadedPaths.push(res.path);
         }
       } catch (err) {
+        const locale = currentLocale();
         store.showErrorToast(
-          `上传附件「${file?.name || '文件'}」失败：${formatErrorBrief(err)}`,
+          t(
+            'biz.uploadFailed',
+            {
+              name: file?.name || t('common.fileFallback', {}, locale),
+              error: formatErrorBrief(err),
+            },
+            locale,
+          ),
         );
       }
     }
@@ -1302,7 +1360,9 @@ async function handleNewSession(agentId, { title } = {}) {
     await loadAgentDetail(agentId, { silentLoading: true });
   } catch (err) {
     store.setComposerError(err);
-    store.showErrorToast(`新建对话失败：${formatErrorBrief(err)}`);
+    store.showErrorToast(
+      t('biz.newSessionFailed', { error: formatErrorBrief(err) }, currentLocale()),
+    );
   }
 }
 
@@ -1315,7 +1375,9 @@ async function handleCompactSession(agentId, { focus } = {}) {
     store.markCompactStartedFromRest(agentId, res, focus);
   } catch (err) {
     store.setComposerError(err);
-    store.showErrorToast(`压缩上下文失败：${formatErrorBrief(err)}`);
+    store.showErrorToast(
+      t('biz.compactFailedToast', { error: formatErrorBrief(err) }, currentLocale()),
+    );
   }
 }
 
@@ -1327,6 +1389,7 @@ function handleExecuteSlashCommand(agentId, rawInput) {
     rawInput,
     agent,
     availableModels,
+    locale: currentLocale(),
     handlers: {
       onNewSession: (aid, opts) => handleNewSession(aid, opts),
       onCompactSession: (aid, opts) => handleCompactSession(aid, opts),
@@ -1358,7 +1421,7 @@ function handleExecuteSlashCommand(agentId, rawInput) {
 function handleInsertSlashCommand(agentId, cmdName) {
   if (!agentId || !cmdName) return;
   const spec = SLASH_COMMANDS.find((c) => c.name === cmdName);
-  const nextDraft = spec?.arg ? `${cmdName} ` : cmdName;
+  const nextDraft = spec?.argKey ? `${cmdName} ` : cmdName;
   store.setDraftAndFocus(agentId, nextDraft, { closePopover: true });
 }
 
@@ -1375,7 +1438,9 @@ async function handleSwitchSession(agentId, sessionId) {
     store.setDrawer(null);
   } catch (err) {
     store.patchDrawer({ error: { code: err.code, message: err.message } });
-    store.showErrorToast(`切换历史对话失败：${formatErrorBrief(err)}`);
+    store.showErrorToast(
+      t('biz.switchHistoryFailed', { error: formatErrorBrief(err) }, currentLocale()),
+    );
   }
 }
 
@@ -1391,7 +1456,9 @@ async function handleConfirmDeleteSession(agentId, sessionId) {
     store.patchDrawer({ confirmDeleteSessionId: null, error: null });
   } catch (err) {
     store.patchDrawer({ error: { code: err.code, message: err.message } });
-    store.showErrorToast(`删除历史对话失败：${formatErrorBrief(err)}`);
+    store.showErrorToast(
+      t('biz.deleteHistoryFailed', { error: formatErrorBrief(err) }, currentLocale()),
+    );
   }
 }
 
@@ -1411,7 +1478,9 @@ async function handleCloseAgent(agentId) {
     void loadMcpsRuntime({ silent: true });
   } catch (err) {
     store.patchDrawer({ error: { code: err.code, message: err.message } });
-    store.showErrorToast(`关闭失败：${formatErrorBrief(err)}`);
+    store.showErrorToast(
+      t('biz.closeAgentFailed', { error: formatErrorBrief(err) }, currentLocale()),
+    );
   }
 }
 
@@ -1429,7 +1498,9 @@ async function handleReopenAgent(agentId) {
   } catch (err) {
     store.patchDrawer({ error: { code: err.code, message: err.message } });
     store.setComposerError(err);
-    store.showErrorToast(`激活失败：${formatErrorBrief(err)}`);
+    store.showErrorToast(
+      t('biz.reopenAgentFailed', { error: formatErrorBrief(err) }, currentLocale()),
+    );
   }
 }
 
@@ -1446,7 +1517,9 @@ async function handleCloneAgent(agentId) {
     void loadMcpsRuntime({ silent: true });
   } catch (err) {
     store.patchDrawer({ error: { code: err.code, message: err.message } });
-    store.showErrorToast(`克隆失败：${formatErrorBrief(err)}`);
+    store.showErrorToast(
+      t('biz.cloneAgentFailed', { error: formatErrorBrief(err) }, currentLocale()),
+    );
   }
 }
 
@@ -1464,7 +1537,9 @@ async function handleConfirmDeleteAgent(agentId) {
     }
   } catch (err) {
     store.patchDrawer({ error: { code: err.code, message: err.message } });
-    store.showErrorToast(`删除失败：${formatErrorBrief(err)}`);
+    store.showErrorToast(
+      t('biz.deleteAgentFailed', { error: formatErrorBrief(err) }, currentLocale()),
+    );
   }
 }
 
@@ -1478,7 +1553,9 @@ async function handleConfirmDeletePreset(presetId) {
     store.patchDrawer({ confirmDeletePresetId: null, error: null });
   } catch (err) {
     store.patchDrawer({ error: { code: err.code, message: err.message } });
-    store.showErrorToast(`删除预设失败：${formatErrorBrief(err)}`);
+    store.showErrorToast(
+      t('biz.deletePresetFailed', { error: formatErrorBrief(err) }, currentLocale()),
+    );
   }
 }
 
@@ -1571,6 +1648,9 @@ async function handleSubmitPresetUpdate(presetId, payload) {
 // ---------------------------------------------------------------------------
 
 const railCallbacks = {
+  onToggleLocale() {
+    store.toggleLocale();
+  },
   onSystemPromptModeChange(mode) {
     handleSystemPromptModeChange(mode);
   },
@@ -1968,6 +2048,16 @@ function render(reason, meta = {}) {
     return;
   }
 
+  if (reason === 'locale') {
+    syncDocumentLocale(st.locale);
+    renderRail(railEl, store.getRailState(), railCallbacks);
+    renderWorkspace(workspaceEl, store.getWorkspaceState(), workspaceCallbacks, {
+      reason: 'locale',
+    });
+    renderDrawer(drawerBackdropEl, store.getDrawerState(), drawerCallbacks);
+    return;
+  }
+
   if (railBackdropEl) {
     railBackdropEl.classList.toggle('open', Boolean(st.mobileRailOpen));
   }
@@ -2212,6 +2302,7 @@ window.addEventListener('beforeunload', () => {
   sseClient.close();
 });
 
-// Initial render (shows dimension-preserving skeletons) + bootstrap
+// Initial document locale + render (shows dimension-preserving skeletons) + bootstrap
+syncDocumentLocale(store.getState().locale);
 render('init');
 bootstrap();

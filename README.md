@@ -72,9 +72,9 @@ Multi-agent setups break fast when agents bleed across repositories, inherit you
 | **Async Dispatch + Shell `wait`** | `agent(op="send")` dispatches non-blockingly and returns `turn_id` + `wait_command` (`agy-agent wait <agent_id> --turn <turn_id>`). Calling agents block cleanly in shell instead of burning context tokens polling status. |
 | **Quota-Aware `system_prompt_mode`** | A global switch (`GET/PUT /api/settings` or console topbar) lets new sessions default to **`append`** (standard quota rate via `agy`'s default agent) or opt into **`replace`** (`--agent <id>`, full system prompt replacement). |
 | **5-File MCP Discovery & Live Hot-Reconnect** | Auto-discovers MCP configs across 5 global/project files and supports per-agent or batch `start` / `stop` / `reconnect` with immediate `agy acp` prewarm — reloading updated MCP configs while keeping `conversation_id` history intact. |
-| **Real-Time Web Console & Runtime Manager** | Live SSE token/thinking/tool-call streaming, collapsible project→agent tree, multi-session drawer, 6 slash commands (`/new`, `/compact`, `/model`, `/history`, `/usage`, `/help`), hot model switching, sandboxed HTML previews, live 5h/Weekly quota gauges, and `agy` CLI version/outdated-ACP lifecycle management. |
+| **Real-Time Bilingual Web Console (`EN / 中文`) & Runtime Manager** | Defaults to English with a 1-click `EN / 中文` header toggle persisted across reloads. Live SSE token/thinking/tool-call streaming, collapsible project→agent tree, multi-session drawer, 6 slash commands (`/new`, `/compact`, `/model`, `/history`, `/usage`, `/help`), hot model switching, sandboxed HTML previews, live 5h/Weekly quota gauges, and `agy` CLI version/outdated-ACP lifecycle management. |
 
-> **Note on Web UI language:** All repository documentation, the Python SDK (`libs/agy_sdk`), MCP tool schemas/instructions, CLI help, and REST API contracts are in English. Some labels in the built-in Web Console UI and `/help` page are currently in Chinese — contributions toward full English i18n are very welcome!
+> **Language support:** Both the GitHub homepage (`README.md` / `README.zh-CN.md`) and the local Web Console (`http://127.0.0.1:4319/`) support **English (default)** and **Simplified Chinese** via a 1-click toggle. The Python SDK, MCP tool schemas/instructions, CLI help, and REST API are English; the built-in `/help` page and 3 starter presets currently remain in Chinese (contributions welcome!).
 
 ---
 
@@ -368,6 +368,6 @@ uv run python scripts/gate.py --live-agy
 
 ## Contributing & License
 
-Contributions, bug reports, and English Web UI i18n pull requests are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) for architecture rules and development setup.
+Contributions, bug reports, and localization pull requests (additional languages or `/help` i18n) are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) for architecture rules and development setup.
 
 Licensed under the [MIT License](LICENSE).

@@ -1,6 +1,6 @@
 # Contributing to Antigravity Agent Hub
 
-Thank you for your interest in contributing! Bug reports, documentation improvements, English Web UI i18n, and focused pull requests are all welcome.
+Thank you for your interest in contributing! Bug reports, documentation improvements, localization, and focused pull requests are all welcome.
 
 ## Development Setup
 

@@ -4,6 +4,8 @@
  * Hard rule (Decision #9): Web UI sendMessage and retryTurn ALWAYS send `interrupt: false, wait: false`.
  */
 
+import { t } from '../ui/i18n.js';
+
 export class ApiError extends Error {
   constructor(code, message, { status = 0, details = {} } = {}) {
     super(message || code || 'Request failed');
@@ -24,7 +26,7 @@ function buildQuery(params) {
   return encoded ? `?${encoded}` : '';
 }
 
-async function parseJsonResponse(response, method, path) {
+async function parseJsonResponse(response, method, path, locale) {
   const rawText = await response.text();
   let parsed = null;
   if (rawText) {
@@ -36,7 +38,7 @@ async function parseJsonResponse(response, method, path) {
           status: response.status,
         });
       }
-      throw new ApiError('INVALID_JSON', `响应不是有效的 JSON (${method} ${path})`, {
+      throw new ApiError('INVALID_JSON', t('api.invalidJson', { method, path }, locale), {
         status: response.status,
       });
     }
@@ -47,7 +49,7 @@ async function parseJsonResponse(response, method, path) {
     if (errBody && typeof errBody === 'object') {
       throw new ApiError(
         errBody.code || `HTTP_${response.status}`,
-        errBody.message || response.statusText || '请求失败',
+        errBody.message || response.statusText || t('api.requestFailed', {}, locale),
         { status: response.status, details: errBody.details || {} },
       );
     }
@@ -61,46 +63,49 @@ async function parseJsonResponse(response, method, path) {
   return parsed;
 }
 
-async function requestJson(path, { method = 'GET', body, signal } = {}) {
-  const headers = { Accept: 'application/json' };
-  const init = { method, headers, signal };
+export function createApi({ getLocale } = {}) {
+  const resolveLocale = () => (typeof getLocale === 'function' ? getLocale() : undefined);
 
-  if (body !== undefined) {
-    headers['Content-Type'] = 'application/json';
-    init.body = JSON.stringify(body);
+  async function requestJson(path, { method = 'GET', body, signal } = {}) {
+    const headers = { Accept: 'application/json' };
+    const init = { method, headers, signal };
+
+    if (body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+      init.body = JSON.stringify(body);
+    }
+
+    let response;
+    try {
+      response = await fetch(path, init);
+    } catch (err) {
+      throw new ApiError('NETWORK_ERROR', err?.message || t('api.networkUnreachable', {}, resolveLocale()), {
+        status: 0,
+      });
+    }
+
+    return parseJsonResponse(response, method, path, resolveLocale());
   }
 
-  let response;
-  try {
-    response = await fetch(path, init);
-  } catch (err) {
-    throw new ApiError('NETWORK_ERROR', err?.message || '无法连接到本地 Antigravity Hub 守护进程。', {
-      status: 0,
-    });
+  async function requestFormData(path, formData, { method = 'POST', signal } = {}) {
+    let response;
+    try {
+      response = await fetch(path, {
+        method,
+        headers: { Accept: 'application/json' },
+        body: formData,
+        signal,
+      });
+    } catch (err) {
+      throw new ApiError('NETWORK_ERROR', err?.message || t('api.networkUnreachable', {}, resolveLocale()), {
+        status: 0,
+      });
+    }
+
+    return parseJsonResponse(response, method, path, resolveLocale());
   }
 
-  return parseJsonResponse(response, method, path);
-}
-
-async function requestFormData(path, formData, { method = 'POST', signal } = {}) {
-  let response;
-  try {
-    response = await fetch(path, {
-      method,
-      headers: { Accept: 'application/json' },
-      body: formData,
-      signal,
-    });
-  } catch (err) {
-    throw new ApiError('NETWORK_ERROR', err?.message || '无法连接到本地 Antigravity Hub 守护进程。', {
-      status: 0,
-    });
-  }
-
-  return parseJsonResponse(response, method, path);
-}
-
-export const api = Object.freeze({
+  return Object.freeze({
   getHealth(options) {
     return requestJson('/api/health', options);
   },
@@ -487,4 +492,5 @@ export const api = Object.freeze({
       method: 'DELETE',
     });
   },
-});
+  });
+}

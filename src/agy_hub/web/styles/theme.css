@@ -259,7 +259,7 @@ summary:focus-visible,
   align-items: center;
   justify-content: space-between;
   gap: var(--sp-6);
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
 }
 
 .brand-id {
@@ -267,6 +267,19 @@ summary:focus-visible,
   align-items: center;
   gap: var(--sp-8);
   min-width: 0;
+}
+
+.brand-status {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-4);
+  flex-shrink: 0;
+}
+
+.rail-locale-btn {
+  min-width: 34px;
+  padding: 0 6px;
+  font-weight: 600;
 }
 
 .brand-mark {
@@ -289,15 +302,25 @@ summary:focus-visible,
 }
 
 .brand-actions {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-4);
+  flex-wrap: nowrap;
+}
+
+.brand-actions-right {
   display: inline-flex;
   align-items: center;
   gap: var(--sp-4);
-  flex-wrap: wrap;
   flex-shrink: 0;
 }
 
 .prompt-mode-select {
   height: 24px;
+  max-width: 144px;
+  min-width: 0;
   padding: 0 var(--sp-6);
   border-radius: var(--radius-sm);
   border: 1px solid var(--input-border);

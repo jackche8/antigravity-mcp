@@ -6,6 +6,7 @@
  * Zero network, zero EventSource, zero localStorage, zero biz imports.
  */
 
+import { DEFAULT_LOCALE, t } from './i18n.js';
 import {
   ICONS,
   TOOL_STATUS_META,
@@ -45,16 +46,16 @@ function findDirectChildByAttr(parent, attr, value) {
   return null;
 }
 
-function formatTurnDurationText(agent, turn) {
+function formatTurnDurationText(agent, turn, locale = DEFAULT_LOCALE) {
   if (turn.status === 'running') {
-    return `${formatDurationMs(agent?.elapsed_ms || turn.duration_ms)} (进行中)`;
+    return `${formatDurationMs(agent?.elapsed_ms || turn.duration_ms)} ${t('stream.runningSuffix', {}, locale)}`;
   }
   return formatDurationMs(turn.duration_ms);
 }
 
-function renderToolStatusTag(status) {
+function renderToolStatusTag(status, locale = DEFAULT_LOCALE) {
   const statusLabel = Object.prototype.hasOwnProperty.call(TOOL_STATUS_META, status)
-    ? TOOL_STATUS_META[status]
+    ? t(TOOL_STATUS_META[status].labelKey, {}, locale)
     : String(status || '');
   if (status === 'ok') {
     return `<span class="trace-status-tag is-ok">${ICONS.check}<span>${esc(statusLabel)}</span></span>`;
@@ -84,9 +85,9 @@ function renderTraceBodySkeleton(caption) {
   `;
 }
 
-function renderTraceBodyError(turnId, error) {
+function renderTraceBodyError(turnId, error, locale = DEFAULT_LOCALE) {
   const code = error?.code ? `<span class="mono error-code-label">${esc(error.code)}</span>` : '';
-  const msg = esc(error?.message || '拉取详情失败，请重试');
+  const msg = esc(error?.message || t('stream.traceFetchFailed', {}, locale));
   return `
     <div class="trace-body-error" role="alert">
       <span class="inline-error-text">
@@ -98,12 +99,13 @@ function renderTraceBodyError(turnId, error) {
         class="btn btn-outline btn-xs"
         data-retry-trace="${esc(turnId)}"
         type="button"
-      >${ICONS.refresh}<span>重试</span></button>
+      >${ICONS.refresh}<span>${esc(t('common.retry', {}, locale))}</span></button>
     </div>
   `;
 }
 
 function renderThinkingItemHtml(turn, th, state, isTurnRunning) {
+  const locale = state?.locale ?? DEFAULT_LOCALE;
   const traceKey = `th:${turn.turn_id}:${th.id}`;
   const defaultOpen = isTurnRunning ? Boolean(th.streaming) : DEFAULT_THINKING_EXPANDED;
   const expanded = isTraceExpanded(state, traceKey, defaultOpen);
@@ -115,13 +117,15 @@ function renderThinkingItemHtml(turn, th, state, isTurnRunning) {
   if (expanded) {
     if (!detailLoaded) {
       if (turnFetch?.error) {
-        bodyHtml = renderTraceBodyError(turn.turn_id, turnFetch.error);
+        bodyHtml = renderTraceBodyError(turn.turn_id, turnFetch.error, locale);
       } else {
-        const hint = sizeLabel ? `按需加载思考详情 (${sizeLabel})…` : '按需加载思考详情…';
+        const hint = sizeLabel
+          ? t('stream.loadingThinkingSized', { size: sizeLabel }, locale)
+          : t('stream.loadingThinking', {}, locale);
         bodyHtml = renderTraceBodySkeleton(hint);
       }
     } else {
-      bodyHtml = `<div class="trace-body trace-thinking-prose">${renderMarkdown(th.content || '')}</div>`;
+      bodyHtml = `<div class="trace-body trace-thinking-prose">${renderMarkdown(th.content || '', locale)}</div>`;
     }
   }
 
@@ -136,8 +140,8 @@ function renderThinkingItemHtml(turn, th, state, isTurnRunning) {
         <span class="trace-toggle-left truncate">
           ${expanded ? ICONS.chevronDown : ICONS.chevronRight}
           ${th.streaming ? '<span class="pulse-dot" aria-hidden="true"></span>' : ICONS.thought}
-          <span>${th.streaming ? '思考中' : '思考'}</span>
-          <span class="trace-summary-text truncate">· ${esc(th.summary || '推理过程')}</span>
+          <span>${esc(th.streaming ? t('stream.thinkingLive', {}, locale) : t('stream.thinking', {}, locale))}</span>
+          <span class="trace-summary-text truncate">· ${esc(th.summary || t('stream.reasoningFallback', {}, locale))}</span>
         </span>
         <span class="trace-meta-right mono">
           ${sizeLabel ? `<span class="trace-size-hint">${esc(sizeLabel)}</span>` : ''}
@@ -150,6 +154,7 @@ function renderThinkingItemHtml(turn, th, state, isTurnRunning) {
 }
 
 function renderToolCallItemHtml(turn, tc, state, isTurnRunning) {
+  const locale = state?.locale ?? DEFAULT_LOCALE;
   const traceKey = `tc:${turn.turn_id}:${tc.id}`;
   // All historical tool calls (including error/cancelled) default collapsed; only live running tool expands.
   const defaultOpen = isTurnRunning && tc.status === 'running';
@@ -163,20 +168,20 @@ function renderToolCallItemHtml(turn, tc, state, isTurnRunning) {
   if (expanded) {
     if (!detailLoaded) {
       if (turnFetch?.error) {
-        bodyHtml = renderTraceBodyError(turn.turn_id, turnFetch.error);
+        bodyHtml = renderTraceBodyError(turn.turn_id, turnFetch.error, locale);
       } else {
         const hint = sizeLabel
-          ? `按需加载工具调用参数与输出 (${sizeLabel})…`
-          : '按需加载工具调用参数与输出…';
+          ? t('stream.loadingToolSized', { size: sizeLabel }, locale)
+          : t('stream.loadingTool', {}, locale);
         bodyHtml = renderTraceBodySkeleton(hint);
       }
     } else {
       bodyHtml = `
         <div class="trace-body">
-          <div class="trace-section-label">调用参数 (Arguments)</div>
-          <pre>${esc(tc.args || '（无参数）')}</pre>
-          <div class="trace-section-label">执行输出 (Output)</div>
-          <pre>${esc(tc.output || (tc.status === 'running' ? '等待输出…' : '（无输出）'))}</pre>
+          <div class="trace-section-label">${esc(t('stream.toolArgsLabel', {}, locale))}</div>
+          <pre>${esc(tc.args || t('stream.noArgs', {}, locale))}</pre>
+          <div class="trace-section-label">${esc(t('stream.toolOutputLabel', {}, locale))}</div>
+          <pre>${esc(tc.output || (tc.status === 'running' ? t('stream.waitingOutput', {}, locale) : t('stream.noOutput', {}, locale)))}</pre>
         </div>
       `;
     }
@@ -194,7 +199,7 @@ function renderToolCallItemHtml(turn, tc, state, isTurnRunning) {
           ${expanded ? ICONS.chevronDown : ICONS.chevronRight}
           ${tc.status === 'running' ? '<span class="pulse-dot" aria-hidden="true"></span>' : ICONS.terminal}
           <span class="mono trace-tool-name">${esc(tc.tool_name)}</span>
-          ${renderToolStatusTag(tc.status)}
+          ${renderToolStatusTag(tc.status, locale)}
           ${tc.summary ? `<span class="trace-summary-text mono truncate">${esc(tc.summary)}</span>` : ''}
         </span>
         <span class="trace-meta-right mono">
@@ -208,6 +213,7 @@ function renderToolCallItemHtml(turn, tc, state, isTurnRunning) {
 }
 
 export function renderLoadOlderBannerHtml(agent, state) {
+  const locale = state?.locale ?? DEFAULT_LOCALE;
   const turns = Array.isArray(agent?.turns) ? agent.turns : [];
   const totalTurns = Math.max(turns.length, Number(agent?.total_turns) || 0);
   if (totalTurns === 0) return '';
@@ -221,7 +227,7 @@ export function renderLoadOlderBannerHtml(agent, state) {
       <div class="load-older-bar" data-el="load-older-bar" role="status">
         <button class="load-older-btn is-loading" type="button" disabled>
           <span class="pulse-dot" aria-hidden="true"></span>
-          <span>正在加载更早对话…</span>
+          <span>${esc(t('stream.loadingOlder', {}, locale))}</span>
         </button>
       </div>
     `;
@@ -231,7 +237,7 @@ export function renderLoadOlderBannerHtml(agent, state) {
     const code = pagination.error.code
       ? `<span class="mono error-code-label">${esc(pagination.error.code)}</span>`
       : '';
-    const msg = esc(pagination.error.message || '加载更早对话失败');
+    const msg = esc(pagination.error.message || t('stream.loadOlderFailed', {}, locale));
     return `
       <div class="load-older-bar" data-el="load-older-bar" role="alert">
         <div class="load-older-error">
@@ -239,7 +245,7 @@ export function renderLoadOlderBannerHtml(agent, state) {
           ${code}
           <span class="truncate">${msg}</span>
           <button class="btn btn-outline btn-xs" data-action="load-older" type="button">
-            ${ICONS.refresh}<span>重试</span>
+            ${ICONS.refresh}<span>${esc(t('common.retry', {}, locale))}</span>
           </button>
         </div>
       </div>
@@ -251,8 +257,8 @@ export function renderLoadOlderBannerHtml(agent, state) {
       <div class="load-older-bar" data-el="load-older-bar">
         <button class="load-older-btn" data-action="load-older" type="button">
           ${ICONS.arrowUp}
-          <span>加载更早对话</span>
-          <span class="mono">(剩余 ${remaining} 轮)</span>
+          <span>${esc(t('stream.loadOlder', {}, locale))}</span>
+          <span class="mono">${esc(t('stream.remainingTurns', { count: remaining }, locale))}</span>
         </button>
       </div>
     `;
@@ -260,12 +266,13 @@ export function renderLoadOlderBannerHtml(agent, state) {
 
   return `
     <div class="load-older-bar" data-el="load-older-bar">
-      <span class="load-older-exhausted mono">已加载全部 ${totalTurns} 轮对话 · 会话起点</span>
+      <span class="load-older-exhausted mono">${esc(t('stream.allTurnsLoaded', { count: totalTurns }, locale))}</span>
     </div>
   `;
 }
 
 export function renderTurnHtml(agent, turn, state) {
+  const locale = state?.locale ?? DEFAULT_LOCALE;
   const isTurnRunning = turn.status === 'running';
   const isTurnCancelled = turn.status === 'cancelled';
 
@@ -280,7 +287,7 @@ export function renderTurnHtml(agent, turn, state) {
     .map((tc) => renderToolCallItemHtml(turn, tc, state, isTurnRunning))
     .join('');
 
-  const durationText = formatTurnDurationText(agent, turn);
+  const durationText = formatTurnDurationText(agent, turn, locale);
   const waitCmd = turn.wait_command || `agy-agent wait ${agent.agent_id} --turn ${turn.turn_id}`;
   const hasProse = Boolean(turn.assistant_markdown);
   const showWaitingNote =
@@ -291,16 +298,16 @@ export function renderTurnHtml(agent, turn, state) {
     <article class="turn-block" data-turn-id="${esc(turn.turn_id)}">
       <div class="user-msg-wrap">
         <div class="user-msg-meta">
-          ${renderOriginBadge(turn.source)}
+          ${renderOriginBadge(turn.source, locale)}
           <span class="mono">${esc(turn.turn_id)}</span>
           <span title="${esc(turn.created_at)}">${esc(formatShortTime(turn.created_at))}</span>
           <span class="mono" data-el="turn-duration">· ${esc(durationText)}</span>
           <button
             class="btn btn-ghost btn-xs"
             data-copy-text="${esc(waitCmd)}"
-            data-copy-label="等待命令"
+            data-copy-label="${esc(t('common.copyWaitCommand', {}, locale))}"
             type="button"
-            title="复制该轮次等待命令"
+            title="${esc(t('stream.copyTurnWaitTitle', {}, locale))}"
           >
             ${ICONS.copy}<span class="mono">wait</span>
           </button>
@@ -321,8 +328,8 @@ export function renderTurnHtml(agent, turn, state) {
           hasProse
             ? `
           <div class="assistant-prose">
-            ${renderMarkdown(turn.assistant_markdown)}
-            ${isTurnRunning ? '<span class="streaming-cursor" aria-label="输出中"></span>' : ''}
+            ${renderMarkdown(turn.assistant_markdown, locale)}
+            ${isTurnRunning ? `<span class="streaming-cursor" aria-label="${esc(t('stream.streamingAria', {}, locale))}"></span>` : ''}
           </div>
         `
             : ''
@@ -330,13 +337,13 @@ export function renderTurnHtml(agent, turn, state) {
 
         ${
           showWaitingNote
-            ? `<div class="waiting-note"><span class="pulse-dot" aria-hidden="true"></span><span>正在等待模型输出…</span></div>`
+            ? `<div class="waiting-note"><span class="pulse-dot" aria-hidden="true"></span><span>${esc(t('stream.waitingOutputNote', {}, locale))}</span></div>`
             : ''
         }
 
         ${
           isTurnCancelled
-            ? `<div class="interrupted-note">${ICONS.slash}<span>该轮次已手动停止，已产出上下文已保留。</span></div>`
+            ? `<div class="interrupted-note">${ICONS.slash}<span>${esc(t('stream.turnCancelledNote', {}, locale))}</span></div>`
             : ''
         }
 
@@ -348,7 +355,7 @@ export function renderTurnHtml(agent, turn, state) {
               <span class="error-icon-wrap">${ICONS.alert}</span>
               <div>
                 <div class="mono error-code-label">${esc(turn.error_detail.code || 'ERROR')}</div>
-                <div>${esc(turn.error_detail.message || '执行发生异常')}</div>
+                <div>${esc(turn.error_detail.message || t('stream.turnErrorFallback', {}, locale))}</div>
               </div>
             </div>
             ${
@@ -359,7 +366,7 @@ export function renderTurnHtml(agent, turn, state) {
                 data-retry-turn="${esc(agent.agent_id)}::${esc(turn.turn_id)}"
                 type="button"
               >
-                ${ICONS.refresh}<span>重试本轮</span>
+                ${ICONS.refresh}<span>${esc(t('stream.retryTurn', {}, locale))}</span>
               </button>
             `
                 : ''
@@ -375,6 +382,7 @@ export function renderTurnHtml(agent, turn, state) {
 
 export function renderCompactCardHtml(checkpoint, state) {
   if (!checkpoint || !checkpoint.compact_id) return '';
+  const locale = state?.locale ?? DEFAULT_LOCALE;
   const expanded =
     state?.expandedCompactIds instanceof Set &&
     state.expandedCompactIds.has(checkpoint.compact_id);
@@ -383,13 +391,14 @@ export function renderCompactCardHtml(checkpoint, state) {
   const tokBefore = formatCompactTokens(checkpoint.tokens_before);
   const tokAfter = formatCompactTokens(checkpoint.tokens_after);
   const timeLabel = formatShortTime(checkpoint.created_at);
+  const focusText = focus ? t('stream.compactFocus', { focus }, locale) : '';
 
   return `
-    <section class="compact-block" data-compact-id="${esc(checkpoint.compact_id)}" aria-label="上下文压缩分隔点">
+    <section class="compact-block" data-compact-id="${esc(checkpoint.compact_id)}" aria-label="${esc(t('stream.compactAria', {}, locale))}">
       <div class="compact-divider">
         <span class="compact-divider-label">
           ${ICONS.layers}
-          <span>上下文已压缩 · 新底层上下文起点</span>
+          <span>${esc(t('stream.compactDivider', {}, locale))}</span>
           ${timeLabel ? `<span class="mono">· ${esc(timeLabel)}</span>` : ''}
         </span>
       </div>
@@ -402,8 +411,8 @@ export function renderCompactCardHtml(checkpoint, state) {
         >
           <span class="compact-head-left truncate">
             ${expanded ? ICONS.chevronDown : ICONS.chevronRight}
-            <span>压缩摘要（前 ${covered} 轮）</span>
-            ${focus ? `<span class="compact-focus-chip truncate" title="侧重点：${esc(focus)}">侧重点：${esc(focus)}</span>` : ''}
+            <span>${esc(t('stream.compactSummaryTitle', { count: covered }, locale))}</span>
+            ${focusText ? `<span class="compact-focus-chip truncate" title="${esc(focusText)}">${esc(focusText)}</span>` : ''}
           </span>
           <span class="compact-token-pill mono">${esc(tokBefore)} → ${esc(tokAfter)} tok</span>
         </button>
@@ -412,9 +421,9 @@ export function renderCompactCardHtml(checkpoint, state) {
             ? `
           <div class="compact-card-body">
             <div class="assistant-prose compact-summary-prose">
-              ${renderMarkdown(checkpoint.summary_markdown || '')}
+              ${renderMarkdown(checkpoint.summary_markdown || '', locale)}
             </div>
-            <div class="compact-card-note">上方历史轮次保留供回看，后续新轮次将从此处摘要作为新底层上下文继续对话。</div>
+            <div class="compact-card-note">${esc(t('stream.compactNote', {}, locale))}</div>
           </div>
         `
             : ''
@@ -424,12 +433,14 @@ export function renderCompactCardHtml(checkpoint, state) {
   `;
 }
 
-export function renderCompactingBannerHtml(compacting) {
+export function renderCompactingBannerHtml(compacting, locale = DEFAULT_LOCALE) {
   if (!compacting) return '';
   const focus = String(compacting.focus || '').trim();
   const covered = Number(compacting.covered_turns) || 0;
   const tokBefore = Number(compacting.tokens_before) || 0;
-  const stepText = String(compacting.active_step || '正在压缩当前会话上下文…');
+  const stepText =
+    String(compacting.active_step || '').trim() || t('stream.compactingDefault', {}, locale);
+  const focusText = focus ? t('stream.compactFocus', { focus }, locale) : '';
 
   return `
     <section class="compact-block compacting-banner" data-el="compacting-banner" role="status" aria-busy="true">
@@ -443,15 +454,15 @@ export function renderCompactingBannerHtml(compacting) {
         <div class="compact-card-head compact-card-head-static">
           <span class="compact-head-left truncate">
             <span class="pulse-dot" aria-hidden="true"></span>
-            <span>${covered > 0 ? `正在汇总前 ${covered} 轮上下文摘要` : '正在生成结构化上下文摘要'}</span>
-            ${focus ? `<span class="compact-focus-chip truncate">侧重点：${esc(focus)}</span>` : ''}
+            <span>${esc(covered > 0 ? t('stream.compactingCovered', { count: covered }, locale) : t('stream.compactingGenerating', {}, locale))}</span>
+            ${focusText ? `<span class="compact-focus-chip truncate">${esc(focusText)}</span>` : ''}
           </span>
           ${tokBefore > 0 ? `<span class="compact-token-pill mono">${esc(formatCompactTokens(tokBefore))} tok → …</span>` : ''}
         </div>
         <div class="trace-body-skel">
           <div class="skel skel-line-full"></div>
           <div class="skel skel-line-mid"></div>
-          <div class="compact-card-note">可随时点击右下角「停止」安全取消压缩，不会破坏现有历史对话。</div>
+          <div class="compact-card-note">${esc(t('stream.compactingCancelNote', {}, locale))}</div>
         </div>
       </div>
     </section>
@@ -502,6 +513,7 @@ function renderEntryHtml(agent, entry, state) {
 }
 
 export function renderStreamContentHtml(agent, state) {
+  const locale = state?.locale ?? DEFAULT_LOCALE;
   const turns = Array.isArray(agent?.turns) ? agent.turns : [];
   const compacts = Array.isArray(agent?.compacts) ? agent.compacts : [];
   const compacting = state?.compacting || null;
@@ -523,8 +535,8 @@ export function renderStreamContentHtml(agent, state) {
       <div class="stream-inner">
         <div class="center-state center-state-compact">
           <div class="state-icon-box">${ICONS.spark}</div>
-          <h2 class="state-title">新对话已就绪</h2>
-          <p class="state-desc">当前对话归属 Hub 独立会话库，输入消息后按 Enter 发送，或输入 / 唤起快捷命令菜单。</p>
+          <h2 class="state-title">${esc(t('stream.emptyChatTitle', {}, locale))}</h2>
+          <p class="state-desc">${esc(t('stream.emptyChatDesc', {}, locale))}</p>
         </div>
       </div>
     `;
@@ -537,7 +549,7 @@ export function renderStreamContentHtml(agent, state) {
     <div class="stream-inner">
       <div data-region="load-older">${renderLoadOlderBannerHtml(agent, state)}</div>
       <div class="stream-items" data-region="stream-items">${itemsHtml}</div>
-      <div data-region="compacting-banner">${renderCompactingBannerHtml(compacting)}</div>
+      <div data-region="compacting-banner">${renderCompactingBannerHtml(compacting, locale)}</div>
     </div>
   `;
 }
@@ -671,6 +683,7 @@ export function patchStreamDom(streamEl, agent, state, options = {}) {
     switchedContext = false,
   } = options;
 
+  const locale = state?.locale ?? DEFAULT_LOCALE;
   const turns = Array.isArray(agent?.turns) ? agent.turns : [];
   const compacts = Array.isArray(agent?.compacts) ? agent.compacts : [];
   const compacting = state?.compacting || null;
@@ -696,7 +709,7 @@ export function patchStreamDom(streamEl, agent, state, options = {}) {
   if (switchedContext || streamEl.dataset.streamMode !== 'active' || !itemsEl) {
     streamEl.dataset.streamMode = 'active';
     const loadOlderHtml = renderLoadOlderBannerHtml(agent, state);
-    const compactingHtml = renderCompactingBannerHtml(compacting);
+    const compactingHtml = renderCompactingBannerHtml(compacting, locale);
     const timeline = buildStreamTimelineEntries(agent);
     const renderedEntries = timeline.map((entry) => renderEntryHtml(agent, entry, state));
 
@@ -730,7 +743,7 @@ export function patchStreamDom(streamEl, agent, state, options = {}) {
     const turnNode = findDirectChildByAttr(itemsEl, 'data-turn-id', runningTurn.turn_id);
     const durEl = turnNode?.querySelector('[data-el="turn-duration"]');
     if (durEl) {
-      durEl.textContent = `· ${formatTurnDurationText(agent, runningTurn)}`;
+      durEl.textContent = `· ${formatTurnDurationText(agent, runningTurn, locale)}`;
     }
     return;
   }
@@ -792,7 +805,7 @@ export function patchStreamDom(streamEl, agent, state, options = {}) {
 
   // 5. Patch single /compact checkpoint or compacting progress banner
   if (reason === 'patch-compact' || reason === 'toggle-compact' || reason === 'compact-state') {
-    syncRegionHtml(compactingEl, renderCompactingBannerHtml(compacting));
+    syncRegionHtml(compactingEl, renderCompactingBannerHtml(compacting, locale));
     if (targetCompactId) {
       const cp = compacts.find((c) => c.compact_id === targetCompactId);
       if (cp) patchSingleCompactNode(itemsEl, agent, cp, state);
@@ -810,7 +823,7 @@ export function patchStreamDom(streamEl, agent, state, options = {}) {
   // 6. Patch active streaming/completed turn only
   if (reason === 'patch-turn') {
     syncRegionHtml(loadOlderEl, renderLoadOlderBannerHtml(agent, state));
-    syncRegionHtml(compactingEl, renderCompactingBannerHtml(compacting));
+    syncRegionHtml(compactingEl, renderCompactingBannerHtml(compacting, locale));
     const resolvedId =
       targetTurnId || agent.active_turn_id || (turns.length > 0 ? turns[turns.length - 1].turn_id : null);
     const turn = resolvedId ? turns.find((t) => t.turn_id === resolvedId) : null;
@@ -823,11 +836,11 @@ export function patchStreamDom(streamEl, agent, state, options = {}) {
     return;
   }
 
-  // 7. Generic fallback sync: reconcile in place without wiping identical nodes
+  // 7. Generic fallback sync (including reason === 'locale'): reconcile in place without wiping identical nodes
   syncRegionHtml(loadOlderEl, renderLoadOlderBannerHtml(agent, state));
   reconcileStreamItems(itemsEl, agent, state);
-  syncRegionHtml(compactingEl, renderCompactingBannerHtml(compacting));
-  if (wasNearBottom) {
+  syncRegionHtml(compactingEl, renderCompactingBannerHtml(compacting, locale));
+  if (wasNearBottom && reason !== 'locale') {
     streamEl.scrollTop = streamEl.scrollHeight;
   }
 }

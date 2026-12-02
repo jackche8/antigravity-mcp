@@ -5,10 +5,32 @@
  */
 
 import { filterSlashCommands, isSlashAutocompleteActive } from '../ui/composer_popovers.js';
+import { normalizeLocale, t } from '../ui/i18n.js';
 import { DEFAULT_THINKING_EXPANDED } from '../ui/stream_renderer.js';
 import { loadRecentModels, recordRecentModel } from './slash_commands.js';
 
 const COLLAPSED_PROJECTS_STORAGE_KEY = 'agy_hub_collapsed_projects_v2';
+export const LOCALE_STORAGE_KEY = 'agy_hub_locale_v1';
+
+function loadLocale() {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) {
+      return normalizeLocale(null);
+    }
+    return normalizeLocale(window.localStorage.getItem(LOCALE_STORAGE_KEY));
+  } catch (_err) {
+    return normalizeLocale(null);
+  }
+}
+
+function saveLocale(locale) {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    window.localStorage.setItem(LOCALE_STORAGE_KEY, normalizeLocale(locale));
+  } catch (_err) {
+    // Ignore storage quota or private-mode restrictions.
+  }
+}
 
 function loadCollapsedProjects() {
   try {
@@ -133,7 +155,7 @@ function reconcileCompactingState(state, agentRecord) {
         focus: '',
         covered_turns: 0,
         tokens_before: tokensBefore,
-        active_step: agentRecord.active_step || '正在压缩上下文…',
+        active_step: agentRecord.active_step || '',
       };
     }
     return;
@@ -209,6 +231,7 @@ export function createStore() {
   const listeners = new Set();
 
   const state = {
+    locale: loadLocale(),
     meta: null,
     systemPromptMode: null,
     settingsEditable: false,
@@ -366,8 +389,24 @@ export function createStore() {
       return () => listeners.delete(listener);
     },
 
+    setLocale(nextLocale) {
+      const normalized = normalizeLocale(nextLocale);
+      if (state.locale === normalized) return;
+      state.locale = normalized;
+      saveLocale(normalized);
+      emit('locale');
+    },
+
+    toggleLocale() {
+      const next = state.locale === 'zh' ? 'en' : 'zh';
+      state.locale = next;
+      saveLocale(next);
+      emit('locale');
+    },
+
     getRailState() {
       return {
+        locale: state.locale,
         hubStatus: state.hubStatus,
         meta: state.meta,
         systemPromptMode: state.systemPromptMode,
@@ -398,6 +437,7 @@ export function createStore() {
       const uploadCount = activeId ? Number(state.uploadingCountByAgent[activeId]) || 0 : 0;
       const syncMeta = activeId ? state.draftSyncByAgent[activeId] : null;
       return {
+        locale: state.locale,
         hubStatus: state.hubStatus,
         meta: state.meta,
         projects: state.projects,
@@ -444,6 +484,7 @@ export function createStore() {
         }
       }
       return {
+        locale: state.locale,
         drawer,
         meta: state.meta,
         projects: state.projects,
@@ -912,12 +953,12 @@ export function createStore() {
         focus: String(focus || '').trim(),
         covered_turns: 0,
         tokens_before: tokensBefore,
-        active_step: '正在压缩上下文…',
+        active_step: '',
       };
       updateAgentFields(state, agentId, {
         status: 'running',
         active_turn_id: null,
-        active_step: '正在压缩上下文…',
+        active_step: '',
         elapsed_ms: 0,
       });
       emit('compact-state');
@@ -1215,7 +1256,10 @@ export function createStore() {
 
     showErrorToast(message) {
       errorToastSeq += 1;
-      state.errorToast = { id: errorToastSeq, message: String(message || '操作失败') };
+      state.errorToast = {
+        id: errorToastSeq,
+        message: String(message || t('common.operationFailed', {}, state.locale)),
+      };
       emit('error-toast');
     },
 
@@ -1376,7 +1420,7 @@ export function createStore() {
               ...(updatedAgent || {}),
               active_session_id: session?.session_id || updatedAgent?.active_session_id || null,
               active_session_title:
-                session?.title || updatedAgent?.active_session_title || '新对话',
+                session?.title || updatedAgent?.active_session_title || '',
               turns: [],
               compacts: [],
               total_turns: 0,
@@ -1452,7 +1496,7 @@ export function createStore() {
                   ...(updatedAgent || {}),
                   active_session_id: session?.session_id || updatedAgent?.active_session_id || null,
                   active_session_title:
-                    session?.title || updatedAgent?.active_session_title || '当前对话',
+                    session?.title || updatedAgent?.active_session_title || '',
                   turns: [],
                   compacts: [],
                   total_turns: 0,
@@ -1503,12 +1547,12 @@ export function createStore() {
             focus: payload.focus || '',
             covered_turns: Number(payload.covered_turns) || 0,
             tokens_before: Number(payload.tokens_before) || 0,
-            active_step: payload.active_step || '正在压缩上下文…',
+            active_step: payload.active_step || '',
           };
           updateAgentFields(state, agentId, {
             status: payload.agent_status || 'running',
             active_turn_id: null,
-            active_step: payload.active_step || '正在压缩上下文…',
+            active_step: payload.active_step || '',
             elapsed_ms: 0,
             last_activity_at: ev.timestamp,
           });
@@ -1602,7 +1646,7 @@ export function createStore() {
             updateAgentFields(state, agentId, {
               status: 'interrupted',
               active_turn_id: null,
-              active_step: payload.reason || '上下文压缩已被取消',
+              active_step: payload.reason || '',
               elapsed_ms: 0,
             });
           }
@@ -1634,14 +1678,14 @@ export function createStore() {
             updateAgentFields(state, agentId, {
               status: 'error',
               active_turn_id: null,
-              active_step: '上下文压缩失败',
+              active_step: '',
               elapsed_ms: 0,
             });
           }
           if (state.selectedAgentId === agentId && payload.error) {
             state.composerError = {
               code: payload.error.code || 'COMPACT_FAILED',
-              message: payload.error.message || '上下文压缩失败',
+              message: payload.error.message || t('biz.compactFailed', {}, state.locale),
             };
           }
           emit('compact-state');
@@ -1661,7 +1705,7 @@ export function createStore() {
           updateAgentFields(state, agentId, {
             status: payload.agent_status || 'running',
             active_turn_id: turn.turn_id,
-            active_step: payload.active_step ?? '正在启动回合…',
+            active_step: payload.active_step ?? '',
             elapsed_ms: 0,
             last_activity_at: ev.timestamp || turn.created_at,
             ...(turn.source ? { last_called_by: turn.source } : {}),
@@ -1718,7 +1762,7 @@ export function createStore() {
             } else {
               list.push({
                 id: thinkingId,
-                summary: payload.summary || '思考中…',
+                summary: payload.summary || '',
                 content: payload.delta || '',
                 duration_ms: Number(payload.duration_ms) || 0,
                 streaming: payload.streaming !== undefined ? Boolean(payload.streaming) : true,

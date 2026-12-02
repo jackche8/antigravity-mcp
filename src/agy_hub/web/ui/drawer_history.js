@@ -3,6 +3,7 @@
  * Renders only Hub-owned SessionSummary records; emits user intents via callbacks.
  */
 
+import { DEFAULT_LOCALE, t } from './i18n.js';
 import { ICONS, formatRelativeTime } from './icons.js';
 import { esc } from './markdown.js';
 
@@ -20,13 +21,14 @@ function getHistoryModel(state) {
 }
 
 export function renderHistoryDrawerBody(state) {
+  const locale = state.locale ?? DEFAULT_LOCALE;
   const agent = state.agent;
   if (!agent) {
     return `
       <div class="center-state center-state-compact">
         <div class="state-icon-box">${ICONS.history}</div>
-        <h3 class="state-title">未选中常驻 Agent</h3>
-        <p class="state-desc">请先从左侧项目树选择一个 Agent 后查看其历史对话。</p>
+        <h3 class="state-title">${esc(t('history.unselectedTitle', {}, locale))}</h3>
+        <p class="state-desc">${esc(t('history.unselectedDesc', {}, locale))}</p>
       </div>
     `;
   }
@@ -52,8 +54,8 @@ export function renderHistoryDrawerBody(state) {
           data-field-key="history-search"
           type="search"
           value="${esc(h.query)}"
-          placeholder="搜索会话标题或摘要…"
-          aria-label="搜索历史会话"
+          placeholder="${esc(t('history.searchPlaceholder', {}, locale))}"
+          aria-label="${esc(t('history.searchAria', {}, locale))}"
         />
       </div>
       <button
@@ -63,7 +65,7 @@ export function renderHistoryDrawerBody(state) {
         type="button"
         ${agent.status === 'running' || agent.status === 'closed' ? 'disabled' : ''}
       >
-        ${ICONS.plus}<span>新对话</span>
+        ${ICONS.plus}<span>${esc(t('workspace.newSession', {}, locale))}</span>
       </button>
     </div>
   `;
@@ -84,10 +86,10 @@ export function renderHistoryDrawerBody(state) {
       <div class="inline-error-box inline-error-compact" role="alert">
         <div class="inline-error-text">
           <span class="error-icon-wrap">${ICONS.alert}</span>
-          <div>${h.error.code ? `<span class="mono error-code-label">${esc(h.error.code)}</span> ` : ''}<span>${esc(h.error.message || '加载历史会话失败')}</span></div>
+          <div>${h.error.code ? `<span class="mono error-code-label">${esc(h.error.code)}</span> ` : ''}<span>${esc(h.error.message || t('history.loadFailed', {}, locale))}</span></div>
         </div>
         <button class="btn btn-outline btn-xs" data-action="history-refresh" type="button">
-          ${ICONS.refresh}<span>重试</span>
+          ${ICONS.refresh}<span>${esc(t('common.retry', {}, locale))}</span>
         </button>
       </div>
     `
@@ -96,14 +98,14 @@ export function renderHistoryDrawerBody(state) {
   if (filtered.length === 0) {
     const emptyMsg =
       h.sessions.length === 0
-        ? '当前 Agent 尚未保存历史对话，点击上方「+ 新对话」或在主工作台发送首条消息即可创建。'
-        : '未找到匹配的历史会话，请尝试其他关键字。';
+        ? t('history.emptyNoSessions', {}, locale)
+        : t('history.emptyNoMatches', {}, locale);
     return `
       ${toolbarHtml}
       ${errorHtml}
       <div class="center-state center-state-compact">
         <div class="state-icon-box">${ICONS.history}</div>
-        <h3 class="state-title">${h.sessions.length === 0 ? '暂无历史对话' : '无匹配结果'}</h3>
+        <h3 class="state-title">${esc(h.sessions.length === 0 ? t('history.emptyTitle', {}, locale) : t('history.noMatchTitle', {}, locale))}</h3>
         <p class="state-desc">${esc(emptyMsg)}</p>
       </div>
     `;
@@ -114,13 +116,17 @@ export function renderHistoryDrawerBody(state) {
       const isActive =
         Boolean(session.is_active) || session.session_id === agent.active_session_id;
       const isAskingDel = h.confirmDeleteSessionId === session.session_id;
-      const title = session.title || '未命名会话';
-      const preview = session.preview || '空白会话，等待首条指令';
+      const title = session.title || t('history.untitledSession', {}, locale);
+      const preview = session.preview || t('history.emptyPreview', {}, locale);
       const turnCount = Number.isFinite(Number(session.turn_count)) ? Number(session.turn_count) : 0;
       const compactCount = Number.isFinite(Number(session.compact_count))
         ? Math.max(0, Math.trunc(Number(session.compact_count)))
         : 0;
-      const timeLabel = formatRelativeTime(session.last_activity_at || session.created_at);
+      const timeLabel = formatRelativeTime(session.last_activity_at || session.created_at, locale);
+      const turnsLabel =
+        turnCount === 1
+          ? t('history.turnOne', {}, locale)
+          : t('history.turnMany', { count: turnCount }, locale);
 
       return `
         <div class="session-card ${isActive ? 'is-active' : ''}">
@@ -134,12 +140,12 @@ export function renderHistoryDrawerBody(state) {
             >
               <div class="session-card-top">
                 <span class="session-card-title truncate" title="${esc(title)}">${esc(title)}</span>
-                ${isActive ? '<span class="source-tag catalog-project_agy">当前</span>' : ''}
+                ${isActive ? `<span class="source-tag catalog-project_agy">${esc(t('common.current', {}, locale))}</span>` : ''}
               </div>
               <div class="session-card-preview truncate" title="${esc(preview)}">${esc(preview)}</div>
               <div class="session-card-meta mono">
-                <span>${turnCount} 轮</span>
-                ${compactCount > 0 ? `<span class="session-compact-tag">· 已压缩 ${compactCount} 次</span>` : ''}
+                <span>${esc(turnsLabel)}</span>
+                ${compactCount > 0 ? `<span class="session-compact-tag">${esc(t('history.compactCount', { count: compactCount }, locale))}</span>` : ''}
                 ${timeLabel ? `<span>· ${esc(timeLabel)}</span>` : ''}
               </div>
             </button>
@@ -150,8 +156,8 @@ export function renderHistoryDrawerBody(state) {
                 class="icon-btn icon-btn-danger"
                 type="button"
                 data-ask-delete-session="${esc(session.session_id)}"
-                title="删除该历史会话"
-                aria-label="删除历史会话 ${esc(title)}"
+                title="${esc(t('history.deleteSessionTitle', {}, locale))}"
+                aria-label="${esc(t('history.deleteSessionAria', { title }, locale))}"
               >
                 ${ICONS.trash}
               </button>
@@ -163,15 +169,15 @@ export function renderHistoryDrawerBody(state) {
             isAskingDel && !isActive
               ? `
             <div class="confirm-strip" role="alert">
-              <span>确认删除历史会话「${esc(title)}」？</span>
+              <span>${esc(t('history.confirmDeleteSession', { title }, locale))}</span>
               <div class="row-actions-tight">
-                <button class="btn btn-outline btn-xs" data-action="cancel-delete-session" type="button">取消</button>
+                <button class="btn btn-outline btn-xs" data-action="cancel-delete-session" type="button">${esc(t('common.cancel', {}, locale))}</button>
                 <button
                   class="btn btn-danger-outline btn-xs"
                   data-confirm-delete-session="${esc(session.session_id)}"
                   data-agent-id="${esc(agent.agent_id)}"
                   type="button"
-                >确认删除</button>
+                >${esc(t('common.confirmDelete', {}, locale))}</button>
               </div>
             </div>
           `
@@ -190,10 +196,11 @@ export function renderHistoryDrawerBody(state) {
 }
 
 export function renderHistoryDrawerFooter(state) {
+  const locale = state.locale ?? DEFAULT_LOCALE;
   const h = getHistoryModel(state);
   return `
-    <span class="field-hint">仅展示本 Hub 独立保存的会话 · 共 ${h.sessions.length} 段</span>
-    <button class="btn btn-outline btn-sm" data-action="close-drawer" type="button">关闭</button>
+    <span class="field-hint">${esc(t('history.footerSummary', { count: h.sessions.length }, locale))}</span>
+    <button class="btn btn-outline btn-sm" data-action="close-drawer" type="button">${esc(t('common.close', {}, locale))}</button>
   `;
 }
 

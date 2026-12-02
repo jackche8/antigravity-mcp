@@ -7,6 +7,8 @@
  * Zero network access, zero localStorage, zero biz imports.
  */
 
+import { DEFAULT_LOCALE, t } from './i18n.js';
+
 /**
  * Strip JSONC single-line (`//`) and multi-line (`/* *\/`) comments outside quoted strings,
  * preserving URLs like "http://..." and line structure.
@@ -136,13 +138,13 @@ function formatRecordLines(obj, separator) {
   return lines.join('\n');
 }
 
-function normalizeServerEntry(name, rawCfg) {
+function normalizeServerEntry(name, rawCfg, locale = DEFAULT_LOCALE) {
   const trimmedName = String(name || '').trim();
   if (!trimmedName) {
-    return { error: '存在缺少服务名称 (name) 的 MCP 配置项。' };
+    return { error: t('mcpJson.missingName', {}, locale) };
   }
   if (!isPlainObject(rawCfg)) {
-    return { error: `MCP「${trimmedName}」的配置必须是 JSON 对象。` };
+    return { error: t('mcpJson.entryMustBeObject', { name: trimmedName }, locale) };
   }
 
   const rawUrl = String(rawCfg.url ?? rawCfg.serverUrl ?? '').trim();
@@ -167,7 +169,7 @@ function normalizeServerEntry(name, rawCfg) {
   if (transport === 'http') {
     if (!rawUrl || (!rawUrl.startsWith('http://') && !rawUrl.startsWith('https://'))) {
       return {
-        error: `MCP「${trimmedName}」为 HTTP 模式，请提供以 http:// 或 https:// 开头的 url 或 serverUrl。`,
+        error: t('mcpJson.httpUrlRequired', { name: trimmedName }, locale),
       };
     }
     return {
@@ -188,7 +190,7 @@ function normalizeServerEntry(name, rawCfg) {
   const command = String(rawCfg.command ?? '').trim();
   if (!command) {
     return {
-      error: `MCP「${trimmedName}」为 stdio 模式，请提供启动命令 (command)。`,
+      error: t('mcpJson.stdioCommandRequired', { name: trimmedName }, locale),
     };
   }
 
@@ -211,29 +213,29 @@ function normalizeServerEntry(name, rawCfg) {
  * Parse standard AGY/Claude/Gemini MCP JSON or JSONC text into drawer editable MCP rows.
  * Never throws; returns `{ items: [...] }` on success or `{ error: '...' }` on failure.
  */
-export function parseMcpServersJsonText(text) {
+export function parseMcpServersJsonText(text, locale = DEFAULT_LOCALE) {
   const raw = String(text ?? '').trim();
   if (!raw) {
-    return { error: '请先粘贴标准 MCP Server JSON 配置。' };
+    return { error: t('mcpJson.pasteFirst', {}, locale) };
   }
 
   const cleaned = stripTrailingCommas(stripJsoncComments(raw)).trim();
   if (!cleaned) {
-    return { error: '未检测到有效的 JSON 内容（仅包含注释或空白）。' };
+    return { error: t('mcpJson.emptyContent', {}, locale) };
   }
 
   let parsed;
   try {
     parsed = JSON.parse(cleaned);
   } catch (_err) {
-    return { error: 'JSON 语法无效，请检查引号、逗号与括号是否配对。' };
+    return { error: t('mcpJson.invalidSyntax', {}, locale) };
   }
 
   const pairs = [];
   if (Array.isArray(parsed)) {
     for (const entry of parsed) {
       if (!isPlainObject(entry)) {
-        return { error: '数组中的每一项都必须是包含 name 的 JSON 对象。' };
+        return { error: t('mcpJson.arrayItemsMustBeObjects', {}, locale) };
       }
       pairs.push([entry.name, entry]);
     }
@@ -241,7 +243,7 @@ export function parseMcpServersJsonText(text) {
     let mapObj = parsed;
     if (Object.prototype.hasOwnProperty.call(parsed, 'mcpServers')) {
       if (!isPlainObject(parsed.mcpServers)) {
-        return { error: 'mcpServers 字段必须是对象映射（例如 {"mcpServers": {"name": {...}}}）。' };
+        return { error: t('mcpJson.mcpServersMustBeObject', {}, locale) };
       }
       mapObj = parsed.mcpServers;
     }
@@ -249,16 +251,16 @@ export function parseMcpServersJsonText(text) {
       pairs.push([name, cfg]);
     }
   } else {
-    return { error: 'JSON 根结构必须为对象（mcpServers 或服务映射）或服务数组。' };
+    return { error: t('mcpJson.rootMustBeObjectOrArray', {}, locale) };
   }
 
   if (pairs.length === 0) {
-    return { error: '未解析到任何 MCP Server 配置项。' };
+    return { error: t('mcpJson.noEntriesParsed', {}, locale) };
   }
 
   const items = [];
   for (const [name, cfg] of pairs) {
-    const res = normalizeServerEntry(name, cfg);
+    const res = normalizeServerEntry(name, cfg, locale);
     if (res.error) return { error: res.error };
     items.push(res.item);
   }

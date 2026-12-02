@@ -371,7 +371,7 @@ def test_v2_web_console_real_chain_end_to_end(
         # ------------------------------------------------------------------
         page.goto(live_daemon.base_url, wait_until="domcontentloaded")
         expect(page.locator("#projectDropzone")).to_be_visible(timeout=5000)
-        expect(page.locator('[data-el="hub-pill"]')).not_to_contain_text("断连", timeout=5000)
+        expect(page.locator('[data-el="hub-pill"]')).not_to_contain_text("Offline", timeout=5000)
 
         tokens = page.evaluate(
             """() => {
@@ -594,7 +594,7 @@ def test_v2_web_console_real_chain_end_to_end(
             "claude-opus-5-5-high", timeout=5000
         )
         expect(page.locator(".drawer-body")).to_contain_text("pasted_api")
-        expect(page.locator('[data-el="inspector-last-called-by"]')).to_contain_text("尚未调用")
+        expect(page.locator('[data-el="inspector-last-called-by"]')).to_contain_text("Not called")
         page.locator('[data-action="close-drawer"]').first.click()
         _assert_no_success_toast(page)
 
@@ -752,10 +752,10 @@ def test_v2_web_console_real_chain_end_to_end(
         _assert_no_horizontal_overflow(page, "mobile-375x812")
         page.set_viewport_size({"width": 1280, "height": 800})
 
-        # Two-step delete Agent in Inspector -> verify last_called_by='人工' & uploads removed!
+        # Two-step delete Agent in Inspector -> verify last_called_by='Human' & uploads removed!
         page.locator("#btnOpenInspector").click()
         expect(page.locator('[data-el="inspector-last-called-by"]')).to_contain_text(
-            "人工", timeout=5000
+            "Human", timeout=5000
         )
         page.locator(f'[data-ask-delete-agent="{agent_id}"]').click()
         page.locator(f'[data-confirm-delete-agent="{agent_id}"]').click()
@@ -929,7 +929,7 @@ def test_v3_lightweight_stream_model_picker_slash_and_compact_real_chain(
         reduction = 1.0 - (summary_detail_bytes[-1] / full_bytes)
         assert reduction >= 0.90, f"Expected >=90% payload drop, got {reduction:.2%}"
 
-        expect(page.locator('[data-action="load-older"]')).to_contain_text("剩余 5 轮")
+        expect(page.locator('[data-action="load-older"]')).to_contain_text("5 remaining")
         # All 10 historical thinking & tool calls (incl. error tool on turn #14) default collapsed
         assert page.locator('button[data-toggle-thinking][aria-expanded="true"]').count() == 0
         assert page.locator('button[data-toggle-tool][aria-expanded="true"]').count() == 0
@@ -1008,7 +1008,7 @@ def test_v3_lightweight_stream_model_picker_slash_and_compact_real_chain(
         )
         page.locator('[data-action="load-older"]').click()
         expect(page.locator(".turn-block")).to_have_count(15, timeout=5000)
-        expect(page.locator(".load-older-exhausted")).to_contain_text("已加载全部 15 轮对话")
+        expect(page.locator(".load-older-exhausted")).to_contain_text("All 15 turns loaded")
         scroll_top_after = stream_el.evaluate("el => el.scrollTop")
         assert scroll_top_after > 200, (
             f"Expected scrollTop compensation > 200, got {scroll_top_after}"
@@ -1040,7 +1040,7 @@ def test_v3_lightweight_stream_model_picker_slash_and_compact_real_chain(
 
         # Wait for the real 1-second elapsed timer tick to patch ONLY the running turn's duration
         running_dur = page.locator(".turn-block").last.locator('[data-el="turn-duration"]')
-        expect(running_dur).to_have_text(re.compile(r"· [1-9]\.\ds \(进行中\)"), timeout=5000)
+        expect(running_dur).to_have_text(re.compile(r"· [1-9]\.\ds \(running\)"), timeout=5000)
         assert _read_dom_identity(page, target_tid) == "kept"
 
         # Verify Decision #9 running-state locks right while [HOLD] is active!
@@ -1056,7 +1056,7 @@ def test_v3_lightweight_stream_model_picker_slash_and_compact_real_chain(
 
         page.locator("#btnModelPicker").click()
         expect(page.locator('[data-el="model-popover"] .popover-notice-bar')).to_contain_text(
-            "运行中", timeout=5000
+            "running", timeout=5000
         )
         expect(page.locator('[data-pick-model="claude-opus-5-5-medium"]')).to_be_disabled()
         page.keyboard.press("Escape")
@@ -1211,7 +1211,7 @@ def test_v3_lightweight_stream_model_picker_slash_and_compact_real_chain(
         composer.press("Enter")
         compact_block = page.locator(".compact-block[data-compact-id]").first
         expect(compact_block).to_be_visible(timeout=8000)
-        expect(compact_block.locator(".compact-divider-label")).to_contain_text("上下文已压缩")
+        expect(compact_block.locator(".compact-divider-label")).to_contain_text("Context compacted")
         expect(compact_block.locator(".compact-focus-chip")).to_contain_text("保留E2E契约")
         expect(compact_block.locator(".compact-token-pill")).to_contain_text("64.0k →")
         # Newly created checkpoint auto-expands -> toggle collapses & re-expands cleanly
@@ -1376,7 +1376,7 @@ def test_v4_runtime_version_management_and_usage_drop_real_chain(
         page.goto(v4_daemon.base_url, wait_until="domcontentloaded")
         expect(page.locator(f'[data-select-agent="{idle_agent_id}"]')).to_be_visible(timeout=5000)
         expect(page.locator('[data-el="rail-cli-ver"]')).to_have_text("agy v1.5.16", timeout=5000)
-        expect(page.locator('[data-el="rail-cli-badge"]')).to_contain_text("就绪", timeout=5000)
+        expect(page.locator('[data-el="rail-cli-badge"]')).to_contain_text("Ready", timeout=5000)
         initial_footer_h = page.locator("#btnOpenQuota").evaluate(
             "el => Math.round(el.getBoundingClientRect().height * 10) / 10"
         )
@@ -1395,7 +1395,7 @@ def test_v4_runtime_version_management_and_usage_drop_real_chain(
         # Must reflect post-compaction 53.7k / 1.0M, NEVER stuck at high-water 530.0k!
         expect(page.locator(".token-meter")).to_contain_text("53.7k / 1.0M", timeout=5000)
         assert "530" not in page.locator(".token-meter").inner_text()
-        assert page.locator("text=自动压缩阈值").count() == 0
+        assert page.locator("text=/auto.?compact threshold|自动压缩阈值/i").count() == 0
 
         # Reload verifies reduced 53.7k / 1.0M persisted cleanly in SQLite
         page.reload(wait_until="domcontentloaded")
@@ -1431,7 +1431,7 @@ def test_v4_runtime_version_management_and_usage_drop_real_chain(
         # ------------------------------------------------------------------
         page.locator("#btnOpenQuota").click()
         expect(page.locator('[data-el="drawer-title"]')).to_have_text(
-            "运行环境与额度", timeout=5000
+            "Runtime & Quota", timeout=5000
         )
         expect(page.locator('[data-el="runtime-disk-version"]')).to_have_text(
             "v1.5.16", timeout=5000
@@ -1445,7 +1445,7 @@ def test_v4_runtime_version_management_and_usage_drop_real_chain(
                 "AGY_UPDATE_FAILED", timeout=8000
             )
             expect(page.locator('[data-el="rail-cli-badge"]')).to_contain_text(
-                "更新失败", timeout=5000
+                "Update failed", timeout=5000
             )
             err_footer_h = page.locator("#btnOpenQuota").evaluate(
                 "el => Math.round(el.getBoundingClientRect().height * 10) / 10"
@@ -1458,19 +1458,21 @@ def test_v4_runtime_version_management_and_usage_drop_real_chain(
 
         # ------------------------------------------------------------------
         # 3. Retry manual `agy update` (1.5.16 -> 1.5.17) via inline error Retry button:
-        #    auto-recycles idle outdated process & flags running outdated process (`1 旧版`)
+        #    auto-recycles idle outdated process & flags running outdated process (`1 outdated`)
         # ------------------------------------------------------------------
         page.locator('[data-el="runtime-update-error"] [data-action="runtime-update"]').click()
         expect(page.locator('[data-el="runtime-disk-version"]')).to_have_text(
             "v1.5.17", timeout=8000
         )
         expect(page.locator('[data-el="runtime-status-badge"]')).to_contain_text(
-            "已更新 1.5.16 → 1.5.17", timeout=5000
+            "Updated 1.5.16 → 1.5.17", timeout=5000
         )
         expect(page.locator('[data-el="rail-cli-ver"]')).to_have_text("agy v1.5.17", timeout=5000)
-        expect(page.locator('[data-el="rail-cli-badge"]')).to_contain_text("1 旧版", timeout=5000)
+        expect(page.locator('[data-el="rail-cli-badge"]')).to_contain_text(
+            "1 outdated", timeout=5000
+        )
         expect(page.locator('[data-el="runtime-action-notice"]')).to_contain_text(
-            "自动回收 1 个空闲旧进程", timeout=5000
+            "automatically recycled 1 idle outdated process(es)", timeout=5000
         )
         expect(
             page.locator(f'[data-runtime-resume-agent="{running_agent_id}"]')
@@ -1480,7 +1482,7 @@ def test_v4_runtime_version_management_and_usage_drop_real_chain(
         ).to_have_count(0, timeout=5000)
 
         # ------------------------------------------------------------------
-        # 4. Both idle & running outdated processes (`2 旧版`):
+        # 4. Both idle & running outdated processes (`2 outdated`):
         #    respawn Idle Agent on v1.5.17, bump disk to v1.5.18, test manual batch idle
         #    recycle + per-process interrupt-and-resume + responsive 1280x800 & 375x812
         # ------------------------------------------------------------------
@@ -1500,12 +1502,14 @@ def test_v4_runtime_version_management_and_usage_drop_real_chain(
         expect(page.locator('[data-el="runtime-disk-version"]')).to_have_text(
             "v1.5.18", timeout=5000
         )
-        expect(page.locator('[data-el="rail-cli-badge"]')).to_contain_text("2 旧版", timeout=5000)
+        expect(page.locator('[data-el="rail-cli-badge"]')).to_contain_text(
+            "2 outdated", timeout=5000
+        )
         expect(page.locator('[data-action="runtime-recycle-idle"]')).to_contain_text(
-            "回收全部空闲旧进程 (1)", timeout=5000
+            "Recycle Idle Outdated (1)", timeout=5000
         )
         expect(page.locator('[data-action="runtime-resume-running"]')).to_contain_text(
-            "打断并切新版续跑 (1)", timeout=5000
+            "Interrupt & Resume (1)", timeout=5000
         )
         stale_footer_h = page.locator("#btnOpenQuota").evaluate(
             "el => Math.round(el.getBoundingClientRect().height * 10) / 10"
@@ -1538,9 +1542,11 @@ def test_v4_runtime_version_management_and_usage_drop_real_chain(
             )
         page.set_viewport_size({"width": 1280, "height": 800})
 
-        # Manual batch idle recycle -> removes Idle Agent from live pool (2 旧版 -> 1 旧版)
+        # Manual batch idle recycle -> removes Idle Agent from live pool (2 outdated -> 1 outdated)
         page.locator('[data-action="runtime-recycle-idle"]').click()
-        expect(page.locator('[data-el="rail-cli-badge"]')).to_contain_text("1 旧版", timeout=8000)
+        expect(page.locator('[data-el="rail-cli-badge"]')).to_contain_text(
+            "1 outdated", timeout=8000
+        )
         expect(
             page.locator(f'[data-runtime-process-row="{idle_agent_id}"]')
         ).to_have_count(0, timeout=5000)
@@ -1549,8 +1555,10 @@ def test_v4_runtime_version_management_and_usage_drop_real_chain(
         page.locator(f'[data-runtime-resume-agent="{running_agent_id}"]').click()
         expect(
             page.locator(f'[data-runtime-process-row="{running_agent_id}"]')
-        ).to_contain_text("v1.5.18 · 最新", timeout=10000)
-        expect(page.locator('[data-el="rail-cli-badge"]')).not_to_contain_text("旧版", timeout=5000)
+        ).to_contain_text("v1.5.18 · Latest", timeout=10000)
+        expect(page.locator('[data-el="rail-cli-badge"]')).not_to_contain_text(
+            "outdated", timeout=5000
+        )
 
         # ------------------------------------------------------------------
         # 5. Out-of-band SSE `runtime.updated` push updates left rail & drawer live
@@ -1559,9 +1567,11 @@ def test_v4_runtime_version_management_and_usage_drop_real_chain(
         ext_update = page.request.post(f"{v4_daemon.base_url}/api/runtime/update")
         assert ext_update.status == 200, ext_update.text()
         expect(page.locator('[data-el="runtime-status-badge"]')).to_contain_text(
-            "已是最新 1.5.18", timeout=5000
+            "Up to date 1.5.18", timeout=5000
         )
-        expect(page.locator('[data-el="rail-cli-badge"]')).to_contain_text("已最新", timeout=5000)
+        expect(page.locator('[data-el="rail-cli-badge"]')).to_contain_text(
+            "Up to date", timeout=5000
+        )
         latest_footer_h = page.locator("#btnOpenQuota").evaluate(
             "el => Math.round(el.getBoundingClientRect().height * 10) / 10"
         )
@@ -1772,15 +1782,17 @@ def test_v5_mcp_controls_and_batch_reconnect_real_chain(
         # Open Inspector directly to MCP section via topbar light entry
         topbar_mcp_btn.click()
         expect(page.locator('[data-el="drawer-title"]')).to_have_text(
-            "Agent 配置与控制", timeout=5000
+            "Agent Config & Control", timeout=5000
         )
         expect(page.locator('[data-section="inspector-mcps"]')).to_be_visible(timeout=5000)
-        expect(page.locator('[data-agent-mcp-row="ppwiki"]')).to_contain_text("已启用")
-        expect(page.locator('[data-agent-mcp-row="codegraph"]')).to_contain_text("继承")
+        expect(page.locator('[data-agent-mcp-row="ppwiki"]')).to_contain_text("Enabled")
+        expect(page.locator('[data-agent-mcp-row="codegraph"]')).to_contain_text("Inherited")
         expect(page.locator('[data-agent-mcp-row="codegraph"]')).to_contain_text("ENV:GLOBAL_TOKEN")
-        expect(page.locator('[data-agent-mcp-row="custom_api"]')).to_contain_text("自定义")
+        expect(page.locator('[data-agent-mcp-row="custom_api"]')).to_contain_text("Custom")
         expect(page.locator('[data-agent-mcp-row="custom_api"]')).to_contain_text("HDR:X-Api-Key")
-        expect(page.locator('[data-agent-mcp-row="agy-hub"]')).to_contain_text("防套娃已禁用")
+        expect(page.locator('[data-agent-mcp-row="agy-hub"]')).to_contain_text(
+            "Blocked (anti-recursion)"
+        )
         expect(
             page.locator('[data-agent-mcp-row="agy-hub"] [data-mcp-toggle="agy-hub"]')
         ).to_be_disabled()
@@ -1814,9 +1826,9 @@ def test_v5_mcp_controls_and_batch_reconnect_real_chain(
         # ------------------------------------------------------------------
         page.locator('[data-mcp-toggle="ppwiki"]').click()
         expect(page.locator('[data-agent-mcp-row="ppwiki"]')).to_contain_text(
-            "已停用", timeout=8000
+            "Stopped", timeout=8000
         )
-        expect(page.locator('[data-mcp-toggle="ppwiki"]')).to_have_text("启动", timeout=5000)
+        expect(page.locator('[data-mcp-toggle="ppwiki"]')).to_have_text("Start", timeout=5000)
         expect(page.locator('[data-mcp-reconnect="ppwiki"]')).to_be_disabled()
         expect(topbar_mcp_btn).to_contain_text("MCP 3/5", timeout=5000)
 
@@ -1831,7 +1843,7 @@ def test_v5_mcp_controls_and_batch_reconnect_real_chain(
         # Edit Agent form round-trip MUST preserve catalog_refs enabled=false (normalizeCatalogRefs)
         page.locator(f'[data-edit-agent="{agent1_id}"]').click()
         expect(page.locator('[data-el="drawer-title"]')).to_have_text(
-            "编辑 Agent 配置", timeout=5000
+            "Edit Agent Configuration", timeout=5000
         )
         page.locator('[data-action="submit-form"]').click()
         expect(page.locator("#drawerBackdrop")).not_to_have_class(
@@ -1839,13 +1851,13 @@ def test_v5_mcp_controls_and_batch_reconnect_real_chain(
         )
         topbar_mcp_btn.click()
         expect(page.locator('[data-agent-mcp-row="ppwiki"]')).to_contain_text(
-            "已停用", timeout=5000
+            "Stopped", timeout=5000
         )
 
         # Re-start ppwiki
         page.locator('[data-mcp-toggle="ppwiki"]').click()
         expect(page.locator('[data-agent-mcp-row="ppwiki"]')).to_contain_text(
-            "已启用", timeout=8000
+            "Enabled", timeout=8000
         )
         expect(topbar_mcp_btn).to_contain_text("MCP 4/5", timeout=5000)
 
@@ -1858,7 +1870,7 @@ def test_v5_mcp_controls_and_batch_reconnect_real_chain(
         )
         page.locator('[data-mcp-reconnect="ppwiki"]').click()
         expect(page.locator('[data-el="agent-mcp-notice"]')).to_contain_text(
-            "已重连 MCP「ppwiki」", timeout=8000
+            'Reconnected MCP "ppwiki"', timeout=8000
         )
         expect(page.locator('[data-agent-mcp-row="ppwiki"]')).to_contain_text(
             "--v5-reloaded", timeout=5000
@@ -1906,9 +1918,11 @@ def test_v5_mcp_controls_and_batch_reconnect_real_chain(
             expect(
                 page.locator('[data-agent-mcp-row="ppwiki"] [data-el="agent-mcp-row-error"]')
             ).to_contain_text("MCP_RECONNECT_FAILED", timeout=5000)
-            expect(topbar_mcp_btn).to_contain_text("异常", timeout=5000)
+            expect(topbar_mcp_btn).to_contain_text(
+                re.compile(r"MCP (?:Error|\d+ err)"), timeout=5000
+            )
             expect(page.locator('[data-el="rail-cli-badge"]')).to_contain_text(
-                "MCP 异常", timeout=5000
+                "MCP Error", timeout=5000
             )
         finally:
             allow_error_status.discard(502)
@@ -1922,7 +1936,7 @@ def test_v5_mcp_controls_and_batch_reconnect_real_chain(
         )
         page.locator('[data-agent-mcp-row="ppwiki"] [data-el="agent-mcp-row-error"] button').click()
         expect(page.locator('[data-agent-mcp-row="ppwiki"]')).to_contain_text(
-            "已启用", timeout=8000
+            "Enabled", timeout=8000
         )
         expect(page.locator('[data-agent-mcp-row="ppwiki"]')).to_contain_text(
             "--v5-recovered", timeout=5000
@@ -1930,7 +1944,7 @@ def test_v5_mcp_controls_and_batch_reconnect_real_chain(
         expect(page.locator('[data-el="agent-mcp-row-error"]')).to_have_count(0, timeout=5000)
         expect(topbar_mcp_btn).to_contain_text("MCP 4/5", timeout=5000)
         expect(page.locator('[data-el="rail-cli-badge"]')).not_to_contain_text(
-            "MCP 异常", timeout=5000
+            "MCP Error", timeout=5000
         )
 
         # ------------------------------------------------------------------
@@ -1959,10 +1973,10 @@ def test_v5_mcp_controls_and_batch_reconnect_real_chain(
         )
         expect(page.locator('[data-mcp-toggle="ppwiki"]')).to_be_disabled()
         expect(page.locator('[data-mcp-reconnect-all="true"]')).to_contain_text(
-            "打断并重连续跑", timeout=5000
+            "Interrupt & Reconnect All", timeout=5000
         )
         expect(page.locator('[data-mcp-reconnect="ppwiki"]')).to_contain_text(
-            "打断重连", timeout=5000
+            "Interrupt & Sync", timeout=5000
         )
 
         # ------------------------------------------------------------------
@@ -1971,13 +1985,15 @@ def test_v5_mcp_controls_and_batch_reconnect_real_chain(
         page.locator('[data-action="close-drawer"]').first.click()
         page.locator("#btnOpenQuota").click()
         expect(page.locator('[data-el="drawer-title"]')).to_have_text(
-            "运行环境与额度", timeout=5000
+            "Runtime & Quota", timeout=5000
         )
         batch_row = page.locator('[data-batch-mcp-row="ppwiki"]')
         expect(batch_row).to_be_visible(timeout=5000)
-        expect(batch_row).to_contain_text("1 空闲 / 1 运行中", timeout=5000)
-        expect(page.locator('[data-batch-mcp-idle="ppwiki"]')).to_contain_text("重连空闲 (1)")
-        expect(page.locator('[data-batch-mcp-interrupt="ppwiki"]')).to_contain_text("打断续跑 (1)")
+        expect(batch_row).to_contain_text("1 idle / 1 running", timeout=5000)
+        expect(page.locator('[data-batch-mcp-idle="ppwiki"]')).to_contain_text("Reconnect Idle (1)")
+        expect(page.locator('[data-batch-mcp-interrupt="ppwiki"]')).to_contain_text(
+            "Interrupt & Resume (1)"
+        )
 
         _assert_no_horizontal_overflow(page, "v5-batch-desktop-1280x800")
         if screenshot_dir is not None:
@@ -1998,7 +2014,7 @@ def test_v5_mcp_controls_and_batch_reconnect_real_chain(
             )
         page.set_viewport_size({"width": 1280, "height": 800})
 
-        # Update disk ppwiki config for batch reload & click `重连空闲 (1)`
+        # Update disk ppwiki config for batch reload & click `Reconnect Idle (1)`
         ppwiki_cfg_path.write_text(
             json.dumps(
                 {"mcpServers": {"ppwiki": {"command": "ppwiki", "args": ["--v5-batch-v2"]}}}
@@ -2007,23 +2023,23 @@ def test_v5_mcp_controls_and_batch_reconnect_real_chain(
         )
         page.locator('[data-batch-mcp-idle="ppwiki"]').click()
         expect(batch_row.locator('[data-el="batch-skip-notice"]')).to_contain_text(
-            "已重连 1 个 Agent；1 个运行中 Agent 已按保护策略跳过 (409 AGENT_BUSY)",
+            "Reconnected 1 Agent(s); skipped 1 running Agent(s) for safety (409 AGENT_BUSY)",
             timeout=10000,
         )
         expect(page.locator('[data-el="mcps-runtime-notice"]')).to_contain_text(
-            "已重连 1 个空闲 Agent", timeout=5000
+            "Reconnected 1 idle Agent(s)", timeout=5000
         )
         # Running agent must still be running (never killed by idle batch reconnect!)
         expect(page.locator(f'[data-select-agent="{agent2_id}"].is-running')).to_be_visible(
             timeout=5000
         )
 
-        # Explicit `打断续跑 (1)` interrupts Agent 2, prewarms with --v5-batch-v2 & resumes
+        # Explicit `Interrupt & Resume (1)` interrupts Agent 2, prewarms --v5-batch-v2 & resumes
         page.locator('[data-batch-mcp-interrupt="ppwiki"]').click()
         expect(page.locator('[data-el="mcps-runtime-notice"]')).to_contain_text(
-            "已打断并续跑 1 个运行中 Agent", timeout=10000
+            "Interrupted & resumed 1 running Agent(s)", timeout=10000
         )
-        expect(batch_row).to_contain_text("2 空闲", timeout=10000)
+        expect(batch_row).to_contain_text("2 idle", timeout=10000)
         expect(page.locator('[data-batch-mcp-interrupt="ppwiki"]')).to_have_count(0, timeout=8000)
 
         # Verify Agent 2 actually loaded `--v5-batch-v2` in its live fake_acp process
@@ -2067,3 +2083,325 @@ def test_v5_mcp_controls_and_batch_reconnect_real_chain(
                 page.request.delete(f"{daemon.base_url}/api/agents/{aid}")
         context.close()
         daemon.stop()
+
+
+def test_v6_bilingual_i18n_toggle_persistence_and_focus_preservation_real_chain(
+    live_daemon: LiveDaemonHandle,
+    browser: Browser,
+) -> None:
+    """Real-chain Playwright E2E for bilingual EN (default) / ZH Web Console i18n.
+
+    Covers against the module-scoped real localhost Daemon (zero mocks, no extra server):
+    1. Fresh context defaults to English (`<html lang="en">`, English title & chrome, 2-row
+       rail header, toggle button `"中文"`, zero overflow at 1280x800 and 375x812 with mobile
+       rail closed and open).
+    2. Live in-place EN -> ZH toggle updates document metadata, rail `<select>` options,
+       workspace chrome, composer placeholder, and open model popover while preserving DOM
+       node identity of `[data-el="search-input"]`, `#composerInput`, and `#modelSearchInput`
+       plus the unsent composer draft, and persisting `agy_hub_locale_v1 = "zh"`.
+    3. Reload preserves `"zh"`; corrupt `localStorage` value falls back cleanly to `"en"`.
+    4. Private-mode `localStorage` SecurityError throws fall back cleanly to `"en"` and allow
+       in-memory toggling to `"zh"` with zero console or uncaught page errors.
+    """
+    context = browser.new_context(viewport={"width": 1280, "height": 800})
+    page = context.new_page()
+
+    console_errors: list[str] = []
+    page_errors: list[str] = []
+    unexpected_http_errors: list[str] = []
+    external_requests: list[str] = []
+
+    def _on_request(req: Any) -> None:
+        parsed = urlparse(req.url)
+        if parsed.scheme in ("http", "https") and parsed.hostname not in ("127.0.0.1", "localhost"):
+            external_requests.append(req.url)
+
+    def _on_response(resp: Any) -> None:
+        if resp.status >= 400:
+            unexpected_http_errors.append(f"{resp.status} {resp.request.method} {resp.url}")
+
+    page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+    page.on("pageerror", lambda err: page_errors.append(str(err)))
+    page.on("request", _on_request)
+    page.on("response", _on_response)
+
+    agent_id = ""
+    try:
+        # Seed a dedicated persistent agent via real REST API
+        create_resp = page.request.post(
+            f"{live_daemon.base_url}/api/agents",
+            data=json.dumps({"name": "Bilingual E2E Agent", "cwd": str(live_daemon.proj_a)}),
+            headers={"Content-Type": "application/json"},
+        )
+        assert create_resp.status == 201, create_resp.text()
+        agent_id = create_resp.json()["agent_id"]
+
+        # ------------------------------------------------------------------
+        # 1. Fresh context (empty localStorage) -> English default + 2-row header + responsive
+        # ------------------------------------------------------------------
+        page.goto(live_daemon.base_url, wait_until="domcontentloaded")
+        expect(page.locator(f'[data-select-agent="{agent_id}"]')).to_be_visible(timeout=5000)
+
+        assert page.evaluate("() => document.documentElement.lang") == "en"
+        assert page.title() == "Antigravity Agent Hub — Persistent Agent Console"
+        expect(page.locator("#rail")).to_have_attribute("aria-label", "Projects and Agents tree")
+        expect(page.locator("#drawerBackdrop")).to_have_attribute(
+            "aria-label", "Inspector and configuration drawer"
+        )
+        expect(page.locator('[data-el="locale-toggle"]')).to_have_text("中文")
+
+        # Verify 2-row .rail-header layout and zero internal rail horizontal overflow
+        header_geom = page.evaluate(
+            """() => {
+                const rail = document.querySelector('#rail');
+                const row1 = document.querySelector('.rail-header .brand-row');
+                const row2 = document.querySelector('.rail-header .brand-actions');
+                if (!rail || !row1 || !row2) return null;
+                const r1 = row1.getBoundingClientRect();
+                const r2 = row2.getBoundingClientRect();
+                return {
+                    row1Bottom: r1.bottom,
+                    row2Top: r2.top,
+                    railScrollW: rail.scrollWidth,
+                    railClientW: rail.clientWidth,
+                };
+            }"""
+        )
+        assert header_geom is not None
+        assert header_geom["row2Top"] >= header_geom["row1Bottom"] - 1, (
+            f"Expected 2-row .rail-header (.brand-actions below .brand-row), got {header_geom}"
+        )
+        assert header_geom["railScrollW"] <= header_geom["railClientW"] + 1, (
+            f"Rail horizontal overflow in EN: {header_geom}"
+        )
+
+        # Rail English labels (select options, links, filters, dropzone, footer)
+        expect(
+            page.locator('[data-el="system-prompt-mode"] option[value="append"]')
+        ).to_have_text("Append")
+        expect(
+            page.locator('[data-el="system-prompt-mode"] option[value="replace"]')
+        ).to_have_text("Replace · High")
+        expect(page.locator('[data-el="help-link"]')).to_have_text("Help")
+        expect(page.locator('[data-el="presets-btn-label"]')).to_have_text("Presets")
+        expect(page.locator('[data-el="search-input"]')).to_have_attribute(
+            "placeholder", "Search projects, Agents, or models…"
+        )
+        expect(page.locator('[data-origin-filter="all"]')).to_have_text("All")
+        expect(page.locator('[data-origin-filter="human"]')).to_have_text("Human")
+        expect(page.locator('[data-el="dropzone-label"]')).to_have_text(
+            "Drop folder or click to add project"
+        )
+        expect(page.locator('[data-el="dropzone-tag"]')).to_have_text("+ Project")
+        expect(page.locator("#btnOpenQuota")).to_contain_text("Runtime & Quota")
+
+        # Select agent and verify English workspace + composer chrome
+        page.locator(f'[data-select-agent="{agent_id}"]').click()
+        expect(page.locator("#workspace")).to_have_attribute(
+            "data-active-agent-id", agent_id, timeout=5000
+        )
+        expect(page.locator("#btnNewSession")).to_contain_text("New Chat")
+        expect(page.locator("#btnOpenInspector")).to_contain_text("Config")
+        expect(page.locator("#btnSend")).to_contain_text("Send")
+        expect(page.locator("#btnAttachFile")).to_contain_text("Attach")
+        expect(page.locator("#btnSlashMenu")).to_contain_text("/ Commands")
+        expect(page.locator("#composerInput")).to_have_attribute(
+            "placeholder", re.compile(r"Message Bilingual E2E Agent")
+        )
+
+        # Desktop 1280x800 & Mobile 375x812 (rail closed AND open) zero overflow in EN
+        _assert_no_horizontal_overflow(page, "v6-en-desktop-1280x800")
+        page.set_viewport_size({"width": 375, "height": 812})
+        _assert_no_horizontal_overflow(page, "v6-en-mobile-375x812-rail-closed")
+        page.locator('[data-action="toggle-rail"]').click()
+        expect(page.locator("#rail")).to_have_class(re.compile(r"\bmobile-open\b"), timeout=5000)
+        _assert_no_horizontal_overflow(page, "v6-en-mobile-375x812-rail-open")
+        rail_mobile_overflow_en = page.locator("#rail").evaluate(
+            "el => el.scrollWidth - el.clientWidth"
+        )
+        assert rail_mobile_overflow_en <= 1, (
+            f"Mobile rail internal overflow in EN: {rail_mobile_overflow_en}px"
+        )
+        page.locator("#railBackdrop").click(position={"x": 350, "y": 400})
+        expect(page.locator("#rail")).not_to_have_class(
+            re.compile(r"\bmobile-open\b"), timeout=5000
+        )
+        page.set_viewport_size({"width": 1280, "height": 800})
+
+        # ------------------------------------------------------------------
+        # 2. Live EN -> ZH toggle: in-place update + DOM identity & draft preservation
+        # ------------------------------------------------------------------
+        unsent_draft = "unsent bilingual draft — keep intact"
+        composer = page.locator("#composerInput")
+        composer.fill(unsent_draft)
+
+        # Open model popover so we also prove an active popover re-renders in-place
+        page.locator("#btnModelPicker").click()
+        expect(page.locator('[data-el="model-popover"]')).to_be_visible(timeout=5000)
+        expect(page.locator("#modelSearchInput")).to_have_attribute(
+            "placeholder",
+            "Search model ID, family, or effort (e.g. opus / xhigh / flash)…",
+        )
+
+        # Tag DOM nodes before clicking locale toggle
+        page.evaluate(
+            """() => {
+                const s = document.querySelector('[data-el="search-input"]');
+                const c = document.querySelector('#composerInput');
+                const m = document.querySelector('#modelSearchInput');
+                if (!s || !c || !m) throw new Error('missing inputs to tag');
+                s.__domIdentity = 'rail-search-kept';
+                c.__domIdentity = 'composer-kept';
+                m.__domIdentity = 'model-search-kept';
+            }"""
+        )
+
+        # Click the top-level bilingual toggle (`中文`)
+        page.locator('[data-el="locale-toggle"]').click()
+
+        # Document metadata & landmark aria-labels update immediately
+        assert page.evaluate("() => document.documentElement.lang") == "zh-CN"
+        assert page.title() == "Antigravity Agent Hub — 常驻 Agent 实时控制台"
+        expect(page.locator("#rail")).to_have_attribute("aria-label", "项目与 Agent 目录树")
+        expect(page.locator("#drawerBackdrop")).to_have_attribute("aria-label", "详情与配置抽屉")
+        expect(page.locator('[data-el="locale-toggle"]')).to_have_text("EN")
+
+        # Rail, workspace, composer, and open model popover all update to ZH in-place
+        expect(
+            page.locator('[data-el="system-prompt-mode"] option[value="append"]')
+        ).to_have_text("追加")
+        expect(
+            page.locator('[data-el="system-prompt-mode"] option[value="replace"]')
+        ).to_have_text("替换·高倍率")
+        expect(page.locator('[data-el="help-link"]')).to_have_text("帮助")
+        expect(page.locator('[data-el="presets-btn-label"]')).to_have_text("预设")
+        expect(page.locator('[data-el="search-input"]')).to_have_attribute(
+            "placeholder", "搜索项目、Agent 或模型…"
+        )
+        expect(page.locator('[data-origin-filter="all"]')).to_have_text("全部")
+        expect(page.locator('[data-origin-filter="human"]')).to_have_text("人工")
+        expect(page.locator('[data-el="dropzone-label"]')).to_have_text("拖入目录或点击添加项目")
+        expect(page.locator("#btnOpenQuota")).to_contain_text("运行环境与额度")
+
+        expect(page.locator("#btnNewSession")).to_contain_text("新对话")
+        expect(page.locator("#btnOpenInspector")).to_contain_text("配置")
+        expect(page.locator("#btnSend")).to_contain_text("发送")
+        expect(composer).to_have_attribute(
+            "placeholder", re.compile(r"向 Bilingual E2E Agent 发送指令")
+        )
+        expect(page.locator("#modelSearchInput")).to_have_attribute(
+            "placeholder", "搜索模型 ID、系列或档位（如 opus / xhigh / flash）…"
+        )
+        expect(page.locator('[data-el="model-popover"]')).to_contain_text("按系列与档位选择")
+
+        # Verify DOM node identity AND unsent draft survived the live toggle untouched
+        identities = page.evaluate(
+            """() => ({
+                railSearch: document.querySelector('[data-el="search-input"]')?.__domIdentity,
+                composer: document.querySelector('#composerInput')?.__domIdentity,
+                modelSearch: document.querySelector('#modelSearchInput')?.__domIdentity,
+                storedLocale: localStorage.getItem('agy_hub_locale_v1'),
+            })"""
+        )
+        assert identities["railSearch"] == "rail-search-kept", (
+            f"Rail search input was replaced on locale toggle: {identities}"
+        )
+        assert identities["composer"] == "composer-kept", (
+            f"Composer textarea was replaced on locale toggle: {identities}"
+        )
+        assert identities["modelSearch"] == "model-search-kept", (
+            f"Model search input was replaced on locale toggle: {identities}"
+        )
+        assert identities["storedLocale"] == "zh"
+        expect(composer).to_have_value(unsent_draft)
+
+        # Close model popover & verify open drawer renders in ZH too
+        page.keyboard.press("Escape")
+        expect(page.locator('[data-el="model-popover"]')).to_have_count(0)
+        page.locator("#btnOpenQuota").click()
+        expect(page.locator('[data-el="drawer-title"]')).to_have_text(
+            "运行环境与额度", timeout=5000
+        )
+        page.locator('[data-action="close-drawer"]').first.click()
+
+        # Desktop 1280x800 & Mobile 375x812 (rail closed AND open) zero overflow in ZH
+        _assert_no_horizontal_overflow(page, "v6-zh-desktop-1280x800")
+        page.set_viewport_size({"width": 375, "height": 812})
+        _assert_no_horizontal_overflow(page, "v6-zh-mobile-375x812-rail-closed")
+        page.locator('[data-action="toggle-rail"]').click()
+        expect(page.locator("#rail")).to_have_class(re.compile(r"\bmobile-open\b"), timeout=5000)
+        _assert_no_horizontal_overflow(page, "v6-zh-mobile-375x812-rail-open")
+        rail_mobile_overflow_zh = page.locator("#rail").evaluate(
+            "el => el.scrollWidth - el.clientWidth"
+        )
+        assert rail_mobile_overflow_zh <= 1, (
+            f"Mobile rail internal overflow in ZH: {rail_mobile_overflow_zh}px"
+        )
+        page.locator("#railBackdrop").click(position={"x": 350, "y": 400})
+        expect(page.locator("#rail")).not_to_have_class(
+            re.compile(r"\bmobile-open\b"), timeout=5000
+        )
+        page.set_viewport_size({"width": 1280, "height": 800})
+
+        # ------------------------------------------------------------------
+        # 3. Reload persistence (`zh`) & corrupt localStorage fallback (`en`)
+        # ------------------------------------------------------------------
+        page.reload(wait_until="domcontentloaded")
+        expect(page.locator('[data-el="locale-toggle"]')).to_have_text("EN", timeout=5000)
+        assert page.evaluate("() => document.documentElement.lang") == "zh-CN"
+        assert page.title() == "Antigravity Agent Hub — 常驻 Agent 实时控制台"
+        expect(page.locator("#btnOpenQuota")).to_contain_text("运行环境与额度")
+
+        page.evaluate("() => localStorage.setItem('agy_hub_locale_v1', 'xx-corrupt')")
+        page.reload(wait_until="domcontentloaded")
+        expect(page.locator('[data-el="locale-toggle"]')).to_have_text("中文", timeout=5000)
+        assert page.evaluate("() => document.documentElement.lang") == "en"
+        assert page.title() == "Antigravity Agent Hub — Persistent Agent Console"
+        expect(page.locator("#btnOpenQuota")).to_contain_text("Runtime & Quota")
+
+        # ------------------------------------------------------------------
+        # 4. Private-mode localStorage throw fallback: boots in EN & toggles in-memory to ZH
+        # ------------------------------------------------------------------
+        private_ctx = browser.new_context(viewport={"width": 1280, "height": 800})
+        private_ctx.add_init_script(
+            """() => {
+                const blocked = () => {
+                    throw new DOMException('Storage disabled in private mode', 'SecurityError');
+                };
+                Storage.prototype.getItem = blocked;
+                Storage.prototype.setItem = blocked;
+            }"""
+        )
+        private_page = private_ctx.new_page()
+        private_console_errors: list[str] = []
+        private_page_errors: list[str] = []
+        private_page.on(
+            "console",
+            lambda msg: private_console_errors.append(msg.text) if msg.type == "error" else None,
+        )
+        private_page.on("pageerror", lambda err: private_page_errors.append(str(err)))
+        try:
+            private_page.goto(live_daemon.base_url, wait_until="domcontentloaded")
+            expect(private_page.locator('[data-el="locale-toggle"]')).to_have_text(
+                "中文", timeout=5000
+            )
+            assert private_page.evaluate("() => document.documentElement.lang") == "en"
+            private_page.locator('[data-el="locale-toggle"]').click()
+            expect(private_page.locator('[data-el="locale-toggle"]')).to_have_text(
+                "EN", timeout=5000
+            )
+            assert private_page.evaluate("() => document.documentElement.lang") == "zh-CN"
+            expect(private_page.locator("#btnOpenQuota")).to_contain_text("运行环境与额度")
+            assert private_console_errors == [], f"Private-mode errors: {private_console_errors}"
+            assert private_page_errors == [], f"Private-mode page errors: {private_page_errors}"
+        finally:
+            private_ctx.close()
+
+        assert console_errors == [], f"Console errors: {console_errors}"
+        assert page_errors == [], f"Uncaught page errors: {page_errors}"
+        assert unexpected_http_errors == [], f"Unexpected HTTP >= 400: {unexpected_http_errors}"
+        assert external_requests == [], f"Unexpected external requests: {external_requests}"
+    finally:
+        if agent_id:
+            page.request.delete(f"{live_daemon.base_url}/api/agents/{agent_id}")
+        context.close()

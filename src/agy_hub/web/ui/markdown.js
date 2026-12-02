@@ -4,6 +4,8 @@
  * No network calls, no external dependencies, safe against script injection.
  */
 
+import { DEFAULT_LOCALE, normalizeLocale, t } from './i18n.js';
+
 export function esc(value) {
   return String(value ?? '')
     .replace(/&/g, '&amp;')
@@ -24,35 +26,36 @@ function stripScriptTags(rawHtml) {
     .replace(/<script\b[^>]*\/?>/gi, '');
 }
 
-function buildSandboxedSrcdoc(rawHtml) {
+function buildSandboxedSrcdoc(rawHtml, locale = DEFAULT_LOCALE) {
   const safeBody = stripScriptTags(rawHtml).trim();
   if (/^\s*(?:<!doctype\s+html|<html[\s>])/i.test(safeBody)) {
     return safeBody;
   }
+  const htmlLang = normalizeLocale(locale) === 'zh' ? 'zh-CN' : 'en';
   const baseStyle = [
     '*,*::before,*::after{box-sizing:border-box}',
     'html,body{margin:0;padding:12px;font-family:system-ui,-apple-system,"PingFang SC","Noto Sans SC",sans-serif;font-size:14px;line-height:1.6;color:#131A1C;background:#FFFFFF;overflow-x:auto}',
     'img,svg,table{max-width:100%}',
   ].join('');
-  return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><style>${baseStyle}</style></head><body>${safeBody}</body></html>`;
+  return `<!DOCTYPE html><html lang="${htmlLang}"><head><meta charset="UTF-8"><style>${baseStyle}</style></head><body>${safeBody}</body></html>`;
 }
 
-function renderFencedBlock(rawLang, rawCode) {
+function renderFencedBlock(rawLang, rawCode, locale = DEFAULT_LOCALE) {
   const lang = String(rawLang || '').trim();
   const normalizedLang = lang.toLowerCase();
   const code = String(rawCode || '').replace(/\n$/, '');
 
   if (normalizedLang === 'html' || normalizedLang === 'htm') {
-    const srcdoc = buildSandboxedSrcdoc(code);
+    const srcdoc = buildSandboxedSrcdoc(code, locale);
     return (
       `<div class="md-html-card">` +
       `<div class="md-html-header">` +
-      `<span class="source-tag">HTML 预览</span>` +
-      `<span class="md-html-hint">沙箱隔离渲染</span>` +
+      `<span class="source-tag">${esc(t('md.htmlPreview', {}, locale))}</span>` +
+      `<span class="md-html-hint">${esc(t('md.htmlSandboxHint', {}, locale))}</span>` +
       `</div>` +
-      `<iframe class="md-html-frame" sandbox="" referrerpolicy="no-referrer" title="HTML 渲染预览" srcdoc="${esc(srcdoc)}"></iframe>` +
+      `<iframe class="md-html-frame" sandbox="" referrerpolicy="no-referrer" title="${esc(t('md.htmlFrameTitle', {}, locale))}" srcdoc="${esc(srcdoc)}"></iframe>` +
       `<details class="md-html-source">` +
-      `<summary>查看 HTML 源码</summary>` +
+      `<summary>${esc(t('md.viewHtmlSource', {}, locale))}</summary>` +
       `<pre data-lang="html"><code>${esc(code)}</code></pre>` +
       `</details>` +
       `</div>`
@@ -177,7 +180,7 @@ function renderGfmTable(headerCells, alignments, bodyRows) {
   return `<div class="md-table-wrap"><table class="md-table">${thead}${tbody}</table></div>`;
 }
 
-export function renderMarkdown(markdown) {
+export function renderMarkdown(markdown, locale = DEFAULT_LOCALE) {
   if (!markdown) return '';
   const normalized = String(markdown).replace(/\r\n?/g, '\n');
 
@@ -186,7 +189,7 @@ export function renderMarkdown(markdown) {
     /```([a-zA-Z0-9_+-]*)[ \t]*\n([\s\S]*?)```/g,
     (_match, lang, code) => {
       const idx = codeBlocks.length;
-      codeBlocks.push(renderFencedBlock(lang, code));
+      codeBlocks.push(renderFencedBlock(lang, code, locale));
       return `\n\u0000CB${idx}\u0000\n`;
     },
   );
@@ -306,8 +309,9 @@ export function renderMarkdown(markdown) {
       const taskMatch = ulMatch[1].match(/^\[( |x|X)\]\s+(.*)$/);
       if (taskMatch) {
         const checked = taskMatch[1].toLowerCase() === 'x';
+        const taskLabel = t(checked ? 'md.taskDone' : 'md.taskTodo', {}, locale);
         html.push(
-          `<li class="md-task-item"><input class="md-task-box" type="checkbox" disabled ${checked ? 'checked' : ''} aria-label="${checked ? '已完成' : '未完成'}" /><span>${formatInline(esc(taskMatch[2]))}</span></li>`,
+          `<li class="md-task-item"><input class="md-task-box" type="checkbox" disabled ${checked ? 'checked' : ''} aria-label="${esc(taskLabel)}" /><span>${formatInline(esc(taskMatch[2]))}</span></li>`,
         );
       } else {
         html.push(`<li>${formatInline(esc(ulMatch[1]))}</li>`);

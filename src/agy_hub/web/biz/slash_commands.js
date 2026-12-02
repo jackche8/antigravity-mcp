@@ -9,6 +9,7 @@ import {
   SLASH_FIRST_TOKEN_RE,
   isSlashCommandSubmission,
 } from '../ui/composer_popovers.js';
+import { DEFAULT_LOCALE, t } from '../ui/i18n.js';
 
 export const RECENT_MODELS_STORAGE_KEY = 'agy_hub_recent_models_v3';
 export const MAX_RECENT_MODELS = 4;
@@ -76,7 +77,13 @@ export function parseSlashCommand(rawInput) {
  * Enforces Decision #9 lock guard on mutating commands in running/closed states and
  * fails loudly via onError on unknown commands.
  */
-export function dispatchSlashCommand({ rawInput, agent, availableModels = [], handlers = {} }) {
+export function dispatchSlashCommand({
+  rawInput,
+  agent,
+  availableModels = [],
+  handlers = {},
+  locale = DEFAULT_LOCALE,
+}) {
   const parsed = parseSlashCommand(rawInput);
   if (!parsed) {
     return { handled: false };
@@ -86,7 +93,7 @@ export function dispatchSlashCommand({ rawInput, agent, availableModels = [], ha
   if (!spec) {
     handlers.onError?.({
       code: 'UNKNOWN_SLASH_COMMAND',
-      message: `未知斜杠命令「${command}」，输入 /help 查看全部 ${SLASH_COMMANDS.length} 条可用命令。`,
+      message: t('slash.unknownCommand', { command, count: SLASH_COMMANDS.length }, locale),
     });
     return { handled: true, ok: false, command, errorCode: 'UNKNOWN_SLASH_COMMAND' };
   }
@@ -96,10 +103,10 @@ export function dispatchSlashCommand({ rawInput, agent, availableModels = [], ha
     const isClosed = agentStatus === 'closed';
     const errorCode = !agent ? 'AGENT_NOT_SELECTED' : isClosed ? 'AGENT_CLOSED' : 'AGENT_BUSY';
     const message = !agent
-      ? `请先选择常驻 Agent 后再执行 ${command}。`
+      ? t('slash.agentNotSelected', { command }, locale)
       : isClosed
-        ? `当前 Agent 已关闭，请先重新激活后再执行 ${command}。`
-        : `当前 Agent 运行中，请先点击「停止」后再执行 ${command}。`;
+        ? t('slash.agentClosed', { command }, locale)
+        : t('slash.agentBusy', { command }, locale);
     handlers.onError?.({ code: errorCode, message });
     return { handled: true, ok: false, command, errorCode };
   }
@@ -128,7 +135,10 @@ export function dispatchSlashCommand({ rawInput, agent, availableModels = [], ha
 
     case '/history':
       if (!agent?.agent_id) {
-        handlers.onError?.({ code: 'AGENT_NOT_SELECTED', message: '请先选择常驻 Agent 后查看历史对话。' });
+        handlers.onError?.({
+          code: 'AGENT_NOT_SELECTED',
+          message: t('slash.historyAgentNotSelected', {}, locale),
+        });
         return { handled: true, ok: false, command, errorCode: 'AGENT_NOT_SELECTED' };
       }
       handlers.onOpenHistory?.(agent.agent_id);

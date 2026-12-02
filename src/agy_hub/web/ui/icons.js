@@ -3,6 +3,7 @@
  * Zero emojis, zero network access, zero silent enum fallbacks.
  */
 
+import { DEFAULT_LOCALE, normalizeLocale, t } from './i18n.js';
 import { esc } from './markdown.js';
 
 export const ICONS = Object.freeze({
@@ -89,41 +90,41 @@ export const ICONS = Object.freeze({
 });
 
 export const STATUS_META = Object.freeze({
-  running: { label: '运行中', icon: 'pulse' },
-  idle: { label: '空闲', icon: 'check' },
-  interrupted: { label: '已停止', icon: 'slash' },
-  error: { label: '异常', icon: 'alert' },
-  closed: { label: '已关闭', icon: 'power' },
+  running: { labelKey: 'status.running', icon: 'pulse' },
+  idle: { labelKey: 'status.idle', icon: 'check' },
+  interrupted: { labelKey: 'status.interrupted', icon: 'slash' },
+  error: { labelKey: 'status.error', icon: 'alert' },
+  closed: { labelKey: 'status.closed', icon: 'power' },
 });
 
 export const ORIGIN_META = Object.freeze({
-  mcp: { label: 'MCP调用', short: 'MCP', icon: 'plug' },
-  human: { label: '人工', short: '人工', icon: 'user' },
-  cli: { label: 'CLI', short: 'CLI', icon: 'cliSmall' },
+  mcp: { labelKey: 'origin.mcp', shortKey: 'origin.mcpShort', icon: 'plug' },
+  human: { labelKey: 'origin.human', shortKey: 'origin.humanShort', icon: 'user' },
+  cli: { labelKey: 'origin.cli', shortKey: 'origin.cliShort', icon: 'cliSmall' },
 });
 
 export const MCP_SOURCE_META = Object.freeze({
-  global: { label: '全局' },
-  project_agy: { label: '项目(AGY)' },
-  project_mcp: { label: '项目(.mcp)' },
+  global: { labelKey: 'mcpSource.global' },
+  project_agy: { labelKey: 'mcpSource.project_agy' },
+  project_mcp: { labelKey: 'mcpSource.project_mcp' },
 });
 
 export const TOOL_STATUS_META = Object.freeze({
-  running: '执行中',
-  ok: '完成',
-  error: '失败',
-  cancelled: '已取消',
+  running: { labelKey: 'toolStatus.running' },
+  ok: { labelKey: 'toolStatus.ok' },
+  error: { labelKey: 'toolStatus.error' },
+  cancelled: { labelKey: 'toolStatus.cancelled' },
 });
 
 export const RUNTIME_TRIGGER_META = Object.freeze({
-  startup: '启动自动检查',
-  manual: '手动检查',
+  startup: { labelKey: 'runtimeTrigger.startup' },
+  manual: { labelKey: 'runtimeTrigger.manual' },
 });
 
-export function formatRuntimeTrigger(trigger) {
+export function formatRuntimeTrigger(trigger, locale = DEFAULT_LOCALE) {
   if (trigger == null || String(trigger).trim() === '') return '';
   if (Object.prototype.hasOwnProperty.call(RUNTIME_TRIGGER_META, trigger)) {
-    return RUNTIME_TRIGGER_META[trigger];
+    return t(RUNTIME_TRIGGER_META[trigger].labelKey, {}, locale);
   }
   return String(trigger);
 }
@@ -134,58 +135,65 @@ export function formatVersionTag(version) {
   return cleaned.startsWith('v') || cleaned.startsWith('V') ? `v${cleaned.slice(1)}` : `v${cleaned}`;
 }
 
-export function renderStatusBadge(status) {
+export function renderStatusBadge(status, locale = DEFAULT_LOCALE) {
   if (!Object.prototype.hasOwnProperty.call(STATUS_META, status)) {
     const raw = status == null || String(status).trim() === '' ? '—' : String(status);
     return `<span class="status-badge"><span>${esc(raw)}</span></span>`;
   }
   const meta = STATUS_META[status];
+  const label = t(meta.labelKey, {}, locale);
   const iconHtml =
     meta.icon === 'pulse'
       ? '<span class="pulse-dot" aria-hidden="true"></span>'
       : ICONS[meta.icon] || '';
-  return `<span class="status-badge ${esc(status)}">${iconHtml}<span>${esc(meta.label)}</span></span>`;
+  return `<span class="status-badge ${esc(status)}">${iconHtml}<span>${esc(label)}</span></span>`;
 }
 
-export function renderOriginBadge(origin) {
+export function renderOriginBadge(origin, locale = DEFAULT_LOCALE) {
   if (!Object.prototype.hasOwnProperty.call(ORIGIN_META, origin)) {
     const raw = origin == null || String(origin).trim() === '' ? '—' : String(origin);
-    return `<span class="origin-badge" title="来源: ${esc(raw)}"><span>${esc(raw)}</span></span>`;
+    const title = t('origin.title', { label: raw }, locale);
+    return `<span class="origin-badge" title="${esc(title)}"><span>${esc(raw)}</span></span>`;
   }
   const meta = ORIGIN_META[origin];
-  return `<span class="origin-badge ${esc(origin)}" title="来源: ${esc(meta.label)}">${ICONS[meta.icon] || ''}<span>${esc(meta.label)}</span></span>`;
+  const label = t(meta.labelKey, {}, locale);
+  const title = t('origin.title', { label }, locale);
+  return `<span class="origin-badge ${esc(origin)}" title="${esc(title)}">${ICONS[meta.icon] || ''}<span>${esc(label)}</span></span>`;
 }
 
-export function renderCompactOriginTag(origin) {
+export function renderCompactOriginTag(origin, locale = DEFAULT_LOCALE) {
   if (!Object.prototype.hasOwnProperty.call(ORIGIN_META, origin)) {
     const raw = origin == null || String(origin).trim() === '' ? '—' : String(origin);
-    return `<span class="tree-agent-origin" title="来源: ${esc(raw)}">${esc(raw)}</span>`;
+    const title = t('origin.title', { label: raw }, locale);
+    return `<span class="tree-agent-origin" title="${esc(title)}">${esc(raw)}</span>`;
   }
   const meta = ORIGIN_META[origin];
-  return `<span class="tree-agent-origin ${esc(origin)}" title="来源: ${esc(meta.label)}">${esc(meta.short)}</span>`;
+  const label = t(meta.labelKey, {}, locale);
+  const shortLabel = t(meta.shortKey, {}, locale);
+  const title = t('origin.title', { label }, locale);
+  return `<span class="tree-agent-origin ${esc(origin)}" title="${esc(title)}">${esc(shortLabel)}</span>`;
 }
 
-export function renderMcpSourceBadge(source) {
-  const meta = Object.prototype.hasOwnProperty.call(MCP_SOURCE_META, source)
-    ? MCP_SOURCE_META[source]
-    : { label: String(source || '未知') };
-  const safeCls = Object.prototype.hasOwnProperty.call(MCP_SOURCE_META, source)
-    ? `catalog-${source}`
-    : '';
-  return `<span class="source-tag ${esc(safeCls)}">${esc(meta.label)}</span>`;
+export function renderMcpSourceBadge(source, locale = DEFAULT_LOCALE) {
+  const known = Object.prototype.hasOwnProperty.call(MCP_SOURCE_META, source);
+  const label = known
+    ? t(MCP_SOURCE_META[source].labelKey, {}, locale)
+    : String(source || t('mcpSource.unknown', {}, locale));
+  const safeCls = known ? `catalog-${source}` : '';
+  return `<span class="source-tag ${esc(safeCls)}">${esc(label)}</span>`;
 }
 
-export function shortProjectName(cwd) {
+export function shortProjectName(cwd, locale = DEFAULT_LOCALE) {
   const cleaned = String(cwd || '').replace(/\/+$/, '');
-  if (!cleaned) return '未指定目录';
+  if (!cleaned) return t('common.unknownDir', {}, locale);
   const parts = cleaned.split('/');
   return parts[parts.length - 1] || cleaned;
 }
 
-export function formatNumber(value) {
+export function formatNumber(value, locale = DEFAULT_LOCALE) {
   const num = Number(value);
   if (!Number.isFinite(num)) return '0';
-  return Math.trunc(num).toLocaleString('zh-CN');
+  return Math.trunc(num).toLocaleString(normalizeLocale(locale) === 'zh' ? 'zh-CN' : 'en-US');
 }
 
 export function formatCompactTokens(value) {
@@ -231,23 +239,27 @@ export function formatShortTime(isoStr) {
   return dt.toTimeString().slice(0, 8);
 }
 
-export function formatRelativeTime(isoStr) {
+export function formatRelativeTime(isoStr, locale = DEFAULT_LOCALE) {
   if (!isoStr) return '';
   const dt = new Date(isoStr);
   if (Number.isNaN(dt.getTime())) return String(isoStr);
   const diffSec = Math.floor((Date.now() - dt.getTime()) / 1000);
-  if (diffSec < 45) return '刚刚';
-  if (diffSec < 3600) return `${Math.max(1, Math.floor(diffSec / 60))} 分钟前`;
-  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`;
+  if (diffSec < 45) return t('common.justNow', {}, locale);
+  if (diffSec < 3600) {
+    return t('common.minutesAgo', { count: Math.max(1, Math.floor(diffSec / 60)) }, locale);
+  }
+  if (diffSec < 86400) {
+    return t('common.hoursAgo', { count: Math.floor(diffSec / 3600) }, locale);
+  }
   return dt.toISOString().slice(0, 10);
 }
 
-export function formatCompactRelativeTime(isoStr) {
+export function formatCompactRelativeTime(isoStr, locale = DEFAULT_LOCALE) {
   if (!isoStr) return '';
   const dt = new Date(isoStr);
   if (Number.isNaN(dt.getTime())) return String(isoStr);
   const diffSec = Math.floor((Date.now() - dt.getTime()) / 1000);
-  if (diffSec < 60) return '刚刚';
+  if (diffSec < 60) return t('common.justNowCompact', {}, locale);
   if (diffSec < 3600) return `${Math.max(1, Math.floor(diffSec / 60))}m`;
   if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h`;
   return dt.toISOString().slice(5, 10);

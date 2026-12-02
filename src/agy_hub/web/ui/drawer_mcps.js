@@ -8,6 +8,7 @@
  * optimistic mutations. Zero network calls, zero localStorage, zero ../biz imports.
  */
 
+import { DEFAULT_LOCALE, t } from './i18n.js';
 import { ICONS, formatShortTime, renderMcpSourceBadge } from './icons.js';
 import { esc } from './markdown.js';
 
@@ -56,32 +57,32 @@ export function hasAnyBatchMcpPending(mcpPending) {
   return Object.values(map).some(Boolean);
 }
 
-function renderMountSourceTag(item) {
+function renderMountSourceTag(item, locale = DEFAULT_LOCALE) {
   if (item.source_kind === 'catalog') {
-    return renderMcpSourceBadge(item.catalog_source);
+    return renderMcpSourceBadge(item.catalog_source, locale);
   }
   if (item.source_kind === 'custom') {
-    return '<span class="source-tag source-custom">自定义</span>';
+    return `<span class="source-tag source-custom">${esc(t('mcpSource.custom', {}, locale))}</span>`;
   }
   if (item.source_kind === 'inherited') {
-    return '<span class="source-tag source-inherited">继承</span>';
+    return `<span class="source-tag source-inherited">${esc(t('mcpSource.inherited', {}, locale))}</span>`;
   }
   const raw = item.source_kind == null ? '' : String(item.source_kind).trim();
   return raw ? `<span class="source-tag">${esc(raw)}</span>` : '';
 }
 
-function renderMcpConnectionBadge(mcp, isPending) {
+function renderMcpConnectionBadge(mcp, isPending, locale = DEFAULT_LOCALE) {
   if (isPending || mcp.connection_state === 'reconnecting') {
-    return '<span class="status-badge running mcp-state-badge" data-el="mcp-state-badge"><span class="pulse-dot" aria-hidden="true"></span><span>重连中…</span></span>';
+    return `<span class="status-badge running mcp-state-badge" data-el="mcp-state-badge"><span class="pulse-dot" aria-hidden="true"></span><span>${esc(t('mcp.stateSyncing', {}, locale))}</span></span>`;
   }
   if (mcp.connection_state === 'error') {
-    return `<span class="status-badge error mcp-state-badge" data-el="mcp-state-badge">${ICONS.alert}<span>连接失败</span></span>`;
+    return `<span class="status-badge error mcp-state-badge" data-el="mcp-state-badge">${ICONS.alert}<span>${esc(t('mcp.stateFailed', {}, locale))}</span></span>`;
   }
   if (mcp.connection_state === 'stopped' || !mcp.enabled) {
-    return `<span class="status-badge closed mcp-state-badge" data-el="mcp-state-badge">${ICONS.power}<span>已停用</span></span>`;
+    return `<span class="status-badge closed mcp-state-badge" data-el="mcp-state-badge">${ICONS.power}<span>${esc(t('mcp.stateStopped', {}, locale))}</span></span>`;
   }
   if (mcp.connection_state === 'enabled') {
-    return `<span class="status-badge idle mcp-state-badge" data-el="mcp-state-badge">${ICONS.check}<span>已启用</span></span>`;
+    return `<span class="status-badge idle mcp-state-badge" data-el="mcp-state-badge">${ICONS.check}<span>${esc(t('mcp.stateEnabled', {}, locale))}</span></span>`;
   }
   return `<span class="status-badge mcp-state-badge" data-el="mcp-state-badge"><span>${esc(String(mcp.connection_state ?? '—'))}</span></span>`;
 }
@@ -109,7 +110,7 @@ function normalizeErrorObj(err, fallbackMsg) {
   };
 }
 
-export function buildOpSnippetText(agent, tab = 'send', mcps = []) {
+export function buildOpSnippetText(agent, tab = 'send', mcps = [], locale = DEFAULT_LOCALE) {
   const agentId = agent?.agent_id || '';
   if (tab === 'reconnect') {
     const firstEnabled = (mcps || []).find((m) => m && m.enabled !== false && m.name);
@@ -138,7 +139,7 @@ export function buildOpSnippetText(agent, tab = 'send', mcps = []) {
         op: 'send',
         params: {
           agent_id: agentId,
-          prompt: '继续当前任务并回报进展',
+          prompt: t('mcp.opSamplePrompt', {}, locale),
           wait: false,
         },
       },
@@ -152,11 +153,12 @@ export function buildOpSnippetText(agent, tab = 'send', mcps = []) {
  * Single-Agent MCP Control section inside Inspector (`drawer.js`).
  */
 export function renderInspectorMcpSection(agent, state) {
+  const locale = state.locale ?? DEFAULT_LOCALE;
   const entry = resolveAgentMcpsEntry(state, agent.agent_id);
   const loading = Boolean(entry?.loading);
   const data = entry?.data || null;
-  const fetchError = normalizeErrorObj(entry?.error, '加载 Agent 挂载 MCP 列表失败');
-  const actionError = normalizeErrorObj(entry?.actionError, 'MCP 操作失败');
+  const fetchError = normalizeErrorObj(entry?.error, t('mcp.loadAgentMcpsFailed', {}, locale));
+  const actionError = normalizeErrorObj(entry?.actionError, t('mcp.actionFailed', {}, locale));
   const actionNotice = String(entry?.actionNotice || '').trim();
   const pending = resolveSingleMcpPending(state.mcpPending, agent.agent_id);
 
@@ -166,7 +168,7 @@ export function renderInspectorMcpSection(agent, state) {
   const inheritMcp = data ? Boolean(data.inherit_mcp) : Boolean(agent.inherit_mcp);
   const acpPid = data?.acp_pid ?? null;
   const mcps = Array.isArray(data?.mcps) ? data.mcps : [];
-  const wholeLastError = normalizeErrorObj(data?.last_error, 'MCP 预热或连接异常');
+  const wholeLastError = normalizeErrorObj(data?.last_error, t('mcp.warmupError', {}, locale));
 
   const total = mcps.length;
   const enabledCount = mcps.filter((m) => m.enabled !== false).length;
@@ -177,13 +179,15 @@ export function renderInspectorMcpSection(agent, state) {
   const anyReconnecting =
     pending.any || mcps.some((m) => m.connection_state === 'reconnecting');
 
+  const sectionTitle = t('mcp.sectionTitle', {}, locale);
+
   if (loading && !data) {
     return `
-      <section class="drawer-section" data-section="inspector-mcps" aria-label="已挂载 MCP 服务与连接控制">
+      <section class="drawer-section" data-section="inspector-mcps" aria-label="${esc(sectionTitle)}">
         <div class="drawer-section-head">
           <div class="drawer-section-title-col">
-            <h3 class="drawer-section-title">已挂载 MCP 服务与连接控制</h3>
-            <span class="field-hint mono">正在读取挂载状态…</span>
+            <h3 class="drawer-section-title">${esc(sectionTitle)}</h3>
+            <span class="field-hint mono">${esc(t('mcp.loadingState', {}, locale))}</span>
           </div>
         </div>
         <div class="stack-col-sm">
@@ -196,11 +200,11 @@ export function renderInspectorMcpSection(agent, state) {
 
   if (fetchError && !data) {
     return `
-      <section class="drawer-section" data-section="inspector-mcps" aria-label="已挂载 MCP 服务与连接控制">
+      <section class="drawer-section" data-section="inspector-mcps" aria-label="${esc(sectionTitle)}">
         <div class="drawer-section-head">
           <div class="drawer-section-title-col">
-            <h3 class="drawer-section-title">已挂载 MCP 服务与连接控制</h3>
-            <span class="field-hint">加载失败</span>
+            <h3 class="drawer-section-title">${esc(sectionTitle)}</h3>
+            <span class="field-hint">${esc(t('mcp.loadFailed', {}, locale))}</span>
           </div>
         </div>
         <div class="inline-error-box inline-error-compact" data-el="agent-mcps-fetch-error" role="alert">
@@ -212,7 +216,7 @@ export function renderInspectorMcpSection(agent, state) {
             </div>
           </div>
           <button class="btn btn-outline btn-xs" data-action="refresh-agent-mcps" type="button">
-            ${ICONS.refresh}<span>重试</span>
+            ${ICONS.refresh}<span>${esc(t('common.retry', {}, locale))}</span>
           </button>
         </div>
       </section>
@@ -230,11 +234,11 @@ export function renderInspectorMcpSection(agent, state) {
           data-mcp-reconnect-all="true"
           data-interrupt="true"
           type="button"
-          title="打断当前执行回合，重读磁盘 MCP 配置并预热拉起新 agy acp 续跑"
+          title="${esc(t('mcp.interruptReconnectAllTitle', {}, locale))}"
           ${canReconnectAll ? '' : 'disabled'}
         >
           ${ICONS.fastForward}
-          <span>${pending.wholeAgent ? '打断重连中…' : '打断并重连续跑'}</span>
+          <span>${esc(pending.wholeAgent ? t('mcp.interruptReconnectingAll', {}, locale) : t('mcp.interruptReconnectAll', {}, locale))}</span>
         </button>
       `;
     } else {
@@ -244,11 +248,11 @@ export function renderInspectorMcpSection(agent, state) {
           data-mcp-reconnect-all="true"
           data-interrupt="false"
           type="button"
-          title="重读磁盘最新 MCP 定义，回收旧 agy acp 并立刻预热拉起新进程（保留对话历史）"
+          title="${esc(t('mcp.reconnectAllTitle', {}, locale))}"
           ${canReconnectAll ? '' : 'disabled'}
         >
           ${ICONS.refresh}
-          <span>${pending.wholeAgent ? '全部重连中…' : '一键重连全部'}</span>
+          <span>${esc(pending.wholeAgent ? t('mcp.reconnectingAll', {}, locale) : t('mcp.reconnectAll', {}, locale))}</span>
         </button>
       `;
     }
@@ -261,7 +265,7 @@ export function renderInspectorMcpSection(agent, state) {
       <div class="mcp-guard-bar" data-el="agent-mcp-running-guard" role="status">
         <span class="mcp-guard-text">
           ${ICONS.alert}
-          <span>Agent 运行中：普通启停与重连默认拒 (409 AGENT_BUSY) 防误杀。点击「打断并重连续跑」或单行「打断重连」将显式打断当前回合并沿原会话续跑。</span>
+          <span>${esc(t('mcp.runningGuard', {}, locale))}</span>
         </span>
       </div>
     `;
@@ -270,9 +274,9 @@ export function renderInspectorMcpSection(agent, state) {
       <div class="mcp-guard-bar is-closed" data-el="agent-mcp-closed-guard" role="status">
         <span class="mcp-guard-text">
           ${ICONS.power}
-          <span>Agent 已关闭：需先点击底部「重新激活」后方可启停或重连 MCP。</span>
+          <span>${esc(t('mcp.closedGuard', {}, locale))}</span>
         </span>
-        <button class="btn btn-outline btn-xs" data-reopen-agent="${esc(agent.agent_id)}" type="button">重新激活</button>
+        <button class="btn btn-outline btn-xs" data-reopen-agent="${esc(agent.agent_id)}" type="button">${esc(t('drawer.reopen', {}, locale))}</button>
       </div>
     `;
   }
@@ -293,10 +297,10 @@ export function renderInspectorMcpSection(agent, state) {
           data-mcp-reconnect-all="true"
           data-interrupt="${isRunning ? 'true' : 'false'}"
           type="button"
-          title="执行整机重连以重建预热 agy acp 并清除异常"
+          title="${esc(t('mcp.wholeErrorRetryTitle', {}, locale))}"
           ${isClosed || anyReconnecting ? 'disabled' : ''}
         >
-          ${ICONS.refresh}<span>${isRunning ? '打断重试' : '整机重试'}</span>
+          ${ICONS.refresh}<span>${esc(isRunning ? t('mcp.interruptRetry', {}, locale) : t('mcp.wholeRetry', {}, locale))}</span>
         </button>
       </div>
     `
@@ -306,13 +310,13 @@ export function renderInspectorMcpSection(agent, state) {
   if (total === 0) {
     listHtml = `
       <div class="empty-inline-box is-stack" data-el="agent-mcps-empty">
-        <span>当前 Agent 未挂载目录或自定义 MCP（inherit_mcp: ${inheritMcp ? 'true' : 'false'}）。</span>
+        <span>${esc(t('mcp.emptyMounted', { inherit: inheritMcp ? 'true' : 'false' }, locale))}</span>
         <button
           class="btn btn-outline btn-xs"
           data-edit-agent="${esc(agent.agent_id)}"
           type="button"
           ${isClosed ? 'disabled' : ''}
-        >${ICONS.plus}<span>编辑配置添加 MCP</span></button>
+        >${ICONS.plus}<span>${esc(t('mcp.editToAddMcp', {}, locale))}</span></button>
       </div>
     `;
   } else {
@@ -331,46 +335,52 @@ export function renderInspectorMcpSection(agent, state) {
             const reconnDisabled = isClosed || anyReconnecting || !isEnabled || isBlocked;
             const canInterruptRow = isRunning && isEnabled && !isBlocked;
 
-            const toggleLabel = isRowPending ? '处理中…' : isEnabled ? '停止' : '启动';
+            const toggleLabel = isRowPending
+              ? t('mcp.processing', {}, locale)
+              : isEnabled
+                ? t('common.stop', {}, locale)
+                : t('common.start', {}, locale);
             const reconnLabel = isRowPending
-              ? '重连中…'
+              ? t('mcp.stateSyncing', {}, locale)
               : canInterruptRow
-                ? '打断重连'
-                : '重连';
+                ? t('mcp.interruptReconnect', {}, locale)
+                : t('mcp.reconnect', {}, locale);
 
             const toggleTitle = isBlocked
-              ? `已禁用：${mcp.blocked_reason}`
+              ? t('mcp.toggleBlockedTitle', { reason: mcp.blocked_reason }, locale)
               : isRunning
-                ? 'Agent 运行中，启停默认拒绝 (409 AGENT_BUSY)，请先停止当前回合'
+                ? t('mcp.toggleRunningTitle', {}, locale)
                 : isClosed
-                  ? '请先重新激活 Agent'
+                  ? t('mcp.toggleClosedTitle', {}, locale)
                   : isEnabled
-                    ? `停用 ${mcp.name}（保留配置不删记录，立即重连 ACP 生效）`
-                    : `启动 ${mcp.name}（重读磁盘配置并预热新 ACP）`;
+                    ? t('mcp.toggleStopTitle', { name: mcp.name }, locale)
+                    : t('mcp.toggleStartTitle', { name: mcp.name }, locale);
 
             const reconnTitle = isBlocked
-              ? `已禁用：${mcp.blocked_reason}`
+              ? t('mcp.toggleBlockedTitle', { reason: mcp.blocked_reason }, locale)
               : !isEnabled
-                ? '已停用：点击「启动」后将自动加载并连接'
+                ? t('mcp.reconnDisabledTitle', {}, locale)
                 : canInterruptRow
-                  ? `显式打断当前回合、重读 ${mcp.name} 最新配置并续跑`
-                  : `重读 ${mcp.name} 最新配置并立刻预热新 ACP（保留对话历史）`;
+                  ? t('mcp.reconnInterruptTitle', { name: mcp.name }, locale)
+                  : t('mcp.reconnIdleTitle', { name: mcp.name }, locale);
 
             const cmdSummary = String(mcp.command_summary || '').trim();
             const connectedLabel = mcp.connected_at ? formatShortTime(mcp.connected_at) : '';
             const metaParts = [cmdSummary];
             if (isEnabled) {
               if (acpPid != null) metaParts.push(`ACP PID ${acpPid}`);
-              if (connectedLabel) metaParts.push(`连接于 ${connectedLabel}`);
+              if (connectedLabel) {
+                metaParts.push(t('mcp.connectedAt', { time: connectedLabel }, locale));
+              }
             } else {
-              metaParts.push('配置已保留，未加载至当前 ACP');
+              metaParts.push(t('mcp.configPreserved', {}, locale));
             }
             const metaLine = metaParts.filter(Boolean).join(' · ');
 
             const rowError = mcp.last_error
-              ? normalizeErrorObj(mcp.last_error, '该 MCP 连接或配置解析失败')
+              ? normalizeErrorObj(mcp.last_error, t('mcp.rowErrorFallback', {}, locale))
               : mcp.connection_state === 'error'
-                ? { code: '', message: '该 MCP 连接或配置解析失败，请重试' }
+                ? { code: '', message: t('mcp.rowErrorRetryFallback', {}, locale) }
                 : null;
             const hasRowError = Boolean(rowError && rowError.message);
             // Deadlock guard: any stopped row with an error MUST retry via whole-Agent reconnect (name=null)
@@ -384,11 +394,11 @@ export function renderInspectorMcpSection(agent, state) {
                 <div class="mcp-ctrl-top">
                   <div class="mcp-ctrl-id">
                     <span class="mcp-ctrl-name mono truncate" title="${esc(mcp.name)}">${esc(mcp.name)}</span>
-                    ${renderMountSourceTag(mcp)}
+                    ${renderMountSourceTag(mcp, locale)}
                     <span class="source-tag">${esc(mcp.transport || 'stdio')}</span>
-                    ${isBlocked ? '<span class="source-tag catalog-blocked">防套娃已禁用</span>' : ''}
+                    ${isBlocked ? `<span class="source-tag catalog-blocked">${esc(t('mcp.blockedAntiRecursion', {}, locale))}</span>` : ''}
                   </div>
-                  ${renderMcpConnectionBadge(mcp, isRowPending)}
+                  ${renderMcpConnectionBadge(mcp, isRowPending, locale)}
                 </div>
 
                 <div class="mcp-ctrl-foot">
@@ -433,10 +443,10 @@ export function renderInspectorMcpSection(agent, state) {
                           ${retryWholeAgent ? 'data-mcp-reconnect-all="true"' : `data-mcp-reconnect="${esc(mcp.name)}"`}
                           data-interrupt="${isRunning ? 'true' : 'false'}"
                           type="button"
-                          title="${esc(retryWholeAgent ? '该 MCP 已停用，重试将触发整机重连以重建预热 ACP 并清除异常' : `重试重连 ${mcp.name}`)}"
+                          title="${esc(retryWholeAgent ? t('mcp.retryWholeTooltip', {}, locale) : t('mcp.retryMcpTooltip', { name: mcp.name }, locale))}"
                           ${anyReconnecting || isClosed || isBlocked ? 'disabled' : ''}
                         >
-                          ${ICONS.refresh}<span>${retryWholeAgent ? '整机重试' : '重试'}</span>
+                          ${ICONS.refresh}<span>${esc(retryWholeAgent ? t('mcp.wholeRetry', {}, locale) : t('common.retry', {}, locale))}</span>
                         </button>
                       </div>
                     `
@@ -457,7 +467,7 @@ export function renderInspectorMcpSection(agent, state) {
       <div class="mcp-guard-bar is-running-progress" data-el="agent-mcp-progress" role="status">
         <span class="mcp-guard-text">
           <span class="pulse-dot mcp-progress-dot" aria-hidden="true"></span>
-          <span>${esc(actionNotice || '正在重读磁盘配置并预热新 agy acp 进程（保留对话历史）…')}</span>
+          <span>${esc(actionNotice || t('mcp.progressDefault', {}, locale))}</span>
         </span>
         <div class="runtime-progress-track"><div class="runtime-progress-bar"></div></div>
       </div>
@@ -472,7 +482,7 @@ export function renderInspectorMcpSection(agent, state) {
             <span>${esc(actionError.message)}</span>
           </div>
         </div>
-        <button class="btn btn-ghost btn-xs" data-action="dismiss-agent-mcp-error" type="button" aria-label="关闭 MCP 错误提示">
+        <button class="btn btn-ghost btn-xs" data-action="dismiss-agent-mcp-error" type="button" aria-label="${esc(t('mcp.dismissErrorAria', {}, locale))}">
           ${ICONS.close}
         </button>
       </div>
@@ -481,17 +491,17 @@ export function renderInspectorMcpSection(agent, state) {
     transientHtml = `
       <div class="proc-notice-line" data-el="agent-mcp-notice" role="status">
         <span>${esc(actionNotice)}</span>
-        <button class="btn btn-ghost btn-xs" data-action="dismiss-agent-mcp-notice" type="button">知道了</button>
+        <button class="btn btn-ghost btn-xs" data-action="dismiss-agent-mcp-notice" type="button">${esc(t('common.gotIt', {}, locale))}</button>
       </div>
     `;
   }
 
   return `
-    <section class="drawer-section" data-section="inspector-mcps" aria-label="已挂载 MCP 服务与连接控制">
+    <section class="drawer-section" data-section="inspector-mcps" aria-label="${esc(sectionTitle)}">
       <div class="drawer-section-head">
         <div class="drawer-section-title-col">
-          <h3 class="drawer-section-title">已挂载 MCP 服务与连接控制</h3>
-          <span class="field-hint mono">共 ${total} 项 · ${enabledCount} 启用 / ${stoppedCount} 停用 · inherit_mcp: ${inheritMcp ? 'true' : 'false'}</span>
+          <h3 class="drawer-section-title">${esc(sectionTitle)}</h3>
+          <span class="field-hint mono">${esc(t('mcp.summaryCounts', { total, enabled: enabledCount, stopped: stoppedCount, inherit: inheritMcp ? 'true' : 'false' }, locale))}</span>
         </div>
         ${headerActionHtml}
       </div>
@@ -507,18 +517,19 @@ export function renderInspectorMcpSection(agent, state) {
  * OP-Mode Call Snippet section inside Inspector (`drawer.js`).
  */
 export function renderInspectorOpSnippetSection(agent, state, localUi = null) {
+  const locale = state.locale ?? DEFAULT_LOCALE;
   const entry = resolveAgentMcpsEntry(state, agent.agent_id);
   const mcps = Array.isArray(entry?.data?.mcps) ? entry.data.mcps : [];
   const activeTab =
     state.drawer?.opSnippetTab || localUi?.opSnippetTab || 'send';
-  const snippet = buildOpSnippetText(agent, activeTab, mcps);
+  const snippet = buildOpSnippetText(agent, activeTab, mcps, locale);
   const isCopied = Boolean(localUi?.copiedOpSnippet);
 
   return `
     <div class="kv-row" data-section="inspector-op-snippet">
       <div class="snippet-head">
-        <span class="kv-key">MCP 调用片段（OP 指令模式 · 4 工具）</span>
-        <div class="snippet-tabs" role="tablist" aria-label="OP 片段示例切换">
+        <span class="kv-key">${esc(t('mcp.opSnippetTitle', {}, locale))}</span>
+        <div class="snippet-tabs" role="tablist" aria-label="${esc(t('mcp.opTabsAria', {}, locale))}">
           <button
             class="snippet-tab mono ${activeTab === 'send' ? 'active' : ''}"
             data-op-snippet-tab="send"
@@ -540,14 +551,14 @@ export function renderInspectorOpSnippetSection(agent, state, localUi = null) {
         <button
           class="btn btn-outline btn-xs"
           data-copy-text="${esc(snippet)}"
-          data-copy-label="OP 调用片段"
+          data-copy-label="${esc(t('common.copyOpSnippet', {}, locale))}"
           data-action="copy-op-snippet"
           type="button"
         >
           ${isCopied ? ICONS.check : ICONS.copy}
-          <span>${isCopied ? '已复制 OP 调用片段' : '复制 OP 调用片段'}</span>
+          <span>${esc(isCopied ? t('mcp.copiedOpSnippet', {}, locale) : t('mcp.copyOpSnippet', {}, locale))}</span>
         </button>
-        <span class="field-hint">支持 agent / session / mcp / hub 四个领域 OP 工具（均含 op="help"）</span>
+        <span class="field-hint">${esc(t('mcp.opSnippetHint', {}, locale))}</span>
       </div>
     </div>
   `;
@@ -573,7 +584,10 @@ export function handleInspectorMcpClick(btn, state, callbacks, localUi = null) {
   }
 
   if (btn.dataset.action === 'copy-op-snippet' && btn.dataset.copyText !== undefined) {
-    callbacks.onCopyText?.(btn.dataset.copyText, btn.dataset.copyLabel || 'OP 调用片段');
+    callbacks.onCopyText?.(
+      btn.dataset.copyText,
+      btn.dataset.copyLabel || t('common.copyOpSnippet', {}, state.locale ?? DEFAULT_LOCALE),
+    );
     if (localUi) localUi.copiedOpSnippet = true;
     return { handled: true, rerenderLocal: true, clearCopiedLater: true };
   }
@@ -626,21 +640,28 @@ export function handleInspectorMcpClick(btn, state, callbacks, localUi = null) {
 /**
  * Batch Reconnect by MCP Name section inside Runtime & Quota drawer (`drawer_quota.js`).
  */
-export function renderBatchMcpSection(mcpsRuntimeState, mcpPending) {
+export function renderBatchMcpSection(mcpsRuntimeState, mcpPending, locale = DEFAULT_LOCALE) {
   const loading = Boolean(mcpsRuntimeState?.loading);
   const data = mcpsRuntimeState?.data || null;
-  const fetchError = normalizeErrorObj(mcpsRuntimeState?.error, '查询按 MCP 名称汇总状态失败');
-  const actionError = normalizeErrorObj(mcpsRuntimeState?.actionError, '批量重连 MCP 失败');
+  const fetchError = normalizeErrorObj(
+    mcpsRuntimeState?.error,
+    t('mcp.batchLoadFailed', {}, locale),
+  );
+  const actionError = normalizeErrorObj(
+    mcpsRuntimeState?.actionError,
+    t('mcp.batchActionFailed', {}, locale),
+  );
   const actionNotice = String(mcpsRuntimeState?.actionNotice || '').trim();
   const groups = Array.isArray(data?.items) ? data.items : [];
   const totalGroups = Number(data?.total ?? groups.length) || 0;
   const anyBusy = hasAnyBatchMcpPending(mcpPending);
+  const batchTitle = t('mcp.batchTitle', {}, locale);
 
   const headHtml = `
     <div class="drawer-section-head">
       <div class="drawer-section-title-col">
-        <h3 class="drawer-section-title">按 MCP 名称批量重连</h3>
-        <span class="field-hint">更新公共 MCP 代码后按名称一键刷新所有受影响常驻 Agent（共 ${totalGroups} 个 MCP）</span>
+        <h3 class="drawer-section-title">${esc(batchTitle)}</h3>
+        <span class="field-hint">${esc(t('mcp.batchSubtitle', { count: totalGroups }, locale))}</span>
       </div>
       <button
         class="btn btn-ghost btn-xs ${loading ? 'spin' : ''}"
@@ -648,14 +669,14 @@ export function renderBatchMcpSection(mcpsRuntimeState, mcpPending) {
         type="button"
         ${loading || anyBusy ? 'disabled' : ''}
       >
-        ${ICONS.refresh}<span>${loading ? '刷新中…' : '刷新'}</span>
+        ${ICONS.refresh}<span>${esc(loading ? t('common.refreshing', {}, locale) : t('common.refresh', {}, locale))}</span>
       </button>
     </div>
   `;
 
   if (loading && !data) {
     return `
-      <section class="drawer-section" data-section="runtime-mcps-batch" aria-label="按 MCP 名称批量重连">
+      <section class="drawer-section" data-section="runtime-mcps-batch" aria-label="${esc(batchTitle)}">
         ${headHtml}
         <div class="stack-col-sm">
           <div class="skel skel-mcp-row"></div>
@@ -667,7 +688,7 @@ export function renderBatchMcpSection(mcpsRuntimeState, mcpPending) {
 
   if (fetchError && !data) {
     return `
-      <section class="drawer-section" data-section="runtime-mcps-batch" aria-label="按 MCP 名称批量重连">
+      <section class="drawer-section" data-section="runtime-mcps-batch" aria-label="${esc(batchTitle)}">
         ${headHtml}
         <div class="inline-error-box inline-error-compact" data-el="mcps-runtime-fetch-error" role="alert">
           <div class="inline-error-text">
@@ -678,7 +699,7 @@ export function renderBatchMcpSection(mcpsRuntimeState, mcpPending) {
             </div>
           </div>
           <button class="btn btn-outline btn-xs" data-action="refresh-mcps-runtime" type="button">
-            ${ICONS.refresh}<span>重试</span>
+            ${ICONS.refresh}<span>${esc(t('common.retry', {}, locale))}</span>
           </button>
         </div>
       </section>
@@ -689,7 +710,7 @@ export function renderBatchMcpSection(mcpsRuntimeState, mcpPending) {
   if (groups.length === 0) {
     bodyHtml = `
       <div class="empty-inline-box" data-el="mcps-runtime-empty">
-        <span>当前所有常驻 Agent 均未挂载外部 MCP Server；在任意 Agent 的配置中勾选目录或自定义 MCP 后，可在此按名称批量重连。</span>
+        <span>${esc(t('mcp.batchEmpty', {}, locale))}</span>
       </div>
     `;
   } else {
@@ -728,37 +749,55 @@ export function renderBatchMcpSection(mcpsRuntimeState, mcpPending) {
               : [];
             const failedList = Array.isArray(lastBatch?.failed) ? lastBatch.failed : [];
 
-            let summaryBadge = `<span class="status-badge">${totalAgents} 挂载</span>`;
+            let summaryBadge = `<span class="status-badge">${esc(t('mcp.batchMountedCount', { count: totalAgents }, locale))}</span>`;
             if (isGroupBusy) {
-              summaryBadge =
-                '<span class="status-badge running"><span class="pulse-dot" aria-hidden="true"></span><span>批量重连中…</span></span>';
+              summaryBadge = `<span class="status-badge running"><span class="pulse-dot" aria-hidden="true"></span><span>${esc(t('mcp.batchSyncing', {}, locale))}</span></span>`;
             } else if (errorCount > 0 || failedList.length > 0) {
-              summaryBadge = `<span class="status-badge error">${ICONS.alert}<span>${Math.max(errorCount, failedList.length)} 失败</span></span>`;
+              summaryBadge = `<span class="status-badge error">${ICONS.alert}<span>${esc(t('mcp.batchFailedCount', { count: Math.max(errorCount, failedList.length) }, locale))}</span></span>`;
             } else if (runningCount > 0) {
-              summaryBadge = `<span class="status-badge warning">${ICONS.alert}<span>${idleCount} 空闲 / ${runningCount} 运行中</span></span>`;
+              summaryBadge = `<span class="status-badge warning">${ICONS.alert}<span>${esc(t('mcp.batchIdleRunning', { idle: idleCount, running: runningCount }, locale))}</span></span>`;
             } else if (idleCount > 0) {
-              summaryBadge = `<span class="status-badge idle">${ICONS.check}<span>${idleCount} 空闲${stoppedCount > 0 ? ` · ${stoppedCount} 停用` : ''}</span></span>`;
+              const idleText =
+                stoppedCount > 0
+                  ? t('mcp.batchIdleWithStopped', { idle: idleCount, stopped: stoppedCount }, locale)
+                  : t('mcp.batchIdleOnly', { idle: idleCount }, locale);
+              summaryBadge = `<span class="status-badge idle">${ICONS.check}<span>${esc(idleText)}</span></span>`;
             } else if (stoppedCount > 0) {
-              summaryBadge = `<span class="status-badge closed">${ICONS.power}<span>${stoppedCount} 已停用</span></span>`;
+              summaryBadge = `<span class="status-badge closed">${ICONS.power}<span>${esc(t('mcp.batchStoppedCount', { count: stoppedCount }, locale))}</span></span>`;
             } else if (closedCount > 0) {
-              summaryBadge = `<span class="status-badge closed">${ICONS.power}<span>${closedCount} 已关闭</span></span>`;
+              summaryBadge = `<span class="status-badge closed">${ICONS.power}<span>${esc(t('mcp.batchClosedCount', { count: closedCount }, locale))}</span></span>`;
             }
 
             let batchSkipNoticeHtml = '';
             if (!isGroupBusy && skippedRunningIds.length > 0) {
               const closedTail =
                 skippedClosedIds.length > 0
-                  ? `（另跳过 ${skippedClosedIds.length} 个已关闭）`
+                  ? t('mcp.batchSkipClosedTail', { count: skippedClosedIds.length }, locale)
                   : '';
+              const noticeMsg = t(
+                'mcp.batchSkipRunningNotice',
+                {
+                  reconnected: reconnectedTotal,
+                  skippedRunning: skippedRunningIds.length,
+                  closedTail,
+                  running: runningCount,
+                },
+                locale,
+              );
               batchSkipNoticeHtml = `
                 <div class="proc-notice-line is-warn" data-el="batch-skip-notice" role="status">
-                  <span>已重连 ${reconnectedTotal} 个 Agent；${skippedRunningIds.length} 个运行中 Agent 已按保护策略跳过 (409 AGENT_BUSY)${closedTail}，如需刷新请点「打断续跑 (${runningCount})」。</span>
+                  <span>${esc(noticeMsg)}</span>
                 </div>
               `;
             } else if (!isGroupBusy && skippedClosedIds.length > 0 && reconnectedTotal > 0) {
+              const noticeMsg = t(
+                'mcp.batchSkipClosedNotice',
+                { reconnected: reconnectedTotal, skippedClosed: skippedClosedIds.length },
+                locale,
+              );
               batchSkipNoticeHtml = `
                 <div class="proc-notice-line" data-el="batch-skip-closed-notice" role="status">
-                  <span>已重连 ${reconnectedTotal} 个 Agent；${skippedClosedIds.length} 个已关闭 Agent 已跳过。</span>
+                  <span>${esc(noticeMsg)}</span>
                 </div>
               `;
             }
@@ -774,7 +813,7 @@ export function renderBatchMcpSection(mcpsRuntimeState, mcpPending) {
                       <span class="error-icon-wrap">${ICONS.alert}</span>
                       <div>
                         ${f.code ? `<span class="mono error-code-label">${esc(f.code)}</span> ` : ''}
-                        <span><strong>${esc(f.agent_name || f.agent_id)}</strong>：${esc(f.message || '重连失败')}</span>
+                        <span><strong>${esc(f.agent_name || f.agent_id)}</strong>: ${esc(f.message || t('mcp.batchFailFallback', {}, locale))}</span>
                       </div>
                     </div>
                     <button
@@ -783,7 +822,7 @@ export function renderBatchMcpSection(mcpsRuntimeState, mcpPending) {
                       type="button"
                       ${anyBusy ? 'disabled' : ''}
                     >
-                      ${ICONS.refresh}<span>${retryAsInterrupt ? '重试打断续跑' : '重试'}</span>
+                      ${ICONS.refresh}<span>${esc(retryAsInterrupt ? t('mcp.retryInterruptResume', {}, locale) : t('common.retry', {}, locale))}</span>
                     </button>
                   </div>
                 `;
@@ -792,19 +831,19 @@ export function renderBatchMcpSection(mcpsRuntimeState, mcpPending) {
 
             const hintText =
               runningCount > 0
-                ? '默认跳过运行中 (409 AGENT_BUSY)'
+                ? t('mcp.batchHintRunning', {}, locale)
                 : idleCount === 0 && stoppedCount > 0
-                  ? '所有挂载该 MCP 的活跃 Agent 均已停用此项'
+                  ? t('mcp.batchHintAllStopped', {}, locale)
                   : idleCount === 0 && closedCount > 0
-                    ? '挂载该 MCP 的 Agent 均已关闭'
-                    : '重读磁盘配置并立刻预热新 ACP，保留历史';
+                    ? t('mcp.batchHintAllClosed', {}, locale)
+                    : t('mcp.batchHintIdle', {}, locale);
 
             return `
               <div class="mcp-ctrl-row" data-batch-mcp-row="${esc(g.name)}">
                 <div class="mcp-ctrl-top">
                   <div class="mcp-ctrl-id">
                     <span class="mcp-ctrl-name mono truncate" title="${esc(g.name)}">${esc(g.name)}</span>
-                    ${renderMountSourceTag(g)}
+                    ${renderMountSourceTag(g, locale)}
                     <span class="source-tag">${esc(g.transport || 'stdio')}</span>
                   </div>
                   ${summaryBadge}
@@ -821,26 +860,26 @@ export function renderBatchMcpSection(mcpsRuntimeState, mcpPending) {
                     .map((a) => {
                       const isStopped = a.enabled === false || a.connection_state === 'stopped';
                       let chipCls = '';
-                      let statusWord = '空闲';
+                      let statusWord = t('mcp.chipIdle', {}, locale);
                       if (a.connection_state === 'error') {
                         chipCls = 'is-error';
-                        statusWord = '失败';
+                        statusWord = t('mcp.chipFailed', {}, locale);
                       } else if (a.connection_state === 'reconnecting') {
                         chipCls = 'is-running';
-                        statusWord = '重连中';
+                        statusWord = t('mcp.chipSyncing', {}, locale);
                       } else if (a.status === 'closed') {
                         chipCls = 'is-closed';
-                        statusWord = '已关闭';
+                        statusWord = t('mcp.chipClosed', {}, locale);
                       } else if (isStopped) {
                         chipCls = 'is-closed';
-                        statusWord = '已停用';
+                        statusWord = t('mcp.chipStopped', {}, locale);
                       } else if (a.status === 'running') {
                         chipCls = 'is-running';
-                        statusWord = '运行中';
+                        statusWord = t('mcp.chipRunning', {}, locale);
                       }
                       const displayName = a.agent_name || a.agent_id;
                       const chipTitle = `${a.project_name ? `${a.project_name} / ` : ''}${displayName} (${statusWord})`;
-                      return `<span class="batch-agent-chip ${chipCls}" title="${esc(chipTitle)}"><span class="chip-dot" aria-hidden="true"></span><span class="truncate">${esc(displayName)}</span><span class="field-hint">· ${statusWord}</span></span>`;
+                      return `<span class="batch-agent-chip ${chipCls}" title="${esc(chipTitle)}"><span class="chip-dot" aria-hidden="true"></span><span class="truncate">${esc(displayName)}</span><span class="field-hint">· ${esc(statusWord)}</span></span>`;
                     })
                     .join('')}
                 </div>
@@ -852,9 +891,9 @@ export function renderBatchMcpSection(mcpsRuntimeState, mcpPending) {
                       class="btn btn-outline btn-xs ${busyIdle ? 'spin' : ''}"
                       data-batch-mcp-idle="${esc(g.name)}"
                       type="button"
-                      title="重连所有挂载 ${esc(g.name)} 的空闲启用 Agent（跳过运行中与已关闭）"
+                      title="${esc(t('mcp.batchIdleTitle', { name: g.name }, locale))}"
                       ${anyBusy || idleCount === 0 ? 'disabled' : ''}
-                    >${ICONS.refresh}<span>${busyIdle ? '重连中…' : `重连空闲 (${idleCount})`}</span></button>
+                    >${ICONS.refresh}<span>${esc(busyIdle ? t('mcp.stateSyncing', {}, locale) : t('mcp.batchIdleBtn', { count: idleCount }, locale))}</span></button>
                     ${
                       runningCount > 0
                         ? `
@@ -862,9 +901,9 @@ export function renderBatchMcpSection(mcpsRuntimeState, mcpPending) {
                             class="btn btn-warning-outline btn-xs ${busyRun ? 'spin' : ''}"
                             data-batch-mcp-interrupt="${esc(g.name)}"
                             type="button"
-                            title="显式打断挂载 ${esc(g.name)} 的运行中 Agent，重读配置拉起新 ACP 并沿原会话续跑"
+                            title="${esc(t('mcp.batchInterruptTitle', { name: g.name }, locale))}"
                             ${anyBusy ? 'disabled' : ''}
-                          >${ICONS.fastForward}<span>${busyRun ? '打断续跑中…' : `打断续跑 (${runningCount})`}</span></button>
+                          >${ICONS.fastForward}<span>${esc(busyRun ? t('mcp.batchInterruptBusy', {}, locale) : t('mcp.batchInterruptBtn', { count: runningCount }, locale))}</span></button>
                         `
                         : ''
                     }
@@ -893,7 +932,7 @@ export function renderBatchMcpSection(mcpsRuntimeState, mcpPending) {
             <span>${esc(actionError.message)}</span>
           </div>
         </div>
-        <button class="btn btn-ghost btn-xs" data-action="dismiss-mcps-runtime-error" type="button" aria-label="关闭批量重连错误提示">
+        <button class="btn btn-ghost btn-xs" data-action="dismiss-mcps-runtime-error" type="button" aria-label="${esc(t('mcp.batchDismissErrorAria', {}, locale))}">
           ${ICONS.close}
         </button>
       </div>
@@ -902,13 +941,13 @@ export function renderBatchMcpSection(mcpsRuntimeState, mcpPending) {
     transientHtml = `
       <div class="proc-notice-line" data-el="mcps-runtime-notice" role="status">
         <span>${esc(actionNotice)}</span>
-        <button class="btn btn-ghost btn-xs" data-action="dismiss-mcps-runtime-notice" type="button">知道了</button>
+        <button class="btn btn-ghost btn-xs" data-action="dismiss-mcps-runtime-notice" type="button">${esc(t('common.gotIt', {}, locale))}</button>
       </div>
     `;
   }
 
   return `
-    <section class="drawer-section" data-section="runtime-mcps-batch" aria-label="按 MCP 名称批量重连">
+    <section class="drawer-section" data-section="runtime-mcps-batch" aria-label="${esc(batchTitle)}">
       ${headHtml}
       ${bodyHtml}
       ${transientHtml}
