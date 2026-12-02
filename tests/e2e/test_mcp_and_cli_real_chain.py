@@ -203,8 +203,8 @@ async def test_mcp_four_domain_op_tools_cjk_cwd_scope_and_cli_real_chain(tmp_pat
     """Real multi-process E2E: 4 domain OP tools, scope guard, MCP hot-reload, compact & CLI."""
     # Verify CJK file:// URI decoding directly
     assert (
-        file_uri_to_path("file:///home/spp/%E6%A1%8C%E9%9D%A2/antigravity-mcp")
-        == "/home/spp/桌面/antigravity-mcp"
+        file_uri_to_path("file:///home/user/%E6%A1%8C%E9%9D%A2/antigravity-mcp")
+        == "/home/user/桌面/antigravity-mcp"
     )
 
     gemini_dir = tmp_path / "gemini"

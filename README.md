@@ -1,38 +1,165 @@
-# antigravity-mcp
+# Antigravity Agent Hub (`antigravity-mcp`)
 
-将本机 Google Antigravity CLI（`agy 1.5.14`）拆分为零依赖独立库 **`agy_sdk`** 与常驻本地 **Agent 中心（`agy_hub` v2）**：
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](https://www.python.org/downloads/)
+[![MCP Protocol](https://img.shields.io/badge/MCP-4%20Domain%20OP%20Tools-0B8284.svg)](#4-domain-op-mcp-tools-27-operations)
+[![Zero-Dep SDK](https://img.shields.io/badge/agy__sdk-Zero%20External%20Deps-2E7D32.svg)](libs/agy_sdk/README.md)
 
-- **零依赖独立库（`libs/agy_sdk`）**：纯 Python `>=3.11` 标准库，零外部依赖、零 `os.environ` 隐式读取；可直接复制或可编辑安装嵌入外部项目（如 MYAI），提供 `AgyAgent`（async / persistent-loop sync / `CallbackManager` / `StateOwner`）、`ProfileStore`、`AcpClient`、`ModelCatalog`、`UsageClient` 与 5 文件 `discover_mcp_catalog`（含防套娃判定与标准 `mcpServers` JSON 归一化）。
-- **本地常驻 Daemon（唯一真相源）**：FastAPI + SSE + SQLite WAL（默认 `127.0.0.1:4319`，数据目录 `~/.local/share/agy-hub/`，支持 `--data-dir` / `AGY_HUB_DATA_DIR` 覆盖），内置单源 AI & 人工帮助页 `GET /help`（`?format=md` 切纯 Markdown）与 `GET /api/help`。
-- **零污染隔离会话、全局系统提示模式开关与三层硬防套娃**：每个 Agent 拥有独立 `--gemini-dir`，隔离 profile 在提示非空时同时写入 `GEMINI.md` 与 `config/agents/<id>.md`（全局 `~/.gemini/GEMINI.md` / `AGENTS.md` 绝不注入，两种模式统一执行 24KB 校验，超限报 `400 SYSTEM_PROMPT_TOO_LARGE`）；全局 `system_prompt_mode`（`GET/PUT /api/settings` 及控制台侧栏顶栏开关）仅影响切换后**新建的会话**（已有会话始终沿用创建时模式）：默认 **`append`（追加，标准倍率）**以 agy 默认 agent 启动，将 `system_prompt` 叠加在原生提示词之后（改提示下一轮生效）；切换为 **`replace`（替换·高倍率）**则带 `--agent <id>` 启动，整份替换原生提示词并保留 14 个内置工具（高倍率扣费，改提示需新建会话生效；提示为空时自动按默认 agent 标准倍率启动）；支持 5 文件 MCP 自动发现（`~/.gemini/config/mcp_config.json`、`~/.gemini/settings.json`、`<cwd>/.agents/.agent/mcp_config.json`、`<cwd>/.gemini/settings.json`、`<cwd>/.mcp.json`）及同款 `{"mcpServers": {...}}` 自定义 JSON；默认 `inherit_mcp=false`，开启 `inherit_mcp=true` 时自动跳过并物理屏蔽自身 `agy-hub`/`agy-mcp`，显式挂载自身服务直接返回 `400 RECURSIVE_MCP_FORBIDDEN`。
-- **MYAI 极简亮色控制台（v2 `studio-light`）**：可折叠项目树（`localStorage` 持久化、本地目录浏览器与拖拽区、内联重命名、删除空项目、项目内 `+ Agent`）、顶栏 `帮助` 入口、Inspector 展示 `最近调用方 (last_called_by)`、自定义 MCP 支持 `粘贴 JSON 导入`、每 Agent 多会话历史抽屉、输入框底栏免重开热切模型、文件上传写临时目录并插回光标（删 Agent 自动清理）、严格双态 `发送`↔`停止`（`Shift+Enter` 换行 / IME 安全 / 零成功态 Toast）、默认展开 Thinking + GFM 表格 + 沙箱 HTML 预览、5h/Weekly 实时额度与模型抽屉。
-- **项目级聚焦 18 工具 `stdio` MCP 桥接与 `agy-agent` CLI**：统一经 `HubClient` 走本地 Daemon REST（守护进程未启动时显式报 `HUB_UNREACHABLE`）；MCP 严格绑定调用方当前项目并提供 2 层零猜测自发现（精简 `instructions` + 一次 `agent_list()` 返回活跃 Agent/默认值/预设摘要/可选 MCP + `help()`），跨项目管理保留在 Web 控制台、REST 与 `agy-agent projects` CLI。
+**A persistent local Agent Hub, real-time Web Console, project-scoped `stdio` MCP bridge, shell CLI, and zero-dependency Python SDK for [Google Antigravity CLI (`agy`)](https://antigravity.google/).**
 
-## 1. 快速开始
+Turn Google Antigravity CLI (`agy`) into a fleet of isolated, long-lived, multi-session coding agents that you can orchestrate from **Claude Code**, **Cursor**, **Windsurf**, **Codex**, **Antigravity**, your **browser**, or any **Python application** — without polling loops, recursive MCP storms, or global config pollution.
+
+![Antigravity Agent Hub Web Console](docs/assets/console-preview.png)
+
+---
+
+## Why Antigravity Agent Hub?
+
+| Capability | What it gives you |
+|---|---|
+| **Zero-Dependency Python SDK (`libs/agy_sdk`)** | Pure Python `>=3.11` stdlib (`dependencies = []`, zero implicit `os.environ` reads). Embed `AgyAgent` (async + persistent-loop sync), `CallbackManager`, `StateOwner`, `ProfileStore`, `AcpClient`, `ModelCatalog`, `UsageClient`, `AgyRuntimeClient`, and 5-file `discover_mcp_catalog` directly into any Python project. |
+| **Single-Source Local Daemon** | FastAPI + SSE + SQLite WAL (`127.0.0.1:4319`, persistent state under `~/.local/share/agy-hub/`). Web Console, MCP bridge, and CLI all speak to one authoritative daemon — never competing over SQLite or duplicate `agy` subprocesses. |
+| **Compact 4-Tool MCP Bridge (27 Ops)** | Exposes just **4 domain tools** (`agent`, `session`, `mcp`, `hub`) using a uniform `(op, params)` protocol with built-in `op="help"`. Avoids context-window bloat from dozens of flat tools while enforcing strict per-project `cwd` scoping (`403 PROJECT_SCOPE_VIOLATION`). |
+| **Async Dispatch + Shell `wait`** | `agent(op="send")` dispatches non-blockingly and returns `turn_id` + `wait_command` (`agy-agent wait <agent_id> --turn <turn_id>`). Calling agents block in shell instead of burning context tokens polling status. |
+| **Zero-Pollution Profile Isolation & Quota Control** | Each agent runs in its own isolated `--gemini-dir` (global `~/.gemini/GEMINI.md` and `AGENTS.md` are never leaked). A global `system_prompt_mode` switch lets new sessions default to **`append`** (standard quota rate via `agy`'s default agent) or opt into **`replace`** (`--agent <id>`, full prompt replacement). |
+| **5-File MCP Discovery, Hot-Reconnect & Hard Anti-Recursion** | Automatically discovers MCP configs across 5 global/project files, supports per-agent and batch `start` / `stop` / `reconnect` with immediate `agy acp` prewarm (preserving conversation history), and blocks self-referencing `agy-hub`/`agy-mcp` servers at 3 layers (`400 RECURSIVE_MCP_FORBIDDEN`). |
+| **Real-Time Web Console & Runtime Manager** | Live SSE token/thinking/tool-call streaming, collapsible project→agent tree, multi-session drawer, 6 slash commands (`/new`, `/compact`, `/model`, `/history`, `/usage`, `/help`), hot model switching, sandboxed HTML previews, live 5h/Weekly quota gauges, and `agy` CLI version/outdated-ACP lifecycle management. |
+
+> **Note on Web UI language:** All repository documentation, the Python SDK (`libs/agy_sdk`), MCP tool schemas/instructions, CLI help, and REST API contracts are in English. Some labels in the built-in Web Console UI and `/help` page are currently in Chinese — contributions toward full English i18n are very welcome!
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    MCP["MCP Clients<br/>(Claude Code, Cursor, Codex, etc.)"] -->|stdio JSON-RPC| Bridge["agy-mcp / agy-agent mcp<br/>(4 Domain OP Tools)"]
+    CLI["Shell / Scripts"] --> CliBin["agy-agent CLI"]
+    Browser["Web Browser"] -->|REST + SSE| WebUI["Web Console<br/>(src/agy_hub/web/)"]
+
+    Bridge -->|HubClient HTTP| Daemon
+    CliBin -->|HubClient HTTP| Daemon
+    WebUI -->|REST + SSE| Daemon
+
+    subgraph Daemon["Persistent Local Daemon (FastAPI · 127.0.0.1:4319)"]
+        API["api/ (REST + SSE + /help)"] --> BIZ["biz/ (Agent, Session, MCP, Preset, Project, Runtime, Settings)"]
+        BIZ --> LOGIC["logic/ (SQLite WAL, EventBus, Uploads, Migrations)"]
+    end
+
+    Daemon --> SDK["libs/agy_sdk (Zero-Dep Pure Stdlib SDK)"]
+    SDK --> ACP1["Isolated agy acp #1<br/>(--gemini-dir profile_1)"]
+    SDK --> ACP2["Isolated agy acp #2<br/>(--gemini-dir profile_2)"]
+```
+
+---
+
+## Quick Start
+
+### Prerequisites
+
+- **Python `>= 3.11`** (tested with Python 3.12 via [`uv`](https://docs.astral.sh/uv/))
+- **[Google Antigravity CLI (`agy`)](https://antigravity.google/)** installed and authenticated on your machine (`agy --version`)
+- **Node.js** (only needed for running the full verification gate's JS syntax checks)
+
+### Install & Start the Daemon
 
 ```bash
-# 1. 安装依赖（Python 3.12 via uv，自动可编辑安装 libs/agy_sdk）
+# 1. Clone the repository
+git clone https://github.com/jackche8/antigravity-mcp.git
+cd antigravity-mcp
+
+# 2. Install dependencies (automatically installs libs/agy_sdk in editable mode)
 uv sync --python 3.12
 
-# 2. 启动本地常驻 Daemon（默认监听 http://127.0.0.1:4319/）
+# 3. Start the persistent local daemon (default: http://127.0.0.1:4319/)
 uv run agy-agent daemon
 
-# 3. 浏览器打开控制台或用 CLI 校验守护进程健康
+# 4. In another terminal, verify daemon health or open http://127.0.0.1:4319/
 uv run agy-agent hub status
 ```
 
-## 2. 独立库 `libs/agy_sdk`（移植与 MYAI 接入）
-
-`libs/agy_sdk` 为纯 Python 标准库包（`dependencies = []`），无需安装 `fastapi`、`pydantic`、`httpx` 或 `mcp`，可直接移植到外部 Python 项目：
+On Linux desktops, you can also start the daemon in the background and open the console in one command:
 
 ```bash
-# 方式 A：可编辑安装到本地虚拟环境
-pip install -e ./libs/agy_sdk
-
-# 方式 B：直接拷贝 libs/agy_sdk/src/agy_sdk 到目标项目源码路径
+./scripts/desktop_launch.sh
 ```
 
-### Python 嵌入示例（Async / Sync / 回调 / MYAI `StateOwner` / 额度查询）
+---
+
+## Connect from Any MCP Client
+
+Add `agy-hub` to your MCP client configuration (Claude Code `.mcp.json`, Antigravity `mcp_config.json`, Cursor, Windsurf, etc.):
+
+```json
+{
+  "mcpServers": {
+    "agy-hub": {
+      "command": "uv",
+      "args": [
+        "--directory",
+        "/path/to/antigravity-mcp",
+        "run",
+        "agy-agent",
+        "mcp"
+      ]
+    }
+  }
+}
+```
+
+Or invoke the installed virtualenv entrypoint directly with an explicit project directory:
+
+```json
+{
+  "mcpServers": {
+    "agy-hub": {
+      "command": "/path/to/antigravity-mcp/.venv/bin/agy-mcp",
+      "args": [
+        "--cwd",
+        "/path/to/your/project",
+        "--hub-url",
+        "http://127.0.0.1:4319"
+      ]
+    }
+  }
+}
+```
+
+> **Project-scope resolution order:** `--cwd` → MCP `roots/list` → process `os.getcwd()`.  
+> Every MCP call is strictly bound to the caller's project directory; targeting an `agent_id` from another project fails closed with `403 PROJECT_SCOPE_VIOLATION`. Cross-project management lives in the Web Console, REST API, and `agy-agent projects` CLI.  
+> If the daemon is not running, the bridge fails explicitly with `HUB_UNREACHABLE` instead of spawning competing background processes.
+
+---
+
+## 4 Domain OP MCP Tools (27 Operations)
+
+Instead of flooding your LLM context with 20+ separate tool schemas, `agy-mcp` exposes **4 domain tools** using a uniform `tool(op="<action>", params={...})` contract. Every tool supports `op="help"` (with optional `params={"op": "<action>"}`) for exact parameter schemas and examples.
+
+### Recommended Zero-Guess AI Workflow
+
+1. **Discover once:** Call `agent(op="list")` to inspect active project agents, defaults, compact presets, and mountable `available_mcps` in a single round trip.
+2. **Reuse or create:** Send to an existing idle agent with `agent(op="send")`, or spawn a specialized worker with `agent(op="create", params={...})`.
+3. **Wait without burning tokens:** `agent(op="send")` returns immediately with `turn_id` and `wait_command`. Run `agy-agent wait <agent_id> --turn <turn_id>` in shell instead of polling `agent(op="messages")`.
+4. **Compact or hot-reload MCPs:** Use `session(op="compact")` on long threads and `mcp(op="start|stop|reconnect")` to reload MCP servers on the fly while preserving conversation history.
+
+### Tool & Operation Matrix
+
+| Tool | Operations | Purpose |
+|---|---|---|
+| **`agent`** *(10 ops)* | `list`, `create`, `update`, `send`, `messages`, `cancel`, `close`, `reopen`, `delete`, `help` | Full lifecycle and messaging for persistent project-scoped agents (async dispatch with `interrupt=true, wait=false` by default). |
+| **`session`** *(5 ops)* | `list`, `create`, `switch`, `compact`, `help` | Manage multiple Hub-scoped conversation sessions per agent and run in-place context compaction checkpoints. |
+| **`mcp`** *(6 ops)* | `catalog`, `status`, `start`, `stop`, `reconnect`, `help` | Inspect the 5-file MCP catalog, check live per-agent/project MCP status, toggle mounted MCPs without losing config, or hot-reconnect with immediate `agy acp` prewarm. |
+| **`hub`** *(6 ops)* | `guide`, `usage`, `models`, `preset_list`, `preset_create`, `help` | Read the full usage guide, check live 5h/Weekly Antigravity quota, list available models, and list/create reusable role presets. |
+
+---
+
+## Standalone Python SDK (`libs/agy_sdk`)
+
+`libs/agy_sdk` is a **zero-dependency** Python `>=3.11` package (`dependencies = []`) — no FastAPI, Pydantic, HTTPX, or MCP dependencies required. Install it directly or vendor `libs/agy_sdk/src/agy_sdk` into any Python project:
+
+```bash
+pip install -e ./libs/agy_sdk
+```
 
 ```python
 import asyncio
@@ -45,14 +172,13 @@ from agy_sdk import (
     UsageClient,
 )
 
-# 1. 异步调用 + 事件回调 + 外部状态宿主（如 MYAI）
 callbacks = CallbackManager()
-callbacks.subscribe("on_text_delta", lambda payload: print(payload["delta"], end="", flush=True))
+callbacks.subscribe("on_text_delta", lambda p: print(p["delta"], end="", flush=True))
 
 
-class MyaiStateOwner:
+class MyStateOwner:
     def on_turn_finished(self, *, agent_id: str, result: TurnResult) -> None:
-        print(f"\n[MYAI] {agent_id} {result.status} in {result.duration_ms}ms")
+        print(f"\n[{agent_id}] {result.status} in {result.duration_ms}ms")
 
 
 async def run_async() -> None:
@@ -62,21 +188,21 @@ async def run_async() -> None:
         system_prompt="You are a concise engineering assistant.",
         inherit_mcp=False,
     )
-    async with AgyAgent(cfg, callbacks=callbacks, state_owner=MyaiStateOwner()) as agent:
+    async with AgyAgent(cfg, callbacks=callbacks, state_owner=MyStateOwner()) as agent:
         result = await agent.send("Summarize README.md in 3 bullets.")
         print(result.text, result.usage)
 
 
-# 2. 同步调用（内部维护单一懒启动后台事件循环线程，复用持久化会话）
+# Synchronous API backed by a lazy persistent background event loop
 def run_sync() -> None:
-    cfg = AgyAgentConfig(cwd="/path/to/workspace")
-    with AgyAgent(cfg) as agent:
+    with AgyAgent(AgyAgentConfig(cwd="/path/to/workspace")) as agent:
         r1 = agent.send_sync("Remember token: ALPHA_42")
         r2 = agent.send_sync("Repeat the token.")
-        print(r1.session_id == r2.session_id, r2.text)
+        assert r1.session_id == r2.session_id
+        print(r2.text)
 
 
-# 3. 独立查询模型列表与实时额度（0 模型配额消耗）
+# Zero-quota metadata probes
 models, _err = ModelCatalog().get_models()
 usage = UsageClient().get_usage()
 print([m.id for m in models], [(b.group, b.window_5h) for b in usage.buckets])
@@ -84,95 +210,113 @@ print([m.id for m in models], [(b.group, b.window_5h) for b in usage.buckets])
 asyncio.run(run_async())
 ```
 
-## 3. 单项目聚焦 `stdio` MCP 桥接（18 工具）
+See [libs/agy_sdk/README.md](libs/agy_sdk/README.md) for the complete SDK reference (isolated profiles, `SystemPromptMode`, 5-file MCP discovery, `AgyRuntimeClient`, callbacks, and error hierarchy).
 
-在任意 MCP 客户端配置中接入：
+---
 
-```json
-{
-  "mcpServers": {
-    "agy-hub": {
-      "command": "uv",
-      "args": ["--directory", "/path/to/antigravity-mcp", "run", "agy-agent", "mcp"]
-    }
-  }
-}
-```
+## `agy-agent` CLI Reference
 
-> 调用方目录解析顺序：`--cwd` → MCP `roots/list` → 进程启动 `os.getcwd()`。MCP 严格聚焦调用方当前项目，不暴露跨项目管理工具（`project_*` 留在网页控制台、REST 与 `agy-agent projects` CLI）。浏览器访问 `http://127.0.0.1:4319/help`（或 `/help?format=md`、`/api/help`）与 MCP `help()` 共用同一份单源帮助指南。
-
-| 分类 | 工具名 | 说明 |
-|---|---|---|
-| **帮助与目录** | `help` | 返回单源 AI & 人工完整指南（与 `/help`、`/api/help` 一致） |
-| | `mcp_list_available` | 只读发现当前项目与全局 5 文件 MCP（自引用项标注 `blocked_reason`） |
-| **角色预设** | `preset_list` | `(created_by?, include_prompt=false)` 默认返回精简摘要与 `system_prompt_chars` |
-| | `preset_create` | 创建当前项目可用角色预设（支持 `system_prompt` 与标准 `mcpServers` JSON） |
-| **Agent 生命周期** | `agent_list` | 一次全览当前项目活跃 Agent（含 `created_by`/`last_called_by`/`status`、默认跳过 `closed` 并报 `closed_count`）、`defaults`、精简 `presets` 与可选 `available_mcps` |
-| | `agent_create` | 在当前项目创建持久 Agent（支持 `preset_id`、`system_prompt`、`mcp_server_names` 与标准 `mcpServers` JSON） |
-| | `agent_update` | 局部更新空闲 Agent 配置（名称、模型、提示词、MCP） |
-| | `agent_cancel` / `agent_close` / `agent_reopen` / `agent_delete` | 中止运行回合 / 关闭释放进程 / 重新打开 / 永久删除 |
-| **对话与多会话** | `agent_send` | 发送消息（默认 `interrupt=true, wait=false`，返回 `wait_command`） |
-| | `agent_get_messages` | 读取对话历史与追踪（支持可选 `session_id` 与 `turn_id`） |
-| | `agent_session_list` | 列出 Agent 历史会话（支持 `q` 关键词过滤） |
-| | `agent_session_create` | 为空闲 Agent 新建并激活空白会话 |
-| | `agent_session_switch` | 切换空闲 Agent 当前活跃会话并返回 `AgentDetail` |
-| **额度与模型** | `usage_get` | 查询实时 5h / Weekly 剩余额度（支持 `refresh=true`） |
-| | `models_list` | 列出可用模型及默认模型（支持 `refresh=true`） |
-
-## 4. `agy-agent` CLI 命令参考
-
-所有客户端命令均支持 `--json` 与 `--hub-url <url>`（或环境变量 `AGY_HUB_URL`）：
+All client subcommands support `--json` and `--hub-url <url>` (or `AGY_HUB_URL`):
 
 ```bash
-# Daemon 与健康检查
-uv run agy-agent daemon [--host 127.0.0.1] [--port 4319] [--data-dir PATH]
+# Daemon, health check, and stdio MCP bridge
+uv run agy-agent daemon [--host 127.0.0.1] [--port 4319] [--data-dir PATH] [--auto-update]
 uv run agy-agent hub status [--json]
 uv run agy-agent mcp [--cwd PATH] [--hub-url URL]
 
-# Agent 发送与阻塞等待
+# Agents: list, send, and zero-token blocking wait
 uv run agy-agent list [--cwd PATH] [--origin mcp|human|cli] [--status STATUS] [--json]
 uv run agy-agent send <agent_id> "<prompt>" [--no-interrupt] [--wait] [--timeout 120] [--json]
 uv run agy-agent wait <agent_id> [--turn <turn_id>] [--timeout 300] [--json]
-# wait 退出码: 0=completed  2=cancelled  1=error/unreachable  124=timeout(不中止运行回合)
+# wait exit codes: 0=completed  2=cancelled  1=error/unreachable  124=timeout (turn keeps running)
 
-# 额度与模型
+# Quota & available models (zero model quota cost)
 uv run agy-agent usage [--refresh] [--json]
 uv run agy-agent models [--refresh] [--json]
 
-# 工作区项目与多会话管理
+# Workspace projects
 uv run agy-agent projects list [--json]
 uv run agy-agent projects add <cwd> [--name NAME] [--json]
 uv run agy-agent projects rename <project_id> <name> [--json]
 uv run agy-agent projects delete <project_id> [--json]
 
+# Multi-session management & in-place context compaction
 uv run agy-agent sessions list <agent_id> [-q KEYWORD] [--json]
 uv run agy-agent sessions new <agent_id> [--title TITLE] [--json]
 uv run agy-agent sessions switch <agent_id> <session_id> [--json]
+uv run agy-agent sessions compact <agent_id> [--focus TEXT] [--wait] [--timeout 120] [--json]
 uv run agy-agent sessions delete <agent_id> <session_id> [--json]
+
+# Agent-mounted MCP lifecycle & batch hot-reconnect
+uv run agy-agent mcps catalog [--cwd PATH] [--json]
+uv run agy-agent mcps status [--agent ID | --project-id ID | --cwd PATH] [--name NAME] [--json]
+uv run agy-agent mcps start <agent_id> <name> [--interrupt] [--json]
+uv run agy-agent mcps stop <agent_id> <name> [--interrupt] [--json]
+uv run agy-agent mcps reconnect [--agent ID] [--name NAME] [--interrupt] [--only-running] [--json]
+
+# Antigravity CLI (agy) version & outdated ACP process management
+uv run agy-agent runtime status [--json]
+uv run agy-agent runtime update [--json]
+uv run agy-agent runtime recycle [--all-idle | --interrupt-running] [--agent ID ...] [--json]
 ```
 
-## 5. 架构分层
+### Environment Variables
+
+Only top-level entrypoints read environment variables (`agy_sdk` and `agy_hub/logic` never read `os.environ` implicitly):
+
+| Variable | Default | Description |
+|---|---|---|
+| `AGY_HUB_HOST` | `127.0.0.1` | Daemon bind host |
+| `AGY_HUB_PORT` | `4319` | Daemon bind port |
+| `AGY_HUB_DATA_DIR` | `~/.local/share/agy-hub` | SQLite WAL database, isolated profiles, and temporary upload directory |
+| `AGY_HUB_URL` | `http://127.0.0.1:4319` | Target daemon URL for CLI and MCP bridge |
+| `AGY_GEMINI_DIR` | `~/.gemini` | Global Gemini/Antigravity config root (used for auth sharing & catalog discovery) |
+| `AGY_BIN` | `agy` | Path or executable name for the Google Antigravity CLI |
+| `AGY_HUB_AUTO_UPDATE` | `false` | Check/run `agy update` in background on daemon startup |
+| `AGY_UPDATE_TIMEOUT_SEC` | `120.0` | Timeout (seconds) for `agy update` execution |
+
+---
+
+## Key Engineering Details
+
+- **Global `system_prompt_mode` (`append` vs `replace`):** Controlled via `GET/PUT /api/settings` or the Web Console sidebar switch and applied to newly created sessions (existing sessions keep their creation mode). Default `append` runs via `agy`'s default agent at standard quota rate and layers `system_prompt` on top of the native prompt; `replace` launches `--agent <id>` to replace the native prompt completely while preserving built-in tools (both enforce a 24 KB limit, failing with `400 SYSTEM_PROMPT_TOO_LARGE`).
+- **5-File MCP Auto-Discovery & 3-Layer Anti-Recursion:** Discovers MCP definitions in deterministic precedence across `<cwd>/.agents/mcp_config.json` / `.agent/mcp_config.json`, `<cwd>/.gemini/settings.json`, `<cwd>/.mcp.json`, `~/.gemini/config/mcp_config.json`, and `~/.gemini/settings.json`, plus standard `{"mcpServers": {...}}` JSON imports. Defaults to `inherit_mcp=false`; when `inherit_mcp=true`, self-referencing `agy-hub`/`agy-mcp` servers are skipped and shadowed out, and explicit mounts fail closed with `400 RECURSIVE_MCP_FORBIDDEN`.
+- **Web Console Slash Commands:** Type `/` in the console composer for keyboard-navigable `/new [title]`, `/compact [focus]`, `/model [keyword]`, `/history`, `/usage`, and `/help` (strict first-token matching guarantees pasted file paths like `/home/user/notes.txt` never trigger slash commands).
+- **Single-Source Help Endpoint:** Open `http://127.0.0.1:4319/help` (HTML), `http://127.0.0.1:4319/help?format=md` (raw Markdown), or `GET /api/help` (JSON) — all served from the same guide as MCP `hub(op="guide")`.
+
+---
+
+## Project Layout & Verification Gate
 
 ```text
-libs/agy_sdk/       [零依赖独立库: AgyAgent, AcpClient, ProfileStore, ModelCatalog, UsageClient, mcp_catalog]
-       ▲
+libs/agy_sdk/               # Zero-dependency pure-stdlib Python SDK
 src/agy_hub/
-├── logic/          [逻辑层: models, migrations, sqlite_store, event_bus, fs_browser, upload_store, sdk_adapter, guide, hub_client]
-├── biz/            [业务层: agent_service, preset_service, project_service, session_service]
-├── api/            [REST + SSE + /help 接入层: app, routes_meta, routes_projects, routes_presets, routes_agents, routes_sessions]
-├── mcp_bridge/     [18 工具单项目 stdio MCP 桥接: server.py -> 仅经 HubClient 访问 Daemon]
-├── cli.py          [CLI 接入层: agy-agent -> 仅经 HubClient 访问 Daemon]
-└── web/            [v2 MYAI studio-light 控制台: ui/ 纯渲染 ← biz/ REST+SSE+Store 接线]
+├── logic/                  # Pure logic: Pydantic models, SQLite WAL, migrations, EventBus, HubClient, MCP ops
+├── biz/                    # Business services: Agent, Session, Compact, MCP, Preset, Project, Runtime, Settings
+├── api/                    # FastAPI REST + SSE + /help routers
+├── mcp_bridge/             # Project-scoped 4-tool stdio MCP server (talks only via HubClient)
+├── cli.py                  # agy-agent CLI entrypoint (talks only via HubClient)
+└── web/                    # Real-time Web Console (pure UI components <- biz REST/SSE/Store wiring)
+tests/                      # SDK unit, AST architecture guards, logic, biz, API/SSE, MCP/CLI & Playwright E2E
+scripts/gate.py             # Unified single-entry verification gate
 ```
 
-## 6. 统一门禁
+Run the full offline verification gate (Ruff, `mypy --strict`, `node --check`, AST architectural guards, SDK/backend/API/MCP/CLI tests, and Playwright browser E2E):
 
 ```bash
-# 运行全部离线静态检查（ruff / mypy / node --check）、架构守卫、SDK 单测、后端/API/MCP/CLI 与 Playwright 浏览器 E2E
 uv run python scripts/gate.py
+```
 
-# 额外执行真机 agy 1.5.14 隔离多轮恢复与 /usage 实时额度烟测
+Optionally include live smoke tests against your local `agy` binary:
+
+```bash
 uv run python scripts/gate.py --live-agy
 ```
 
-门禁报告写入 `.pp/gate/latest.json`（`.pp/tmp/` 与 `.pp/gate/` 均已在 `.gitignore` 中忽略）。
+---
+
+## Contributing & License
+
+Contributions, bug reports, and English Web UI i18n pull requests are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) for architecture rules and development setup.
+
+Licensed under the [MIT License](LICENSE).

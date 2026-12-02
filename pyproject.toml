@@ -5,9 +5,30 @@ build-backend = "hatchling.build"
 [project]
 name = "agy-hub"
 version = "0.1.0"
-description = "Persistent local Agent Hub, Template A Web Console, stdio MCP Bridge, and Shell Wait CLI for Google Antigravity CLI (agy)."
+description = "Persistent local Agent Hub daemon, real-time Web Console, 4-tool project-scoped stdio MCP bridge, CLI, and zero-dependency Python SDK for Google Antigravity CLI (agy)."
 readme = "README.md"
+license = { file = "LICENSE" }
+authors = [{ name = "jackche8" }]
 requires-python = ">=3.11"
+keywords = [
+    "mcp",
+    "model-context-protocol",
+    "antigravity",
+    "google-antigravity",
+    "agy",
+    "ai-agents",
+    "agent-hub",
+    "sdk",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+]
 dependencies = [
     "agy-sdk",
     "fastapi>=0.115.0",
@@ -17,6 +38,11 @@ dependencies = [
     "python-multipart>=0.0.9",
     "uvicorn[standard]>=0.32.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/jackche8/antigravity-mcp"
+Repository = "https://github.com/jackche8/antigravity-mcp"
+Issues = "https://github.com/jackche8/antigravity-mcp/issues"
 
 [tool.uv.sources]
 agy-sdk = { path = "libs/agy_sdk", editable = true }

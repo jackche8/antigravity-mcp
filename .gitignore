@@ -1,6 +1,9 @@
-# Project working temporary files & gate output (Rule 8)
-.pp/tmp/
-.pp/gate/
+# Project working temporary files, gate output, and local workspace configs
+.pp/
+.agents/
+.claude/
+.mcp.json
+design/
 
 # Python virtual environments & caches
 .venv/

@@ -5,9 +5,34 @@ build-backend = "hatchling.build"
 [project]
 name = "agy-sdk"
 version = "0.2.0"
-description = "Zero-dependency standalone Python SDK for Google Antigravity CLI (agy) ACP agents, profile isolation, MCP catalog discovery, models, and quota usage."
+description = "Zero-dependency standalone Python SDK for Google Antigravity CLI (agy) ACP agents, profile isolation, MCP catalog discovery, models, runtime management, and quota usage."
+readme = "README.md"
+license = { file = "LICENSE" }
+authors = [{ name = "jackche8" }]
 requires-python = ">=3.11"
+keywords = [
+    "antigravity",
+    "google-antigravity",
+    "agy",
+    "acp",
+    "mcp",
+    "ai-agents",
+    "sdk",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+]
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/jackche8/antigravity-mcp"
+Repository = "https://github.com/jackche8/antigravity-mcp"
+Issues = "https://github.com/jackche8/antigravity-mcp/issues"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/agy_sdk"]
